@@ -99,6 +99,8 @@ def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
 
 def _check_coverage(m_data: dict[str, Any]) -> tuple[str | None, str]:
     cov = m_data.get('coverage')
+    if cov is None and m_data.get('tool') != 'capture_py':
+        return None, ''
     if not isinstance(cov, dict):
         return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', ''
     for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
@@ -116,17 +118,19 @@ def _recheck_verify(
     *,
     no_recheck: bool,
     cache: dict[tuple[str, str], tuple[str, str]],
+    old_sha: str | None = None,
 ) -> tuple[str, str]:
     if no_recheck:
         return 'FAIL', 'SKIPPED (--no-recheck passed; a full PASS requires rerunning verify.py)'
     if stamp_data is None or stamp_sha is None:
         return 'FAIL', 'cannot rerun verify.py without a valid verify stamp'
-    cache_key = (str(contract_path.resolve()), stamp_sha)
+    cache_key = (str(contract_path.resolve()), f'{stamp_sha}:{old_sha or ""}')
     if cache_key in cache:
         return cache[cache_key]
 
     inputs_raw = stamp_data.get('inputs_path')
     paths_raw = stamp_data.get('paths')
+    cmd_raw = stamp_data.get('cmd')
     if not isinstance(inputs_raw, str) or not inputs_raw.strip():
         res = ('FAIL', 'verify stamp missing "inputs_path"; rerun verify.py')
         cache[cache_key] = res
@@ -140,20 +144,40 @@ def _recheck_verify(
         res = ('FAIL', f'cannot rerun verify.py: inputs file {inputs_p} changed since stamp was written')
         cache[cache_key] = res
         return res
-    if not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
-        res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py')
-        cache[cache_key] = res
-        return res
-    for p in paths_raw:
-        if not Path(p).exists():
-            res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})')
+
+    run_cwd: str | None = None
+    if cmd_raw is not None:
+        if not isinstance(cmd_raw, str) or not cmd_raw.strip():
+            res = ('FAIL', 'verify stamp has invalid "cmd"; rerun verify.py')
             cache[cache_key] = res
             return res
+        cwd_raw = stamp_data.get('cmd_cwd')
+        if cwd_raw is not None:
+            if not isinstance(cwd_raw, str) or not Path(cwd_raw).is_dir():
+                res = ('FAIL', f'cannot rerun verify.py: cmd_cwd missing ({cwd_raw})')
+                cache[cache_key] = res
+                return res
+            run_cwd = cwd_raw
+        cmd = [
+            sys.executable, str(VERIFY_SCRIPT),
+            str(contract_path.resolve()), str(inputs_p.resolve()),
+            '--cmd', cmd_raw, '--json', '--no-write',
+        ]
+    else:
+        if not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
+            res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py')
+            cache[cache_key] = res
+            return res
+        for p in paths_raw:
+            if not Path(p).exists():
+                res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})')
+                cache[cache_key] = res
+                return res
+        cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path), str(inputs_p), '--json', '--no-write']
+        for p in paths_raw:
+            cmd.extend(['--path', p])
 
-    cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path), str(inputs_p), '--json', '--no-write']
-    for p in paths_raw:
-        cmd.extend(['--path', p])
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=run_cwd, capture_output=True, text=True)
     if proc.returncode == 2:
         err = proc.stderr.strip() or proc.stdout.strip() or 'exit 2'
         res = ('FAIL', f'verify.py rerun failed: {err}')
@@ -172,6 +196,12 @@ def _recheck_verify(
         res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})')
     elif rerun_result != 'pass':
         res = ('FAIL', 'verify.py rerun did not pass')
+    elif cmd_raw is not None and old_sha is not None and rerun.get('clean_sha') != old_sha:
+        res = (
+            'FAIL',
+            f'verify.py --cmd clean capture ({str(rerun.get("clean_sha"))[:12]}) does not match '
+            f'old.jsonl ({old_sha[:12]}); verify command does not match the captured old side',
+        )
     else:
         res = ('PASS', f'verify.py rerun matched stamp ({len(rerun_cps)} checkpoint(s) OK)')
     cache[cache_key] = res
@@ -280,8 +310,9 @@ def audit_run(
             add('verify_stamp', 'PASS', f'pass for contract {c_sha[:12] if c_sha else "?"} ({stamp_data.get("inputs_count", "?")} inputs)')
 
     # 2b. Rerun verify.py to prove the stamp was not hand-written
+    old_file_sha = sha256_file(old_path) if old_path.is_file() else None
     recheck_status, recheck_detail = _recheck_verify(
-        contract_path, stamp_data, stamp_sha, no_recheck=no_recheck, cache=verify_cache,
+        contract_path, stamp_data, stamp_sha, no_recheck=no_recheck, cache=verify_cache, old_sha=old_file_sha,
     )
     add('verify_recheck', recheck_status, recheck_detail)
 
@@ -342,7 +373,7 @@ def audit_run(
                 add('isolated', 'FAIL', '--main run is itself an isolated sweep')
             elif main_new.get('contract_sha') != new_meta.get('contract_sha') or main_new.get('inputs_sha') != new_meta.get('inputs_sha'):
                 add('isolated', 'FAIL', '--main run used a different contract or inputs')
-            elif new_meta.get('tool') == 'capture_py' and new_meta.get('isolated_from_sha') != cap_shas['old']:
+            elif (new_meta.get('tool') == 'capture_py' or new_meta.get('isolated_from_sha') is not None) and new_meta.get('isolated_from_sha') != cap_shas['old']:
                 add('isolated', 'FAIL', f'isolated_from_sha is missing or does not match {old_path.name}: the stages were fed from a different old capture')
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
@@ -656,7 +687,7 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
         elif isinstance(skipped, list) and skipped:
             add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
         elif iso_meta is not None and iso_meta.get('tool') != 'capture_py':
-            add('not_isolated', 'NOTE', 'the new side did not list unisolated stages (record.ts); list them in the hand-back')
+            add('not_isolated', 'NOTE', f'the new side did not list unisolated stages ({iso_meta.get("tool")}); list them in the hand-back')
 
     # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
     if not dir_dir.is_dir():

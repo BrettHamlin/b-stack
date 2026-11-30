@@ -22,8 +22,13 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
 from typing import Any
 import xml.etree.ElementTree as ET
 
@@ -126,6 +131,142 @@ def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]
 NONDET_FIELDS: dict[str, str] = {}
 
 
+def _evaluate_perturbed(
+    contract: dict[str, Any],
+    cp: dict[str, Any],
+    clean1: list[dict[str, Any]],
+    perturbed: list[dict[str, Any]],
+    input_count: int,
+) -> dict[str, Any]:
+    cp_name = cp['name']
+    diff_count = 0
+    mislocalized_stage: str | None = None
+    mislocalized_id: str | None = None
+
+    for c_rec, p_rec in zip(clean1, perturbed):
+        diff = check_pair(c_rec, p_rec, contract=contract)
+        stage = diff['stage']
+        if stage is None:
+            continue
+        diff_count += 1
+        base, _ = _split_name(stage)
+        if base != cp_name and mislocalized_stage is None:
+            mislocalized_stage = stage
+            mislocalized_id = c_rec['id']
+
+    if diff_count == 0:
+        return {
+            'name': cp_name,
+            'target': cp['target'],
+            'status': 'INVISIBLE',
+            'detail': 'perturbation produced no difference on any input',
+        }
+    if mislocalized_stage is not None:
+        return {
+            'name': cp_name,
+            'target': cp['target'],
+            'status': 'NOT LOCALIZED',
+            'first_diff_stage': mislocalized_stage,
+            'example_id': mislocalized_id,
+            'detail': f'first difference appeared at {mislocalized_stage} (input {mislocalized_id})',
+        }
+    return {
+        'name': cp_name,
+        'target': cp['target'],
+        'status': 'OK',
+        'detail': f'localized on {diff_count}/{input_count} input(s)',
+    }
+
+
+def _run_external_capture(
+    cmd_template: str,
+    contract_path: Path,
+    inputs_path: Path,
+    *,
+    perturb: str | None = None,
+    cwd: Path | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Run an external old-side recorder command into a temp file and return (records, output_sha)."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix='cp-verify-cmd-'))
+    try:
+        out_path = tmp_dir / 'capture.jsonl'
+        cmd = (
+            cmd_template
+            .replace('{contract}', shlex.quote(str(contract_path)))
+            .replace('{inputs}', shlex.quote(str(inputs_path)))
+            .replace('{out}', shlex.quote(str(out_path)))
+        )
+        env = dict(os.environ)
+        env['CHECKPOINTS_CONTRACT'] = str(contract_path)
+        env['CHECKPOINTS_INPUTS'] = str(inputs_path)
+        env['CHECKPOINTS_OUT'] = str(out_path)
+        if perturb is None:
+            env.pop('CHECKPOINTS_PERTURB', None)
+        else:
+            env['CHECKPOINTS_PERTURB'] = perturb
+        proc = subprocess.run(cmd, shell=True, env=env, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or proc.stdout.strip() or f'exit {proc.returncode}'
+            raise CheckpointsError(f'--cmd failed ({proc.returncode}): {err}')
+        if not out_path.is_file():
+            raise CheckpointsError(f'--cmd did not write capture output to {out_path}')
+        return load_jsonl(out_path), sha256_file(out_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def verify_contract_cmd(
+    contract: dict[str, Any],
+    contract_path: Path,
+    inputs: list[dict[str, Any]],
+    inputs_path: Path,
+    cmd_template: str,
+    *,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Verify a contract against any language's old-side recorder via --cmd and CHECKPOINTS_PERTURB."""
+    NONDET_FIELDS.clear()
+    clean1, clean1_sha = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
+    clean2, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
+    nondet = _find_nondeterministic(clean1, clean2)
+
+    results: list[dict[str, Any]] = []
+    for cp in contract['checkpoints']:
+        cp_name = cp['name']
+        why = cp.get('why')
+        if not isinstance(why, str) or not why.strip():
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'MISSING WHY',
+                'detail': 'checkpoint has empty or missing "why"; fill a one-line explanation first',
+            })
+            continue
+        if cp_name in nondet:
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'NONDETERMINISTIC',
+                'detail': (f'differed across two runs on {len(nondet[cp_name])} input(s)'
+                           + (f', first at field {NONDET_FIELDS[cp_name]!r}' if cp_name in NONDET_FIELDS else '')),
+                'field': NONDET_FIELDS.get(cp_name),
+                'inputs': nondet[cp_name][:5],
+            })
+            continue
+
+        perturbed, _ = _run_external_capture(cmd_template, contract_path, inputs_path, perturb=cp_name, cwd=cwd)
+        results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs)))
+
+    ok = all(r['status'] == 'OK' for r in results) and not nondet
+    return {
+        'entry': contract['entry'],
+        'inputs': len(inputs),
+        'ok': ok,
+        'clean_sha': clean1_sha,
+        'checkpoints': results,
+    }
+
+
 def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> dict[str, Any]:
     NONDET_FIELDS.clear()
     clean1 = capture_records(contract, inputs)
@@ -162,44 +303,7 @@ def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> d
             perturbed = capture_records(contract, inputs, perturb_serialized={cp_name: perturb_value})
         else:
             perturbed = capture_records(contract, inputs, perturb={cp_name: perturb_value})
-        diff_count = 0
-        mislocalized_stage: str | None = None
-        mislocalized_id: str | None = None
-
-        for c_rec, p_rec in zip(clean1, perturbed):
-            diff = check_pair(c_rec, p_rec, contract=contract)
-            stage = diff['stage']
-            if stage is None:
-                continue
-            diff_count += 1
-            base, _ = _split_name(stage)
-            if base != cp_name and mislocalized_stage is None:
-                mislocalized_stage = stage
-                mislocalized_id = c_rec['id']
-
-        if diff_count == 0:
-            results.append({
-                'name': cp_name,
-                'target': cp['target'],
-                'status': 'INVISIBLE',
-                'detail': 'perturbation produced no difference on any input',
-            })
-        elif mislocalized_stage is not None:
-            results.append({
-                'name': cp_name,
-                'target': cp['target'],
-                'status': 'NOT LOCALIZED',
-                'first_diff_stage': mislocalized_stage,
-                'example_id': mislocalized_id,
-                'detail': f'first difference appeared at {mislocalized_stage} (input {mislocalized_id})',
-            })
-        else:
-            results.append({
-                'name': cp_name,
-                'target': cp['target'],
-                'status': 'OK',
-                'detail': f'localized on {diff_count}/{len(inputs)} input(s)',
-            })
+        results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs)))
 
     ok = all(r['status'] == 'OK' for r in results) and not nondet
     return {
@@ -231,29 +335,53 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('contract', help='Path to checkpoints.json')
     parser.add_argument('inputs', help='Path to sample inputs JSONL')
     parser.add_argument('--path', action='append', default=[], metavar='DIR',
-                        help='Directory to prepend to sys.path (repeatable)')
+                        help='Directory to prepend to sys.path (repeatable, Python old side)')
+    parser.add_argument('--cmd', metavar='CMD',
+                        help='External old-side capture command (receives CHECKPOINTS_CONTRACT, CHECKPOINTS_INPUTS, '
+                             'CHECKPOINTS_OUT, CHECKPOINTS_PERTURB, and optional {contract}/{inputs}/{out} placeholders)')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of a table')
     parser.add_argument('--no-write', action='store_true', dest='no_write',
                         help='Do not write or overwrite the .verified.json stamp file')
     args = parser.parse_args(argv)
 
     try:
-        add_sys_paths(args.path)
         contract = load_contract(args.contract)
         inputs = load_jsonl(args.inputs)
         c_sha = contract_sha(args.contract)
         in_sha = sha256_file(args.inputs)
-        result = verify_contract(contract, inputs)
-        stamp = {
-            'contract_sha': c_sha,
-            'inputs_path': str(Path(args.inputs).resolve()),
-            'inputs_sha': in_sha,
-            'inputs_count': len(inputs),
-            'paths': [str(Path(p).resolve()) for p in args.path],
-            'result': 'pass' if result['ok'] else 'fail',
-            'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
-            'tool_version': TOOL_VERSION,
-        }
+        if args.cmd:
+            result = verify_contract_cmd(
+                contract,
+                Path(args.contract).resolve(),
+                inputs,
+                Path(args.inputs).resolve(),
+                args.cmd,
+            )
+            stamp = {
+                'contract_sha': c_sha,
+                'inputs_path': str(Path(args.inputs).resolve()),
+                'inputs_sha': in_sha,
+                'inputs_count': len(inputs),
+                'cmd': args.cmd,
+                'cmd_cwd': str(Path.cwd().resolve()),
+                'paths': [],
+                'result': 'pass' if result['ok'] else 'fail',
+                'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
+                'tool_version': TOOL_VERSION,
+            }
+        else:
+            add_sys_paths(args.path)
+            result = verify_contract(contract, inputs)
+            stamp = {
+                'contract_sha': c_sha,
+                'inputs_path': str(Path(args.inputs).resolve()),
+                'inputs_sha': in_sha,
+                'inputs_count': len(inputs),
+                'paths': [str(Path(p).resolve()) for p in args.path],
+                'result': 'pass' if result['ok'] else 'fail',
+                'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
+                'tool_version': TOOL_VERSION,
+            }
         if not args.no_write:
             stamp_file = verify_stamp_path(args.contract)
             stamp_file.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')

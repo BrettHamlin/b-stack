@@ -22,6 +22,7 @@ export interface CaptureMeta {
   entry_check?: EntryCheck;
   inputs_sha: string | null;
   isolated?: boolean;
+  isolated_from_sha?: string | null;
   output_sha: string | null;
   records: number;
   tool: "record.ts";
@@ -34,12 +35,15 @@ let contractHash: string | null = null;
 let verifyStampHash: string | null = null;
 let inputsHash: string | null = null;
 let isolatedMode = false;
+let isolatedFromHash: string | null = null;
+let perturbOverride: string | null | undefined = undefined;
 let recordCount = 0;
 let entryChecked = 0;
 let entryDisagreements: string[] = [];
 let currentId: string | null = null;
 let lastId: string | null = null;
 let currentEvents: CheckpointEvent[] = [];
+let currentCallCounts = new Map<string, number>();
 
 export function setMaxDepth(depth: number): void {
   if (!Number.isInteger(depth) || depth < 1) {
@@ -60,6 +64,17 @@ export function setOutput(path: string | null): void {
 
 export function setIsolated(enabled: boolean = true): void {
   isolatedMode = enabled;
+  if (!enabled) isolatedFromHash = null;
+}
+
+export function setIsolatedFrom(path: string): string {
+  isolatedMode = true;
+  isolatedFromHash = sha256Bytes(fs.readFileSync(path));
+  return isolatedFromHash;
+}
+
+export function setPerturb(spec: string | null): void {
+  perturbOverride = spec;
 }
 
 export function confirmEntry(matches: boolean): void {
@@ -185,6 +200,9 @@ function writeMeta(target: string): void {
   };
   if (isolatedMode) {
     meta.isolated = true;
+    if (isolatedFromHash !== null) {
+      meta.isolated_from_sha = isolatedFromHash;
+    }
     if (entryChecked > 0) {
       meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
     }
@@ -237,7 +255,10 @@ export function serialize(
   if (t === "boolean" || t === "string") return value;
   if (t === "number") {
     const n = value as number;
-    if (!Number.isFinite(n)) return String(n);
+    if (!Number.isFinite(n)) {
+      if (Number.isNaN(n)) return "nan";
+      return n < 0 ? "-inf" : "inf";
+    }
     // JSON.stringify writes integers past 2^53 in shortest form (2^60 becomes 1152921504606847000),
     // which Python reads back as a different integer. Write the exact digits the double holds.
     const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
@@ -332,18 +353,79 @@ export function errorText(err: unknown): string {
   return msg ? `${name}: ${msg}` : name;
 }
 
+function parsePerturbSpec(spec: string | null | undefined): { name: string; occ: number | null } | null {
+  if (!spec || !spec.trim()) return null;
+  const raw = spec.trim();
+  const hash = raw.lastIndexOf("#");
+  if (hash > 0) {
+    const name = raw.slice(0, hash);
+    const occStr = raw.slice(hash + 1);
+    if (/^\d+$/.test(occStr)) {
+      const occ = Number.parseInt(occStr, 10);
+      if (occ >= 1) return { name, occ };
+    }
+  }
+  return { name: raw, occ: null };
+}
+
+function activePerturbSpec(): { name: string; occ: number | null } | null {
+  const raw = perturbOverride !== undefined ? perturbOverride : process.env.CHECKPOINTS_PERTURB;
+  return parsePerturbSpec(raw);
+}
+
+export function perturbSerialized(value: unknown): unknown {
+  if (value === null || value === undefined) return "__perturbed__";
+  const t = typeof value;
+  if (t === "boolean") return !(value as boolean);
+  if (t === "number") {
+    const next = (value as number) + 1;
+    const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+    if (Number.isInteger(next) && !Number.isSafeInteger(next) && raw) return raw(BigInt(next).toString());
+    return next;
+  }
+  if (t === "string") return `${value as string}x`;
+  if (Array.isArray(value)) return value.length ? value.slice(0, -1) : ["__perturbed__"];
+  if (t === "object") {
+    const isRaw = (JSON as unknown as { isRawJSON?: (v: unknown) => boolean }).isRawJSON;
+    const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+    if (isRaw && raw && isRaw(value)) {
+      return raw((BigInt(JSON.stringify(value)) + 1n).toString());
+    }
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).sort(compareCodePoints);
+    if (!keys.length) return { __perturbed__: 1 };
+    const dropKey = keys[keys.length - 1]!;
+    const out: Record<string, unknown> = {};
+    for (const k of keys) {
+      if (k !== dropKey) out[k] = rec[k];
+    }
+    return out;
+  }
+  return "__perturbed__";
+}
+
 export function begin(id: string): void {
   currentId = id;
   currentEvents = [];
+  currentCallCounts = new Map();
 }
 
 export function checkpoint(name: string, value: unknown, error: string | null = null): void {
   if (currentId === null) {
     throw new Error("checkpoint() called before begin(id)");
   }
+  const occ = (currentCallCounts.get(name) ?? 0) + 1;
+  currentCallCounts.set(name, occ);
+  let serialized = error ? null : applyIgnore(serialize(value, defaultMaxDepth), ignoreByName.get(name));
+  if (!error) {
+    const spec = activePerturbSpec();
+    if (spec && spec.name === name && (spec.occ === null || spec.occ === occ)) {
+      serialized = perturbSerialized(serialized);
+    }
+  }
   currentEvents.push({
     name,
-    value: error ? null : applyIgnore(serialize(value, defaultMaxDepth), ignoreByName.get(name)),
+    value: serialized,
     error: error ?? null,
   });
 }

@@ -5030,6 +5030,505 @@ class CheckpointsTests(unittest.TestCase):
             )
             self.assertTrue(intended, f'unexpected regression group: {key}')
 
+    def _swift_test_cache_dir(self) -> Path:
+        paths_dir = ROOT / 'starters/ios/template/scripts'
+        sys.path.insert(0, str(paths_dir))
+        try:
+            import paths as bstack_paths
+            root = bstack_paths.cache_root()
+        finally:
+            sys.path.remove(str(paths_dir))
+        if root is None:
+            out = self.root / 'swift-build'
+        else:
+            out = root / 'checkpoints-swift-tests'
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+    def _write_groups_from_fp(self, fp_data: dict, groups_path: Path) -> None:
+        counts = {g['key']: g['count'] for g in fp_data['groups']}
+        audited = {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+        groups_path.write_text(json.dumps({
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': f'Bug at {g["key"]}'} for i, g in enumerate(fp_data['groups'])],
+            'warnings': [{
+                'warning_type': w['type'],
+                'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                'decision': 'accept',
+                'reason': 'Checked mechanically in test',
+                'checked_inputs': sum(counts.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                'unexplained_ids': [],
+            } for w in fp_data['warnings'] if w['type'] in audited],
+        }), encoding='utf-8')
+
+    def test_checkpoints_conformance_python_ts_and_swift(self) -> None:
+        runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
+        proc = subprocess.run([sys.executable, str(runner)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('PASS python:', proc.stdout)
+        self.assertIn('PASS typescript:', proc.stdout)
+        self.assertIn('PASS swift:', proc.stdout)
+
+        # A broken external recorder that ignores CHECKPOINTS_PERTURB must fail conformance.
+        broken = self.root / 'broken_rec.py'
+        broken.write_text(textwrap.dedent('''
+            import os, subprocess, sys
+            env = dict(os.environ)
+            env.pop("CHECKPOINTS_PERTURB", None)
+            sys.exit(subprocess.run(
+                [sys.executable, sys.argv[1], sys.argv[2], sys.argv[3], "--path", sys.argv[4], "-o", sys.argv[5], *sys.argv[6:]],
+                env=env,
+            ).returncode)
+        '''), encoding='utf-8')
+        bad_cmd = (
+            f'{sys.executable} {broken} {CHECKPOINTS / "capture_py.py"} '
+            f'{{contract}} {{inputs}} {CHECKPOINTS / "conformance"} {{out}}'
+        )
+        bad_proc = subprocess.run([sys.executable, str(runner), '--cmd', bad_cmd], capture_output=True, text=True)
+        self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout + bad_proc.stderr)
+        self.assertIn('FAIL cmd-0:', bad_proc.stdout)
+
+    def test_verify_cmd_catches_nondeterminism_and_missing_perturb(self) -> None:
+        node = pinned_node()
+        inputs = self.write_jsonl('vc_in.jsonl', [{'id': f'i{i}', 'x': i + 1} for i in range(4)])
+        contract_path = self.root / 'vc.json'
+        contract_path.write_text(json.dumps({
+            'entry': 'ts.run', 'input': 'x',
+            'checkpoints': [{'name': 'calc', 'target': 'ts.calc', 'why': 'Computes doubled value'}],
+        }), encoding='utf-8')
+
+        noisy_ts = self.root / 'noisy.ts'
+        noisy_ts.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              checkpoint("calc", {{ v: row.x * 2, debug_id: Math.random() }});
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        cmd = f'{node} {noisy_ts} {{contract}} {{inputs}} {{out}}'
+
+        # Nondeterministic field is caught.
+        v1 = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', cmd, '--json')
+        self.assertEqual(v1.returncode, 1, v1.stdout + v1.stderr)
+        d1 = json.loads(v1.stdout)
+        self.assertEqual(d1['checkpoints'][0]['status'], 'NONDETERMINISTIC')
+        self.assertEqual(d1['checkpoints'][0]['field'], 'debug_id')
+
+        # Ignoring debug_id makes verify.py --cmd pass and record cmd in the stamp.
+        c_data = json.loads(contract_path.read_text(encoding='utf-8'))
+        c_data['ignore'] = ['debug_id']
+        contract_path.write_text(json.dumps(c_data), encoding='utf-8')
+        v2 = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', cmd, '--json')
+        self.assertEqual(v2.returncode, 0, v2.stdout + v2.stderr)
+        stamp = json.loads(Path(f'{contract_path}.verified.json').read_text(encoding='utf-8'))
+        self.assertEqual(stamp['cmd'], cmd)
+        self.assertEqual(stamp['result'], 'pass')
+
+        # A recorder that ignores CHECKPOINTS_PERTURB fails with INVISIBLE.
+        unperturbed_ts = self.root / 'unperturbed.ts'
+        unperturbed_ts.write_text(
+            noisy_ts.read_text(encoding='utf-8').replace('setOutput(oPath!);', 'setOutput(oPath!); process.env.CHECKPOINTS_PERTURB = "";'),
+            encoding='utf-8',
+        )
+        v3 = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', f'{node} {unperturbed_ts} {{contract}} {{inputs}} {{out}}', '--json')
+        self.assertEqual(v3.returncode, 1, v3.stdout + v3.stderr)
+        self.assertEqual(json.loads(v3.stdout)['checkpoints'][0]['status'], 'INVISIBLE')
+
+    def test_checkpoints_typescript_old_side_end_to_end(self) -> None:
+        node = pinned_node()
+        run_dir = self.root / 'ts_old_run'
+        run_dir.mkdir()
+        inputs = self.write_jsonl('ts_old_run/inputs.jsonl', [
+            {'id': 'o-1', 'tags': ['normal'], 'order': {'qty': 2, 'price': 100, 'vip': False}},
+            {'id': 'o-2', 'tags': ['normal'], 'order': {'qty': 5, 'price': 50, 'vip': False}},
+            {'id': 'o-3', 'tags': ['vip'], 'order': {'qty': 3, 'price': 100, 'vip': True}},
+            {'id': 'o-4', 'tags': ['vip'], 'order': {'qty': 4, 'price': 200, 'vip': True}},
+            {'id': 'o-5', 'tags': ['tax_bug'], 'order': {'qty': 10, 'price': 100, 'vip': False, 'tax_exempt': True}},
+            {'id': 'o-6', 'tags': ['tax_bug'], 'order': {'qty': 6, 'price': 150, 'vip': False, 'tax_exempt': True}},
+            {'id': 'o-7', 'tags': ['bad'], 'order': {'qty': -1, 'price': 100, 'vip': False}},
+        ])
+        contract_path = run_dir / 'checkpoints.json'
+        contract = {
+            'entry': 'billing.runOrder',
+            'input': 'order',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'billing.parse_order', 'why': 'Validates qty and computes subtotal'},
+                {'name': 'discount', 'target': 'billing.apply_discount', 'why': 'Applies VIP discount'},
+                {'name': 'total', 'target': 'billing.compute_total', 'why': 'Adds tax to discounted subtotal'},
+            ],
+        }
+        contract_path.write_text(json.dumps(contract), encoding='utf-8')
+
+        # Old side in TypeScript (answer key) with a nondeterministic debug_id field.
+        old_ts = self.root / 'old_billing.ts'
+        old_ts.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, errorText, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            class OrderError extends Error {{}}
+            let seq = 0;
+            function parseOrder(o: any) {{
+              if (o.qty <= 0) throw new OrderError("invalid qty");
+              return {{ sub: o.qty * o.price, vip: !!o.vip, tax_exempt: !!o.tax_exempt, debug_id: `${{process.pid}}-${{++seq}}-${{Math.random()}}` }};
+            }}
+            function applyDiscount(d: any) {{
+              return {{ ...d, after_disc: d.vip ? Math.floor(d.sub * 90 / 100) : d.sub }};
+            }}
+            function computeTotal(d: any) {{
+              return {{ total: d.tax_exempt ? d.after_disc : Math.floor(d.after_disc * 110 / 100) }};
+            }}
+            function runOrder(o: any) {{
+              return computeTotal(applyDiscount(parseOrder(o)));
+            }}
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              let staged: any = null;
+              let stagedErr: string | null = null;
+              try {{
+                const p = parseOrder(row.order);
+                checkpoint("parse", p);
+                const disc = applyDiscount(p);
+                checkpoint("discount", disc);
+                staged = computeTotal(disc);
+                checkpoint("total", staged);
+              }} catch (err) {{
+                stagedErr = errorText(err);
+                checkpoint("parse", null, stagedErr);
+              }}
+              let direct: any = null;
+              let directErr: string | null = null;
+              try {{
+                direct = runOrder(row.order);
+              }} catch (err) {{
+                directErr = errorText(err);
+              }}
+              confirmEntry(stagedErr === directErr && JSON.stringify(staged) === JSON.stringify(direct));
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        old_cmd = f'{node} {old_ts} {{contract}} {{inputs}} {{out}}'
+
+        # 1. verify.py --cmd catches nondeterminism on debug_id
+        v_bad = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', old_cmd, '--json')
+        self.assertEqual(v_bad.returncode, 1)
+        self.assertIn('NONDETERMINISTIC', [c['status'] for c in json.loads(v_bad.stdout)['checkpoints']])
+
+        # 2. Add top-level ignore -> verify.py --cmd passes
+        contract['ignore'] = ['debug_id']
+        contract_path.write_text(json.dumps(contract), encoding='utf-8')
+        v_ok = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', old_cmd, '--json')
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+
+        # 3. Capture old side in TypeScript
+        old_out = run_dir / 'old.jsonl'
+        cap_old = subprocess.run([node, str(old_ts), str(contract_path), str(inputs), str(old_out)], capture_output=True, text=True)
+        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
+
+        # 4. New side in Python with 2 planted bugs: discount (85% instead of 90%) and total (ignores tax_exempt)
+        new_pkg = self.write_pkg('new_billing_py', {
+            'billing/__init__.py': '''
+                class OrderError(ValueError):
+                    pass
+                def parse_order(o):
+                    if o["qty"] <= 0:
+                        raise OrderError("invalid qty")
+                    return {"sub": o["qty"] * o["price"], "vip": bool(o.get("vip")), "tax_exempt": bool(o.get("tax_exempt")), "debug_id": "py"}
+                def apply_discount(d):
+                    out = dict(d)
+                    out["after_disc"] = (d["sub"] * 85 // 100) if d["vip"] else d["sub"]
+                    return out
+                def compute_total(d):
+                    return {"total": d["after_disc"] * 110 // 100}
+                def runOrder(o):
+                    return compute_total(apply_discount(parse_order(o)))
+            ''',
+        })
+        new_out = run_dir / 'new.jsonl'
+        cap_new = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(new_pkg), '-o', str(new_out))
+        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
+
+        # 5. Join -> fingerprint -> groups -> audit
+        sweep = run_dir / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract_path), '--inputs', str(inputs), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)], capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        fp_data = json.loads(fp.stdout)
+        self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
+
+        aud = self.run_tool('audit.py', str(run_dir))
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        self.assertIn('AUDIT PASS', aud.stdout)
+
+        # Verify bugs grouped at exact stages and identical error passed
+        stages_by_id = {cid: g['key'].split(' | ', 1)[0] for g in fp_data['groups'] for cid in g['ids']}
+        self.assertEqual(stages_by_id.get('o-3'), 'discount')
+        self.assertEqual(stages_by_id.get('o-4'), 'discount')
+        self.assertEqual(stages_by_id.get('o-5'), 'total')
+        self.assertEqual(stages_by_id.get('o-6'), 'total')
+        self.assertIn('o-7', fp_data['pass_ids'])
+
+        # Anti-cheat: replacing cmd in .verified.json with a fake deterministic script whose clean output differs from old.jsonl fails audit.py
+        fake_ts = self.root / 'fake_old.ts'
+        fake_ts.write_text(
+            old_ts.read_text(encoding='utf-8').replace('o.qty * o.price', 'o.qty * o.price + 999'),
+            encoding='utf-8',
+        )
+        fake_dir = self.root / 'ts_fake_cmd'
+        shutil.copytree(run_dir, fake_dir)
+        fake_cmd = f'{node} {fake_ts} {{contract}} {{inputs}} {{out}}'
+        # Re-stamp with the fake command (passes verify on its own, but doesn't match old.jsonl!)
+        self.assertEqual(self.run_tool('verify.py', str(fake_dir / 'checkpoints.json'), str(fake_dir / 'inputs.jsonl'), '--cmd', fake_cmd).returncode, 0)
+        fake_aud = self.run_tool('audit.py', str(fake_dir), '--json')
+        self.assertEqual(fake_aud.returncode, 1, fake_aud.stdout)
+        vchk = next(c for c in json.loads(fake_aud.stdout)['checks'] if c['name'] == 'verify_recheck')
+        self.assertEqual(vchk['status'], 'FAIL')
+        self.assertIn('does not match old.jsonl', vchk['detail'])
+
+    def test_checkpoints_swift_old_side_end_to_end(self) -> None:
+        node = pinned_node()
+        build_dir = self._swift_test_cache_dir()
+        mod_cache = build_dir / 'module-cache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+
+        swift_src = self.root / 'old_billing.swift'
+        swift_src.write_text(textwrap.dedent('''
+            import Foundation
+
+            struct OrderError: Error { let message: String }
+
+            func parseOrder(_ o: [String: Any]) throws -> [String: Any] {
+                let qty = o["qty"] as! Int
+                let price = o["price"] as! Int
+                if qty <= 0 { throw OrderError(message: "invalid qty") }
+                return [
+                    "sub": qty * price,
+                    "vip": (o["vip"] as? Bool) ?? false,
+                    "tax_exempt": (o["tax_exempt"] as? Bool) ?? false,
+                    "debug_id": UUID().uuidString,
+                ]
+            }
+            func applyDiscount(_ d: [String: Any]) -> [String: Any] {
+                var out = d
+                let sub = d["sub"] as! Int
+                let vip = d["vip"] as! Bool
+                out["after_disc"] = vip ? (sub * 90) / 100 : sub
+                return out
+            }
+            func computeTotal(_ d: [String: Any]) -> [String: Any] {
+                let after = d["after_disc"] as! Int
+                let exempt = d["tax_exempt"] as! Bool
+                return ["total": exempt ? after : (after * 110) / 100]
+            }
+            func runOrder(_ o: [String: Any]) throws -> [String: Any] {
+                return computeTotal(applyDiscount(try parseOrder(o)))
+            }
+
+            @main
+            struct BillingOld {
+                static func main() throws {
+                    let args = CommandLine.arguments
+                    let cPath = args[1], iPath = args[2], oPath = args[3]
+                    let rec = CheckpointRecorder.shared
+                    _ = try rec.setContract(cPath)
+                    _ = try rec.setInputs(iPath)
+                    try rec.setOutput(oPath)
+                    let text = try String(contentsOfFile: iPath, encoding: .utf8)
+                    for line in text.split(separator: "\\n", omittingEmptySubsequences: true) {
+                        let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+                        let id = row["id"] as! String
+                        let order = row["order"] as! [String: Any]
+                        rec.begin(id)
+                        var stagedTotal: Int? = nil
+                        var stagedErr: String? = nil
+                        do {
+                            let p = try parseOrder(order)
+                            rec.checkpoint("parse", p)
+                            let disc = applyDiscount(p)
+                            rec.checkpoint("discount", disc)
+                            let tot = computeTotal(disc)
+                            rec.checkpoint("total", tot)
+                            stagedTotal = tot["total"] as? Int
+                        } catch {
+                            stagedErr = errorText(error)
+                            rec.checkpoint("parse", nil, error: stagedErr)
+                        }
+                        var directTotal: Int? = nil
+                        var directErr: String? = nil
+                        do {
+                            directTotal = try runOrder(order)["total"] as? Int
+                        } catch {
+                            directErr = errorText(error)
+                        }
+                        rec.confirmEntry(stagedErr == directErr && stagedTotal == directTotal)
+                        _ = try rec.end()
+                    }
+                    try rec.finish()
+                }
+            }
+        '''), encoding='utf-8')
+
+        record_swift = CHECKPOINTS / 'record.swift'
+        bin_key = hashlib.sha256(record_swift.read_bytes() + swift_src.read_bytes()).hexdigest()[:16]
+        swift_bin = build_dir / f'old-billing-{bin_key}'
+        if not swift_bin.is_file():
+            comp = subprocess.run(
+                ['swiftc', '-module-cache-path', str(mod_cache), str(record_swift), str(swift_src), '-o', str(swift_bin)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+
+        run_dir = self.root / 'swift_old_run'
+        run_dir.mkdir()
+        inputs = self.write_jsonl('swift_old_run/inputs.jsonl', [
+            {'id': 's-1', 'tags': ['normal'], 'order': {'qty': 2, 'price': 100, 'vip': False}},
+            {'id': 's-2', 'tags': ['normal'], 'order': {'qty': 5, 'price': 50, 'vip': False}},
+            {'id': 's-3', 'tags': ['vip'], 'order': {'qty': 3, 'price': 100, 'vip': True}},
+            {'id': 's-4', 'tags': ['vip'], 'order': {'qty': 4, 'price': 200, 'vip': True}},
+            {'id': 's-5', 'tags': ['tax_bug'], 'order': {'qty': 10, 'price': 100, 'vip': False, 'tax_exempt': True}},
+            {'id': 's-6', 'tags': ['tax_bug'], 'order': {'qty': 6, 'price': 150, 'vip': False, 'tax_exempt': True}},
+            {'id': 's-7', 'tags': ['bad'], 'order': {'qty': -1, 'price': 100, 'vip': False}},
+        ])
+        contract_path = run_dir / 'checkpoints.json'
+        contract = {
+            'entry': 'BillingOld.runOrder',
+            'input': 'order',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'parseOrder', 'why': 'Validates qty and computes subtotal'},
+                {'name': 'discount', 'target': 'applyDiscount', 'why': 'Applies VIP discount'},
+                {'name': 'total', 'target': 'computeTotal', 'why': 'Adds tax to discounted subtotal'},
+            ],
+        }
+        contract_path.write_text(json.dumps(contract), encoding='utf-8')
+        old_cmd = f'{swift_bin} {{contract}} {{inputs}} {{out}}'
+
+        # 1. verify.py --cmd catches UUID nondeterminism
+        v_bad = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', old_cmd, '--json')
+        self.assertEqual(v_bad.returncode, 1)
+        self.assertIn('NONDETERMINISTIC', [c['status'] for c in json.loads(v_bad.stdout)['checkpoints']])
+
+        # 2. Ignore debug_id -> verify.py --cmd passes
+        contract['ignore'] = ['debug_id']
+        contract_path.write_text(json.dumps(contract), encoding='utf-8')
+        v_ok = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', old_cmd, '--json')
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+
+        # 3. Capture old side in Swift
+        old_out = run_dir / 'old.jsonl'
+        cap_old = subprocess.run([str(swift_bin), str(contract_path), str(inputs), str(old_out)], capture_output=True, text=True)
+        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
+        old_meta = json.loads(Path(f'{old_out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(old_meta['tool'], 'record.swift')
+
+        # 4. New side in TypeScript with 2 planted bugs (discount + total)
+        new_ts = self.root / 'new_billing.ts'
+        new_ts.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, errorText, finish, setContract, setInputs, setIsolatedFrom, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            class OrderError extends Error {{}}
+            function parseOrder(o: any) {{
+              if (o.qty <= 0) throw new OrderError("invalid qty");
+              return {{ sub: o.qty * o.price, vip: !!o.vip, tax_exempt: !!o.tax_exempt }};
+            }}
+            function applyDiscount(d: any) {{
+              return {{ ...d, after_disc: d.vip ? Math.floor(d.sub * 85 / 100) : d.sub }};
+            }}
+            function computeTotal(d: any) {{
+              return {{ total: Math.floor(d.after_disc * 110 / 100) }};
+            }}
+            const [, , cPath, iPath, oPath, isoFlag, isoPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            if (isoFlag === "--isolated-from" && isoPath) setIsolatedFrom(isoPath);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              try {{
+                const p = parseOrder(row.order);
+                checkpoint("parse", p);
+                const disc = applyDiscount(p);
+                checkpoint("discount", disc);
+                const tot = computeTotal(disc);
+                checkpoint("total", tot);
+              }} catch (err) {{
+                checkpoint("parse", null, errorText(err));
+              }}
+              if (isoFlag !== "--isolated-from") confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        new_out = run_dir / 'new.jsonl'
+        cap_new = subprocess.run([node, str(new_ts), str(contract_path), str(inputs), str(new_out)], capture_output=True, text=True)
+        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
+
+        # 5. Join -> fingerprint -> groups -> audit
+        sweep = run_dir / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract_path), '--inputs', str(inputs), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)], capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        fp_data = json.loads(fp.stdout)
+        self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
+
+        aud = self.run_tool('audit.py', str(run_dir))
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        self.assertIn('AUDIT PASS', aud.stdout)
+
+        # Verify bugs grouped at exact stages and identical error passed
+        stages_by_id = {cid: g['key'].split(' | ', 1)[0] for g in fp_data['groups'] for cid in g['ids']}
+        self.assertEqual(stages_by_id.get('s-3'), 'discount')
+        self.assertEqual(stages_by_id.get('s-4'), 'discount')
+        self.assertEqual(stages_by_id.get('s-5'), 'total')
+        self.assertEqual(stages_by_id.get('s-6'), 'total')
+        self.assertIn('s-7', fp_data['pass_ids'])
+
+        # 6. Isolated sweep with setIsolatedFrom: honest passes, stale isolated_from_sha fails audit.py --main
+        iso_dir = self.root / 'swift_iso_run'
+        shutil.copytree(run_dir, iso_dir)
+        cap_iso = subprocess.run([node, str(new_ts), str(iso_dir / 'checkpoints.json'), str(iso_dir / 'inputs.jsonl'),
+                                  str(iso_dir / 'new.jsonl'), '--isolated-from', str(iso_dir / 'old.jsonl')],
+                                 capture_output=True, text=True)
+        self.assertEqual(cap_iso.returncode, 0, cap_iso.stderr)
+        self.assertEqual(self.run_tool('join.py', str(iso_dir / 'old.jsonl'), str(iso_dir / 'new.jsonl'),
+                                       '--contract', str(iso_dir / 'checkpoints.json'), '--inputs', str(iso_dir / 'inputs.jsonl'),
+                                       '--split-stages', '-o', str(iso_dir / 'sweep.jsonl')).returncode, 0)
+        iso_fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso_dir}/sweep.jsonl.meta.json',
+                                 str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (iso_dir / 'fingerprint.json').write_text(iso_fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(iso_fp.stdout), iso_dir / 'groups.json')
+        self.assertEqual(self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir)).returncode, 0)
+
+        # Stale isolated_from_sha on record.ts must fail audit.py --main
+        stale_old = self.root / 'stale_swift_old.jsonl'
+        stale_old.write_bytes(old_out.read_bytes() + b'\n')
+        subprocess.run([node, str(new_ts), str(iso_dir / 'checkpoints.json'), str(iso_dir / 'inputs.jsonl'),
+                        str(iso_dir / 'new.jsonl'), '--isolated-from', str(stale_old)], check=True, capture_output=True, text=True)
+        self.run_tool('join.py', str(iso_dir / 'old.jsonl'), str(iso_dir / 'new.jsonl'),
+                      '--contract', str(iso_dir / 'checkpoints.json'), '--inputs', str(iso_dir / 'inputs.jsonl'),
+                      '--split-stages', '-o', str(iso_dir / 'sweep.jsonl'))
+        stale_fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso_dir}/sweep.jsonl.meta.json',
+                                   str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (iso_dir / 'fingerprint.json').write_text(stale_fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(stale_fp.stdout), iso_dir / 'groups.json')
+        stale_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
+        self.assertEqual(stale_aud.returncode, 1, stale_aud.stdout)
+        iso_chk = next(c for c in json.loads(stale_aud.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertEqual(iso_chk['status'], 'FAIL')
+        self.assertIn('isolated_from_sha', iso_chk['detail'])
+
 
 if __name__ == '__main__':
     unittest.main()

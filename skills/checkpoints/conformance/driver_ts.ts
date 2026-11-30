@@ -1,0 +1,103 @@
+import * as fs from "node:fs";
+import {
+  begin,
+  checkpoint,
+  confirmEntry,
+  end,
+  errorText,
+  finish,
+  setContract,
+  setInputs,
+  setIsolatedFrom,
+  setOutput,
+} from "../record.ts";
+
+class Point {
+  y: number;
+  x: number;
+  constructor(x: number, y: number) {
+    this.y = y;
+    this.x = x;
+  }
+}
+
+class Node {
+  label: string;
+  next: Node | null = null;
+  constructor(label: string) {
+    this.label = label;
+  }
+}
+
+class OrderError extends Error {}
+
+const [, , contractPath, inputsPath, outPath, isoFlag, isoPath] = process.argv;
+setContract(contractPath!);
+setInputs(inputsPath!);
+if (isoFlag === "--isolated-from" && isoPath) {
+  setIsolatedFrom(isoPath);
+}
+setOutput(outPath!);
+
+const lines = fs
+  .readFileSync(inputsPath!, "utf8")
+  .split("\n")
+  .filter((l) => l.trim().length > 0);
+
+for (const line of lines) {
+  const row = JSON.parse(line) as { id: string; case: string };
+  begin(row.id);
+  if (row.case === "all") {
+    checkpoint("primitives", {
+      zero: 0,
+      int: -42,
+      float: 3.5,
+      bool_t: true,
+      bool_f: false,
+      null: null,
+      str: 'café "😀"\n\t\\',
+      nan: Number.NaN,
+      inf: Number.POSITIVE_INFINITY,
+      ninf: Number.NEGATIVE_INFINITY,
+      bytes: new Uint8Array([0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]),
+    });
+    checkpoint("ordering", {
+      uni: { "\u{1F600}": 1, "\uFFFD": 2 },
+      str_set: new Set(["\u{1F600}", "\uFFFD"]),
+      int_set: new Set([3, 1, 2]),
+      obj: new Point(1, 2),
+    });
+    const node = new Node("root");
+    node.next = node;
+    checkpoint("limits", {
+      dict: { a: { b: { c: 1 } } },
+      arr: { a: { b: [1] } },
+      set: { a: { b: new Set([1]) } },
+      cycle: node,
+    });
+    checkpoint("ignored", {
+      trace: 99,
+      keep: 1,
+      items: [{ tmp: 1, v: 2 }],
+      nested: { secret: "x", ok: 2 },
+    });
+    checkpoint("step", 10);
+    checkpoint("mid", { k: "v" });
+    checkpoint("step", 20);
+    checkpoint("flag", true);
+    checkpoint("label", "hi");
+    checkpoint("items_list", [1, 2, 3]);
+    checkpoint("empty_list", []);
+    checkpoint("empty_dict", {});
+    checkpoint("nil_val", null);
+    if (isoFlag !== "--isolated-from") confirmEntry(true);
+  } else if (row.case === "err_msg") {
+    checkpoint("err", null, errorText(new OrderError("  bad input  ")));
+    if (isoFlag !== "--isolated-from") confirmEntry(true);
+  } else if (row.case === "err_empty") {
+    checkpoint("err", null, errorText(new OrderError("")));
+    if (isoFlag !== "--isolated-from") confirmEntry(true);
+  }
+  end();
+}
+finish();

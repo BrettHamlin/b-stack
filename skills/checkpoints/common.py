@@ -402,6 +402,41 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
+def parse_perturb_spec(spec: str | None) -> tuple[str, int | None] | None:
+    """Parse CHECKPOINTS_PERTURB ('name' or 'name#n' with 1-based n) into (name, occurrence)."""
+    if not spec or not spec.strip():
+        return None
+    raw = spec.strip()
+    if '#' in raw:
+        name, occ_str = raw.rsplit('#', 1)
+        if name and occ_str.isdigit() and int(occ_str) >= 1:
+            return name, int(occ_str)
+    return raw, None
+
+
+def perturb_serialized_value(value: Any) -> Any:
+    """Deterministic type-aware perturbation on a serialized JSON value (see FORMAT.md)."""
+    if value is None:
+        return '__perturbed__'
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value + 1
+    if isinstance(value, str):
+        return value + 'x'
+    if isinstance(value, list):
+        return value[:-1] if value else ['__perturbed__']
+    if isinstance(value, dict):
+        out = dict(value)
+        if out:
+            drop_key = sorted(out.keys(), key=str)[-1]
+            del out[drop_key]
+        else:
+            out['__perturbed__'] = 1
+        return out
+    return '__perturbed__'
+
+
 def number_checkpoints(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Turn repeated checkpoint names into name#1, name#2, ... in call order."""
     totals: dict[str, int] = {}
