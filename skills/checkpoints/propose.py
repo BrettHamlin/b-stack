@@ -31,6 +31,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
+    diff_path,
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
     add_sys_paths,
@@ -335,7 +336,16 @@ def propose(
 
         flags: list[str] = []
         if not deterministic:
-            flags.append('NONDETERMINISTIC')
+            # Name the field that changed between runs, so it can go straight into "ignore".
+            field = None
+            for runs1, runs2 in zip(pass1_outputs[dotted], pass2_outputs[dotted]):
+                for e1, e2 in zip(runs1, runs2):
+                    if e1 != e2:
+                        field = diff_path(json.loads(e1), json.loads(e2))
+                        break
+                if field:
+                    break
+            flags.append(f'NONDETERMINISTIC({field})' if field else 'NONDETERMINISTIC')
         if too_coarse:
             flags.append('TOO COARSE')
         if returns_none:

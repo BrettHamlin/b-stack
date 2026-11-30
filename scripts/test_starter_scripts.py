@@ -2836,6 +2836,16 @@ class FingerprintTests(unittest.TestCase):
                                   capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_proportional_warning_on_a_value_that_drops_to_zero(self) -> None:
+        # A bulk discount the new side never applies: actual is 0, the gap is the whole expected value.
+        zeroed = lambda i, n: {'id': i, 'tags': [], 'stages': [
+            {'name': 'price', 'expected': {'bulk_off': n}, 'actual': {'bulk_off': 0}, 'error': None}]}
+        rows = [zeroed('a', 3), zeroed('b', 40), zeroed('c', 900), zeroed('d', 20000)]
+        prop = [w for w in self.run_json(rows)['warnings'] if w['type'] == 'PROPORTIONAL']
+        self.assertEqual(len(prop), 1)
+        self.assertEqual(prop[0]['ratio'], 0)
+        self.assertEqual(len(prop[0]['keys']), 4)
+
     def test_float_noise_does_not_shift_the_gap_bucket(self) -> None:
         data = [{'id': 'pay1', 'tags': [], 'stages': [
             {'name': 'gross', 'expected': {'pay': 1000.25}, 'actual': {'pay': 1000.26}, 'error': None}]}]
@@ -2911,7 +2921,7 @@ class FingerprintTests(unittest.TestCase):
         table = self.run_fp(make_distinct(51, per_key=1))
         self.assertIn('WARNING TOO FINE: 51 keys have count 1 or 2 (limit 50)', table.stdout)
 
-    def test_shifted_warning_on_same_nonzero_len_gap_and_not_on_len_zero(self) -> None:
+    def test_shifted_warning_on_a_shared_len_gap_including_len_zero(self) -> None:
         # Fixed-length insertion (+6) at three different offset buckets -> SHIFTED fires.
         ins = lambda i, pre: {'id': i, 'tags': [], 'stages': [
             {'name': 'fmt', 'expected': pre + 'body', 'actual': pre + '[MARK]body', 'error': None}]}
@@ -2928,11 +2938,17 @@ class FingerprintTests(unittest.TestCase):
         table = self.run_fp(rows)
         self.assertIn('WARNING SHIFTED: 3 keys on fmt | - share len+6', table.stdout)
 
-        # Same-length edits (len=0) at different offsets -> SHIFTED must NOT fire.
-        same_len = lambda i, pre: {'id': i, 'tags': [], 'stages': [
-            {'name': 'fmt', 'expected': pre + 'a', 'actual': pre + 'b', 'error': None}]}
-        res_zero = self.run_json([same_len('z1', 'x' * 5), same_len('z2', 'x' * 30)])
-        self.assertEqual([w for w in res_zero['warnings'] if w['type'] == 'SHIFTED'], [])
+        # Right-aligned money missing its thousands separator keeps the width (len=0) while the
+        # difference moves with the line it's on: SHIFTED must still fire.
+        padded = lambda i, lines: {'id': i, 'tags': [], 'stages': [
+            {'name': 'fmt', 'expected': lines + f"{'$1,059.49':>14}", 'actual': lines + f"{'$1059.49':>14}", 'error': None}]}
+        res_zero = self.run_json([padded('z1', 'x' * 2), padded('z2', 'x' * 30)])
+        zero = [w for w in res_zero['warnings'] if w['type'] == 'SHIFTED']
+        self.assertEqual(len(zero), 1)
+        self.assertEqual(zero[0]['len_gap'], 'len=0')
+        # A different length gap on the same field is not part of the same proposal.
+        res_mixed = self.run_json([padded('m1', 'x'), ins('m2', 'x' * 30)])
+        self.assertEqual([w for w in res_mixed['warnings'] if w['type'] == 'SHIFTED'], [])
 
     def test_universal_warning_at_95_percent_and_above(self) -> None:
         make_fail = lambda i: {'id': f'f{i}', 'tags': [], 'stages': [
@@ -3362,6 +3378,36 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(info['len_new'], len('secret-prefix-') + 3000)
         self.assertNotIn('secret-prefix', chk.stdout)
 
+    def test_nondeterministic_names_the_field_in_verify_and_propose(self) -> None:
+        self.write_pkg('nd_pkg', {
+            '__init__.py': '''
+                _seq = [0]
+
+                def stamp(x):
+                    _seq[0] += 1
+                    return {'value': x * 2, 'meta': {'seq': _seq[0]}}
+
+                def total(d):
+                    return d['value'] + 1
+
+                def run(x):
+                    return total(stamp(x))
+            ''',
+        })
+        inputs = self.write_jsonl('nd_in.jsonl', [{'id': 'n1', 'x': 1}, {'id': 'n2', 'x': 2}])
+        contract = self.root / 'nd.json'
+        contract.write_text(json.dumps({'entry': 'nd_pkg.run', 'input': 'x', 'checkpoints': [
+            {'name': 'stamp', 'target': 'nd_pkg.stamp', 'why': 'w'},
+            {'name': 'total', 'target': 'nd_pkg.total', 'why': 'w'}]}), encoding='utf-8')
+        v = self.run_tool('verify.py', str(contract), str(inputs), '--path', str(self.root), '--json')
+        stamp = json.loads(v.stdout)['checkpoints'][0]
+        self.assertEqual((stamp['status'], stamp['field']), ('NONDETERMINISTIC', 'meta.seq'))
+        p = self.run_tool('propose.py', '--entry', 'nd_pkg.run', str(inputs), '--input-field', 'x',
+                          '--path', str(self.root), '--json')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        flags = {c['target']: c['flags'] for c in json.loads(p.stdout)['candidates']}
+        self.assertIn('NONDETERMINISTIC(meta.seq)', flags['nd_pkg.stamp'])
+
     def test_verify_detects_nondeterministic_not_localized_and_invisible(self) -> None:
         self.write_pkg('ver_pkg', {
             '__init__.py': '''
@@ -3564,6 +3610,34 @@ class CheckpointsTests(unittest.TestCase):
         import common as cp_common
         py_ser = cp_common.serialize({'obj': {'\U0001f600': 1, '\ufffd': 2}, 'set': {'\U0001f600', '\ufffd'}, 'map': {'\U0001f600': 1, '\ufffd': 2}})
         self.assertEqual(cp_common.canonical_json(u_val), cp_common.canonical_json(py_ser))
+
+    def test_record_ts_applies_the_contract_ignore_like_python(self) -> None:
+        bun = shutil.which('bun')
+        if not bun:
+            self.skipTest('bun not on PATH')
+        contract = self.root / 'c.json'
+        contract.write_text(json.dumps({'entry': 'm.run', 'input': 'x', 'ignore': ['trace'], 'checkpoints': [
+            {'name': 'a', 'target': 'm.a', 'why': 'w', 'ignore': ['items[].tmp', '*.secret']}]}), encoding='utf-8')
+        value = {'trace': 7, 'keep': 1, 'items': [{'tmp': 1, 'v': 2}], 'nested': {'secret': 1, 'ok': 2}}
+        driver = self.root / 'drv.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setContract }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            setContract({json.dumps(str(contract))});
+            begin("i1");
+            checkpoint("a", {json.dumps(value)});
+            end();
+        '''), encoding='utf-8')
+        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])['checkpoints'][0]['value']
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import common
+            want = common.apply_ignore(common.serialize(value), common.load_contract(contract)['checkpoints'][0]['ignore'])
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        self.assertEqual(got, want)
+        self.assertEqual(got, {'items': [{'v': 2}], 'keep': 1, 'nested': {'ok': 2}})
 
     def test_in_place_arg_capture_propose_returns_none_and_verify(self) -> None:
         self.write_pkg('mut_pkg', {

@@ -30,6 +30,7 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from capture_py import capture_records  # noqa: E402
 from common import (  # noqa: E402
+    diff_path,
     CheckpointsError,
     TOOL_VERSION,
     add_sys_paths,
@@ -115,10 +116,19 @@ def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]
                 bad.setdefault(base, [])
                 if rec_id not in bad[base]:
                     bad[base].append(rec_id)
+                if c1 is not None and c2 is not None and base not in NONDET_FIELDS:
+                    field = diff_path(c1.get('value'), c2.get('value'))
+                    if field:
+                        NONDET_FIELDS[base] = field
     return bad
 
 
+# First field that differed between the two runs, per checkpoint (filled by _find_nondeterministic).
+NONDET_FIELDS: dict[str, str] = {}
+
+
 def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> dict[str, Any]:
+    NONDET_FIELDS.clear()
     clean1 = capture_records(contract, inputs)
     clean2 = capture_records(contract, inputs)
     nondet = _find_nondeterministic(clean1, clean2)
@@ -140,7 +150,9 @@ def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> d
                 'name': cp_name,
                 'target': cp['target'],
                 'status': 'NONDETERMINISTIC',
-                'detail': f'differed across two runs on {len(nondet[cp_name])} input(s)',
+                'detail': (f'differed across two runs on {len(nondet[cp_name])} input(s)'
+                           + (f', first at field {NONDET_FIELDS[cp_name]!r}' if cp_name in NONDET_FIELDS else '')),
+                'field': NONDET_FIELDS.get(cp_name),
                 'inputs': nondet[cp_name][:5],
             })
             continue

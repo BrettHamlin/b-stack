@@ -323,9 +323,11 @@ def proportional_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict
         if not ratios:
             continue
         mid = ratios[len(ratios) // 2]
+        # A ratio of exactly 0 is "the new side gives 0" (a dropped discount, a missing fee): the gap is
+        # the whole expected value, so it lands in a different bucket for every size, like any ratio.
         near = sum(1 for r in ratios if abs(r - mid) <= PROPORTIONAL_TOL * mid)
         # A group can also hold inputs with a second bug on the same field; a majority must agree.
-        if mid <= 0 or abs(mid - 1) < PROPORTIONAL_TOL or near <= PROPORTIONAL_SHARE * len(items):
+        if mid < 0 or abs(mid - 1) < PROPORTIONAL_TOL or near <= PROPORTIONAL_SHARE * len(items):
             continue
         by_field[f'{stage} | {field}'].append((mid, key))
     warnings = []
@@ -354,8 +356,9 @@ def proportional_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict
 
 
 def shifted_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Two or more changed string keys on one stage and field sharing a nonzero length gap
-    and differing only in offset bucket: probably one bug at different positions."""
+    """Two or more changed string keys on one stage and field sharing a length gap and differing only
+    in offset bucket: probably one bug at different positions. len=0 counts too: padded or fixed-width
+    output (a right-aligned amount missing its comma) keeps the length while the position moves."""
     by_len: dict[tuple[str, str, str], list[str]] = defaultdict(list)
     for key in grouped:
         stage, field, kind, detail = key.split(' | ', 3)
@@ -365,7 +368,7 @@ def shifted_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str,
         if len(parts) != 2:
             continue
         offset_bucket, len_part = parts
-        if offset_bucket not in OFFSET_BUCKETS or not len_part.startswith('len') or len_part == 'len=0':
+        if offset_bucket not in OFFSET_BUCKETS or not len_part.startswith('len'):
             continue
         by_len[(stage, field, len_part)].append(key)
 

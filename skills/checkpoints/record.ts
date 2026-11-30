@@ -63,8 +63,68 @@ export function contractSha(path: string): string {
   return sha256Bytes(Buffer.from(canonical, "utf8"));
 }
 
+// Field paths the contract says to drop, per checkpoint name (top-level "ignore" first, then the
+// checkpoint's own), applied after serialization exactly as capture_py.py does.
+let ignoreByName = new Map<string, string[]>();
+
+function parseIgnorePath(pattern: string): string[] {
+  const tokens: string[] = [];
+  for (const part of pattern.split(".")) {
+    if (!part) continue;
+    let rest = part;
+    while (rest.length) {
+      const pos = rest.indexOf("[]");
+      if (pos === -1) {
+        tokens.push(rest);
+        break;
+      }
+      if (pos > 0) tokens.push(rest.slice(0, pos));
+      tokens.push("[]");
+      rest = rest.slice(pos + 2);
+    }
+  }
+  return tokens;
+}
+
+function dropPath(value: unknown, tokens: string[]): unknown {
+  if (!tokens.length) return value;
+  const [head, ...rest] = tokens;
+  if (head === "[]") {
+    if (!Array.isArray(value)) return value;
+    return rest.length ? value.map((item) => dropPath(item, rest)) : [];
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const rec = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(rec)) {
+    if (!rest.length) {
+      if (head === "*" || k === head) continue;
+      out[k] = rec[k];
+    } else {
+      out[k] = head === "*" || k === head ? dropPath(rec[k], rest) : rec[k];
+    }
+  }
+  return out;
+}
+
+export function applyIgnore(value: unknown, patterns: string[] | undefined): unknown {
+  let out = value;
+  for (const pat of patterns ?? []) {
+    const tokens = parseIgnorePath(pat);
+    if (tokens.length) out = dropPath(out, tokens);
+  }
+  return out;
+}
+
 export function setContract(path: string): string {
   contractHash = contractSha(path);
+  const contract = JSON.parse(fs.readFileSync(path, "utf8"));
+  const shared: string[] = Array.isArray(contract.ignore) ? contract.ignore : [];
+  ignoreByName = new Map();
+  for (const cp of contract.checkpoints ?? []) {
+    const own: string[] = Array.isArray(cp.ignore) ? cp.ignore : [];
+    ignoreByName.set(cp.name, [...shared, ...own.filter((p) => !shared.includes(p))]);
+  }
   const stampPath = `${path}.verified.json`;
   verifyStampHash = fs.existsSync(stampPath) ? sha256Bytes(fs.readFileSync(stampPath)) : null;
   return contractHash;
@@ -214,7 +274,7 @@ export function checkpoint(name: string, value: unknown, error: string | null = 
   }
   currentEvents.push({
     name,
-    value: error ? null : serialize(value, defaultMaxDepth),
+    value: error ? null : applyIgnore(serialize(value, defaultMaxDepth), ignoreByName.get(name)),
     error: error ?? null,
   });
 }

@@ -76,6 +76,30 @@ def _drop_path(value: Any, tokens: list[str]) -> Any:
     return value
 
 
+def diff_path(a: Any, b: Any, path: str = '') -> str | None:
+    """Path of the first difference between two serialized values, in the syntax ignore uses
+    (dot-separated keys, [] for list items, - for the value itself), or None when they're equal."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for key in sorted(set(a) | set(b), key=str):
+            sub = f'{path}.{key}' if path else str(key)
+            if key not in a or key not in b:
+                return sub
+            found = diff_path(a[key], b[key], sub)
+            if found is not None:
+                return found
+        return None
+    if isinstance(a, list) and isinstance(b, list):
+        item = f'{path}[]' if path else '[]'
+        for x, y in zip(a, b):
+            found = diff_path(x, y, item)
+            if found is not None:
+                return found
+        return item if len(a) != len(b) else None
+    if type(a) is type(b) and a == b:
+        return None
+    return path or '-'
+
+
 def apply_ignore(value: Any, patterns: list[str] | None) -> Any:
     """Drop field paths from a serialized value."""
     if not patterns:

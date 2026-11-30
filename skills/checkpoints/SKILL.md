@@ -147,7 +147,9 @@ for (const item of inputs) {
 finish();
 ```
 
-Pass an error string as the third argument (`checkpoint("totals", null, err.message)`) and stop that input when a stage throws.
+When a stage throws, pass the error as the third argument and stop that input. Use the same text `capture_py.py` records, `<ExceptionType>: <message>` (for example `checkpoint("totals", null, `${err.name}: ${err.message}`)` with `err.name` set to the Python exception's class name), or inputs both sides reject the same way will show up as failures.
+
+After `setContract`, `checkpoint()` drops the contract's `ignore` paths itself, the same way `capture_py.py` does. A `view` is language-specific, so the new side passes the view's result (for example the same text a `.pformat` would give), not the raw object.
 
 ## 4. Join and inner-loop check (`join.py`)
 
