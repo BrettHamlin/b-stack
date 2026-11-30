@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Join old and new checkpoint captures into fingerprint.py JSONL, or check one input fast.
+
+Usage:
+  python3 join.py old.jsonl new.jsonl [--contract checkpoints.json] [--inputs inputs.jsonl] [-o out.jsonl]
+  python3 join.py check old.jsonl new.jsonl [--id ID] [--contract checkpoints.json]
+
+Join mode emits one JSONL line per id present on both sides:
+  {"id": str, "tags": [str], "stages": [{"name": str, "expected": ..., "actual": ..., "error": str|null}]}
+
+Check mode prints the first differing checkpoint with no payload text:
+  {"stage": str|null, "field": str|null, "first_diff_byte": int|null, "len_old": int, "len_new": int}
+
+Exit 0 on success, 2 on usage or input error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (  # noqa: E402
+    CheckpointsError,
+    canonical_json,
+    load_contract,
+    load_jsonl,
+)
+
+CALL_SUFFIX_RE = re.compile(r'^(.*)#(\d+)$')
+
+
+def _split_name(name: str) -> tuple[str, int]:
+    match = CALL_SUFFIX_RE.match(name)
+    if match:
+        return match.group(1), int(match.group(2))
+    return name, 0
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def exact_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if _is_number(a) and _is_number(b):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(exact_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return False
+        return all(exact_equal(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
+def _first_diff_field_and_leaves(expected: Any, actual: Any, path: str = '') -> tuple[str, Any, Any]:
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in sorted(set(expected) | set(actual)):
+            subpath = f'{path}.{key}' if path else str(key)
+            if key not in actual:
+                return subpath, expected[key], None
+            if key not in expected:
+                return subpath, None, actual[key]
+            if not exact_equal(expected[key], actual[key]):
+                return _first_diff_field_and_leaves(expected[key], actual[key], subpath)
+        return path or '-', expected, actual
+
+    if isinstance(expected, list) and isinstance(actual, list):
+        item_path = f'{path}[]' if path else '[]'
+        for exp_item, act_item in zip(expected, actual):
+            if not exact_equal(exp_item, act_item):
+                return _first_diff_field_and_leaves(exp_item, act_item, item_path)
+        if len(actual) < len(expected):
+            return item_path, expected[len(actual)], None
+        if len(actual) > len(expected):
+            return item_path, None, actual[len(expected)]
+        return path or '-', expected, actual
+
+    return path or '-', expected, actual
+
+
+def _to_bytes(exp_val: Any, act_val: Any) -> tuple[bytes, bytes]:
+    if isinstance(exp_val, str) and isinstance(act_val, str):
+        return exp_val.encode('utf-8'), act_val.encode('utf-8')
+    return canonical_json(exp_val).encode('utf-8'), canonical_json(act_val).encode('utf-8')
+
+
+def _first_diff_byte(a: bytes, b: bytes) -> int:
+    limit = min(len(a), len(b))
+    for i in range(limit):
+        if a[i] != b[i]:
+            return i
+    return limit
+
+
+def _validate_capture(records: list[dict[str, Any]], label: str) -> dict[str, dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        cps = rec.get('checkpoints')
+        if not isinstance(cps, list):
+            raise CheckpointsError(f'{label} record {rec["id"]!r}: missing list "checkpoints"')
+        for idx, cp in enumerate(cps):
+            if not isinstance(cp, dict) or not isinstance(cp.get('name'), str):
+                raise CheckpointsError(f'{label} record {rec["id"]!r}: checkpoints[{idx}] needs string "name"')
+        by_id[rec['id']] = rec
+    return by_id
+
+
+def _ordered_stage_names(
+    old_cps: list[dict[str, Any]],
+    new_cps: list[dict[str, Any]],
+    contract_order: list[str] | None,
+) -> list[str]:
+    all_names: list[str] = []
+    seen: set[str] = set()
+    for cp in old_cps + new_cps:
+        name = cp['name']
+        if name not in seen:
+            seen.add(name)
+            all_names.append(name)
+
+    if contract_order is not None:
+        base_rank = {base: idx for idx, base in enumerate(contract_order)}
+        fallback_rank: dict[str, int] = {}
+        next_rank = len(base_rank)
+        for name in all_names:
+            base, _ = _split_name(name)
+            if base not in base_rank and base not in fallback_rank:
+                fallback_rank[base] = next_rank
+                next_rank += 1
+
+        def sort_key(name: str) -> tuple[int, int]:
+            base, num = _split_name(name)
+            rank = base_rank[base] if base in base_rank else fallback_rank[base]
+            return (rank, num)
+
+        return sorted(all_names, key=sort_key)
+
+    base_order: dict[str, int] = {}
+    for name in all_names:
+        base, _ = _split_name(name)
+        if base not in base_order:
+            base_order[base] = len(base_order)
+    return sorted(all_names, key=lambda n: (base_order[_split_name(n)[0]], _split_name(n)[1]))
+
+
+def join_pair(
+    old_rec: dict[str, Any],
+    new_rec: dict[str, Any],
+    *,
+    contract_order: list[str] | None = None,
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    old_cps = old_rec['checkpoints']
+    new_cps = new_rec['checkpoints']
+    old_map = {cp['name']: cp for cp in old_cps}
+    new_map = {cp['name']: cp for cp in new_cps}
+
+    stages: list[dict[str, Any]] = []
+    for name in _ordered_stage_names(old_cps, new_cps, contract_order):
+        o = old_map.get(name)
+        n = new_map.get(name)
+        o_err = o.get('error') if o else None
+        n_err = n.get('error') if n else None
+        err = n_err if (n_err is not None and n_err != '') else (o_err if (o_err is not None and o_err != '') else None)
+        stages.append({
+            'name': name,
+            'expected': o.get('value') if o else None,
+            'actual': n.get('value') if n else None,
+            'error': err,
+        })
+        if err is not None:
+            break
+
+    return {
+        'id': old_rec['id'],
+        'tags': list(tags) if tags else [],
+        'stages': stages,
+    }
+
+
+def join_captures(
+    old_records: list[dict[str, Any]],
+    new_records: list[dict[str, Any]],
+    *,
+    contract: dict[str, Any] | None = None,
+    tags_by_id: dict[str, list[str]] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    old_map = _validate_capture(old_records, 'old')
+    new_map = _validate_capture(new_records, 'new')
+    contract_order = [cp['name'] for cp in contract['checkpoints']] if contract else None
+
+    warnings: list[str] = []
+    missing_new = [rec['id'] for rec in old_records if rec['id'] not in new_map]
+    missing_old = [rec['id'] for rec in new_records if rec['id'] not in old_map]
+    if missing_new:
+        sample = ', '.join(missing_new[:5]) + (' ...' if len(missing_new) > 5 else '')
+        warnings.append(f'WARNING: {len(missing_new)} id(s) missing on new side: {sample}')
+    if missing_old:
+        sample = ', '.join(missing_old[:5]) + (' ...' if len(missing_old) > 5 else '')
+        warnings.append(f'WARNING: {len(missing_old)} id(s) missing on old side: {sample}')
+
+    joined: list[dict[str, Any]] = []
+    tags_lookup = tags_by_id or {}
+    for old_rec in old_records:
+        rec_id = old_rec['id']
+        if rec_id not in new_map:
+            continue
+        joined.append(join_pair(
+            old_rec,
+            new_map[rec_id],
+            contract_order=contract_order,
+            tags=tags_lookup.get(rec_id, []),
+        ))
+    return joined, warnings
+
+
+def check_pair(
+    old_rec: dict[str, Any],
+    new_rec: dict[str, Any],
+    *,
+    contract: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    contract_order = [cp['name'] for cp in contract['checkpoints']] if contract else None
+    joined = join_pair(old_rec, new_rec, contract_order=contract_order)
+    for stage in joined['stages']:
+        if stage['error'] is not None:
+            old_map = {cp['name']: cp for cp in old_rec['checkpoints']}
+            new_map = {cp['name']: cp for cp in new_rec['checkpoints']}
+            o_err = (old_map.get(stage['name'], {}).get('error') or '').encode('utf-8')
+            n_err = (new_map.get(stage['name'], {}).get('error') or '').encode('utf-8')
+            return {
+                'stage': stage['name'],
+                'field': '-',
+                'first_diff_byte': _first_diff_byte(o_err, n_err),
+                'len_old': len(o_err),
+                'len_new': len(n_err),
+            }
+        if not exact_equal(stage['expected'], stage['actual']):
+            field, exp_leaf, act_leaf = _first_diff_field_and_leaves(stage['expected'], stage['actual'])
+            b_old, b_new = _to_bytes(exp_leaf, act_leaf)
+            return {
+                'stage': stage['name'],
+                'field': field,
+                'first_diff_byte': _first_diff_byte(b_old, b_new),
+                'len_old': len(b_old),
+                'len_new': len(b_new),
+            }
+    return {
+        'stage': None,
+        'field': None,
+        'first_diff_byte': None,
+        'len_old': 0,
+        'len_new': 0,
+    }
+
+
+def _load_tags(inputs_path: str | None) -> dict[str, list[str]]:
+    if not inputs_path:
+        return {}
+    records = load_jsonl(inputs_path)
+    tags_by_id: dict[str, list[str]] = {}
+    for rec in records:
+        tags = rec.get('tags', [])
+        if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+            raise CheckpointsError(f'{inputs_path}: record {rec["id"]!r} "tags" must be a list of strings')
+        tags_by_id[rec['id']] = tags
+    return tags_by_id
+
+
+def _run_check(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog='join.py check', description='Find the first differing checkpoint for one input.')
+    parser.add_argument('old', help='Old capture JSONL')
+    parser.add_argument('new', help='New capture JSONL')
+    parser.add_argument('--id', dest='target_id', help='Input id to compare (optional if files have 1 input)')
+    parser.add_argument('--contract', help='Optional checkpoints.json for stage order')
+    args = parser.parse_args(argv)
+
+    try:
+        old_records = load_jsonl(args.old)
+        new_records = load_jsonl(args.new)
+        old_map = _validate_capture(old_records, 'old')
+        new_map = _validate_capture(new_records, 'new')
+        contract = load_contract(args.contract) if args.contract else None
+
+        target_id = args.target_id
+        if target_id is None:
+            if len(old_records) == 1 and len(new_records) == 1 and old_records[0]['id'] == new_records[0]['id']:
+                target_id = old_records[0]['id']
+            else:
+                raise CheckpointsError('check requires --id when inputs do not have a single matching record')
+        if target_id not in old_map:
+            raise CheckpointsError(f'id {target_id!r} not found in {args.old}')
+        if target_id not in new_map:
+            raise CheckpointsError(f'id {target_id!r} not found in {args.new}')
+
+        result = check_pair(old_map[target_id], new_map[target_id], contract=contract)
+    except CheckpointsError as exc:
+        print(f'join.py: {exc}', file=sys.stderr)
+        return 2
+
+    print(canonical_json(result))
+    return 0
+
+
+def _run_join(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog='join.py', description='Join old and new captures into fingerprint JSONL.')
+    parser.add_argument('old', help='Old capture JSONL')
+    parser.add_argument('new', help='New capture JSONL')
+    parser.add_argument('--contract', help='Optional checkpoints.json for stage order')
+    parser.add_argument('--inputs', help='Optional inputs JSONL to carry over tags')
+    parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
+    args = parser.parse_args(argv)
+
+    try:
+        old_records = load_jsonl(args.old)
+        new_records = load_jsonl(args.new)
+        contract = load_contract(args.contract) if args.contract else None
+        tags_by_id = _load_tags(args.inputs)
+        joined, warnings = join_captures(old_records, new_records, contract=contract, tags_by_id=tags_by_id)
+    except CheckpointsError as exc:
+        print(f'join.py: {exc}', file=sys.stderr)
+        return 2
+
+    for w in warnings:
+        print(w, file=sys.stderr)
+
+    lines = [canonical_json(rec) for rec in joined]
+    payload = ('\n'.join(lines) + '\n') if lines else ''
+    if args.out:
+        try:
+            Path(args.out).write_text(payload, encoding='utf-8')
+        except OSError as exc:
+            print(f'join.py: cannot write {args.out}: {exc}', file=sys.stderr)
+            return 2
+    else:
+        sys.stdout.write(payload)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == 'check':
+        return _run_check(args[1:])
+    return _run_join(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

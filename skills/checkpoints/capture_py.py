@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Capture checkpoint outputs from a Python implementation using checkpoints.json.
+
+Usage:
+  python3 capture_py.py checkpoints.json inputs.jsonl [--path DIR ...] [-o OUT.jsonl]
+
+Each output JSONL line has:
+  {"id": str, "checkpoints": [{"name": str, "value": ..., "error": str|null}]}
+
+Repeated calls to the same checkpoint within one input become name#1, name#2, ...
+If a checkpoint raises, its error is recorded and that input stops. If the entry
+raises outside any checkpoint, the error is recorded on a final "__entry__" checkpoint.
+
+Exit 0 on success, 2 on usage or input error.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import functools
+import inspect
+import json
+from pathlib import Path
+import sys
+from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (  # noqa: E402
+    CheckpointsError,
+    DEFAULT_MAX_DEPTH,
+    add_sys_paths,
+    canonical_json,
+    load_contract,
+    load_jsonl,
+    number_checkpoints,
+    resolve_dotted,
+    serialize,
+)
+
+
+class _RunState:
+    def __init__(self, max_depth: int, perturb: dict[str, Callable[[Any], Any]] | None = None) -> None:
+        self.max_depth = max_depth
+        self.perturb = perturb or {}
+        self.events: list[dict[str, Any]] = []
+        self.error_recorded = False
+
+
+def _format_error(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    return f'{type(exc).__name__}: {msg}' if msg else type(exc).__name__
+
+
+def _package_prefixes(entry: str, checkpoints: list[dict[str, Any]]) -> set[str]:
+    prefixes = {entry.split('.', 1)[0]}
+    for cp in checkpoints:
+        prefixes.add(cp['target'].split('.', 1)[0])
+    return prefixes
+
+
+def _in_packages(mod_name: str, prefixes: set[str]) -> bool:
+    return any(mod_name == p or mod_name.startswith(p + '.') for p in prefixes)
+
+
+def capture_records(
+    contract: dict[str, Any],
+    inputs: list[dict[str, Any]],
+    *,
+    perturb: dict[str, Callable[[Any], Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Run contract['entry'] over inputs while recording all configured checkpoints."""
+    entry_dotted = contract['entry']
+    input_field = contract['input']
+    cp_specs = contract['checkpoints']
+    max_depth = contract.get('serialize', {}).get('max_depth', DEFAULT_MAX_DEPTH)
+
+    _, _, entry_fn = resolve_dotted(entry_dotted)
+    if not callable(entry_fn):
+        raise CheckpointsError(f'entry {entry_dotted!r} is not callable')
+
+    prefixes = _package_prefixes(entry_dotted, cp_specs)
+    active_state: list[_RunState | None] = [None]
+    patches: list[tuple[Any, str, Any]] = []
+
+    try:
+        # Resolve all targets first before patching.
+        resolved_targets: list[tuple[str, Any, str, Any]] = []
+        for spec in cp_specs:
+            parent, attr_name, target_obj = resolve_dotted(spec['target'])
+            if not callable(target_obj):
+                raise CheckpointsError(f'checkpoint target {spec["target"]!r} is not callable')
+            resolved_targets.append((spec['name'], parent, attr_name, target_obj))
+
+        for cp_name, parent, attr_name, target_obj in resolved_targets:
+            raw_descriptor = parent.__dict__.get(attr_name) if isinstance(parent, type) else None
+            is_static = isinstance(raw_descriptor, staticmethod)
+            is_class = isinstance(raw_descriptor, classmethod)
+            func_to_wrap = raw_descriptor.__func__ if (is_static or is_class) else target_obj
+
+            @functools.wraps(func_to_wrap)
+            def _make_wrapper(fn: Any, name: str) -> Any:
+                @functools.wraps(fn)
+                def wrapper(*args: Any, **kwargs: Any) -> Any:
+                    state = active_state[0]
+                    if state is None:
+                        return fn(*args, **kwargs)
+                    try:
+                        result = fn(*args, **kwargs)
+                    except Exception as exc:
+                        if not state.error_recorded:
+                            state.events.append({'name': name, 'value': None, 'error': _format_error(exc)})
+                            state.error_recorded = True
+                        raise
+                    if name in state.perturb:
+                        result = state.perturb[name](result)
+                    if not state.error_recorded:
+                        state.events.append({
+                            'name': name,
+                            'value': serialize(result, max_depth=state.max_depth),
+                            'error': None,
+                        })
+                    return result
+                return wrapper
+
+            wrapped_fn = _make_wrapper(func_to_wrap, cp_name)
+            if is_static:
+                replacement: Any = staticmethod(wrapped_fn)
+                original_for_restore: Any = raw_descriptor
+            elif is_class:
+                replacement = classmethod(wrapped_fn)
+                original_for_restore = raw_descriptor
+            else:
+                replacement = wrapped_fn
+                original_for_restore = target_obj
+
+            patches.append((parent, attr_name, original_for_restore))
+            setattr(parent, attr_name, replacement)
+
+            # Patch any module in the target package(s) that imported this function by name.
+            if not isinstance(parent, type):
+                for mod_name, mod in list(sys.modules.items()):
+                    if mod is None or not _in_packages(mod_name, prefixes):
+                        continue
+                    try:
+                        mod_dict = vars(mod)
+                    except TypeError:
+                        continue
+                    for k, v in list(mod_dict.items()):
+                        if v is target_obj and not (mod is parent and k == attr_name):
+                            patches.append((mod, k, v))
+                            setattr(mod, k, replacement)
+
+            # Re-fetch entry_fn in case entry itself was patched or is in a patched module.
+        _, _, entry_fn = resolve_dotted(entry_dotted)
+
+        results: list[dict[str, Any]] = []
+        for idx, rec in enumerate(inputs, 1):
+            if input_field not in rec:
+                raise CheckpointsError(f'input record {rec["id"]!r} (row {idx}): missing field {input_field!r}')
+            state = _RunState(max_depth=max_depth, perturb=perturb)
+            active_state[0] = state
+            arg = copy.deepcopy(rec[input_field])
+            try:
+                entry_fn(arg)
+            except Exception as exc:
+                if not state.error_recorded:
+                    state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc)})
+                    state.error_recorded = True
+            finally:
+                active_state[0] = None
+
+            results.append({
+                'id': rec['id'],
+                'checkpoints': number_checkpoints(state.events),
+            })
+        return results
+    finally:
+        for parent, attr_name, original in reversed(patches):
+            try:
+                setattr(parent, attr_name, original)
+            except Exception:
+                pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Capture checkpoint values from a Python target.')
+    parser.add_argument('contract', help='Path to checkpoints.json')
+    parser.add_argument('inputs', help='Path to inputs JSONL')
+    parser.add_argument('--path', action='append', default=[], metavar='DIR',
+                        help='Directory to prepend to sys.path (repeatable)')
+    parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
+    args = parser.parse_args(argv)
+
+    try:
+        add_sys_paths(args.path)
+        contract = load_contract(args.contract)
+        inputs = load_jsonl(args.inputs)
+        records = capture_records(contract, inputs)
+    except CheckpointsError as exc:
+        print(f'capture_py.py: {exc}', file=sys.stderr)
+        return 2
+
+    lines = [canonical_json(rec) for rec in records]
+    payload = ('\n'.join(lines) + '\n') if lines else ''
+    if args.out:
+        try:
+            Path(args.out).write_text(payload, encoding='utf-8')
+        except OSError as exc:
+            print(f'capture_py.py: cannot write {args.out}: {exc}', file=sys.stderr)
+            return 2
+    else:
+        sys.stdout.write(payload)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,169 @@
+import * as fs from "node:fs";
+
+export interface CheckpointEvent {
+  name: string;
+  value: unknown;
+  error: string | null;
+}
+
+export interface CaptureRecord {
+  id: string;
+  checkpoints: CheckpointEvent[];
+}
+
+let defaultMaxDepth = 6;
+let defaultOutputPath: string | null = null;
+let currentId: string | null = null;
+let currentEvents: CheckpointEvent[] = [];
+
+export function setMaxDepth(depth: number): void {
+  if (!Number.isInteger(depth) || depth < 1) {
+    throw new Error("maxDepth must be an integer >= 1");
+  }
+  defaultMaxDepth = depth;
+}
+
+export function setOutput(path: string | null): void {
+  defaultOutputPath = path;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function serialize(
+  value: unknown,
+  maxDepth: number = defaultMaxDepth,
+  depth: number = 0,
+  seen: Set<object> = new Set(),
+): unknown {
+  if (value === null || value === undefined) return null;
+  const t = typeof value;
+  if (t === "boolean" || t === "string") return value;
+  if (t === "number") return Number.isFinite(value) ? value : String(value);
+  if (t === "bigint") return { __type__: "bigint", value: (value as bigint).toString() };
+  if (t !== "object") return String(value);
+
+  const obj = value as object;
+  if (obj instanceof Uint8Array) {
+    return { __type__: "bytes", hex: bytesToHex(obj) };
+  }
+  if (obj instanceof Date) {
+    return { __type__: "Date", iso: obj.toISOString() };
+  }
+
+  const typeName = obj.constructor?.name || "Object";
+  if (seen.has(obj)) return `<cycle:${typeName}>`;
+  if (depth >= maxDepth) return `<max_depth:${typeName}>`;
+
+  const nextSeen = new Set(seen);
+  nextSeen.add(obj);
+  const nextDepth = depth + 1;
+
+  if (Array.isArray(obj)) {
+    return obj.map((item) => serialize(item, maxDepth, nextDepth, nextSeen));
+  }
+  if (obj instanceof Set) {
+    const items = Array.from(obj, (item) => serialize(item, maxDepth, nextDepth, nextSeen));
+    items.sort((a, b) => {
+      const sa = canonicalJson(a);
+      const sb = canonicalJson(b);
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+    return items;
+  }
+  if (obj instanceof Map) {
+    const entries = Array.from(obj.entries()).map(([k, v]) => [String(k), v] as const);
+    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of entries) {
+      out[k] = serialize(v, maxDepth, nextDepth, nextSeen);
+    }
+    return out;
+  }
+
+  const record = obj as Record<string, unknown>;
+  const proto = Object.getPrototypeOf(obj);
+  const isPlain = proto === null || proto === Object.prototype;
+  const keys = Object.keys(record);
+  if (!isPlain && !keys.includes("__type__")) {
+    keys.push("__type__");
+  }
+  keys.sort();
+
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    if (k === "__type__" && !isPlain && !(k in record)) {
+      out[k] = typeName;
+    } else {
+      out[k] = serialize(record[k], maxDepth, nextDepth, nextSeen);
+    }
+  }
+  return out;
+}
+
+function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
+  const totals = new Map<string, number>();
+  for (const ev of events) {
+    totals.set(ev.name, (totals.get(ev.name) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return events.map((ev) => {
+    const total = totals.get(ev.name) ?? 0;
+    if (total > 1) {
+      const n = (seen.get(ev.name) ?? 0) + 1;
+      seen.set(ev.name, n);
+      return { name: `${ev.name}#${n}`, value: ev.value, error: ev.error };
+    }
+    return { name: ev.name, value: ev.value, error: ev.error };
+  });
+}
+
+export function begin(id: string): void {
+  currentId = id;
+  currentEvents = [];
+}
+
+export function checkpoint(name: string, value: unknown, error: string | null = null): void {
+  if (currentId === null) {
+    throw new Error("checkpoint() called before begin(id)");
+  }
+  currentEvents.push({
+    name,
+    value: error ? null : serialize(value, defaultMaxDepth),
+    error: error ?? null,
+  });
+}
+
+export function end(outputPath?: string): string {
+  if (currentId === null) {
+    throw new Error("end() called before begin(id)");
+  }
+  const numbered = numberCheckpoints(currentEvents);
+  const record: CaptureRecord = {
+    checkpoints: numbered.map((ev) => ({
+      error: ev.error,
+      name: ev.name,
+      value: ev.value,
+    })),
+    id: currentId,
+  };
+  const line = `${canonicalJson(record)}\n`;
+  const target = outputPath ?? defaultOutputPath;
+  if (target) {
+    fs.appendFileSync(target, line, "utf8");
+  } else {
+    process.stdout.write(line);
+  }
+  currentId = null;
+  currentEvents = [];
+  return line;
+}

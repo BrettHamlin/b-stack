@@ -11,7 +11,7 @@ When a large batch of checks fails against an answer key (porting a library or s
 
 Before running the first sweep, derive the checkpoints and feature tags from the old code:
 
-- **Checkpoints:** take the stage boundaries and each stage's returned fields from the old code's structure. If the old code is one big function with no stage boundaries, add seams first (record intermediate values at a few points), or refactor the old code into stages before porting it.
+- **Checkpoints:** use the [checkpoints](../checkpoints/SKILL.md) skill to derive and verify stage boundaries from the old code: propose candidates (`propose.py`), confirm them with a one-line `why`, verify determinism and localization (`verify.py`), capture both sides (`capture_py.py` and `record.ts`), and join them (`join.py`). If `propose.py` flags `MONOLITH`, add seams or refactor the old code into stages before porting it.
 - **Tags:** list the old code's branch conditions (each `if` or `match` on input data, such as leap year, daylight-saving transition, or remote zip). Each condition becomes a feature tag the generator must attach to matching inputs and a feature the generator must be able to produce.
 - **Confirm with coverage:** run branch coverage on the old code during a sweep (for Python, `coverage run --branch`). Any branch never reached is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
 - **What this cannot find:** differences introduced by the new language or its libraries (rounding, date libraries, regex engines) have no branch in the old code; they show up only as failure clusters in the AI-reads-the-groups step. Coverage and branch lists also cannot know which inputs matter most to the business; a person decides that.
@@ -95,6 +95,16 @@ Two cases no key can get right from one failure, so expect them and let the next
 - **An input with two bugs on the same field gets a mixed key.** Fixing either bug moves it to the other's group.
 
 ## Running the script
+
+End-to-end pipeline with [checkpoints](../checkpoints/SKILL.md):
+
+```sh
+# capture_py.py (old) + record.ts (new) -> join.py -> fingerprint.py
+python3 skills/checkpoints/capture_py.py checkpoints.json inputs.jsonl -o old.jsonl
+# new side writes new.jsonl using skills/checkpoints/record.ts
+python3 skills/checkpoints/join.py old.jsonl new.jsonl --contract checkpoints.json --inputs inputs.jsonl -o sweep.jsonl
+python3 <this skill's folder>/fingerprint.py sweep.jsonl
+```
 
 ```sh
 python3 <this skill's folder>/fingerprint.py sweep.jsonl

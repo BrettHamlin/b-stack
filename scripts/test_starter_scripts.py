@@ -44,6 +44,7 @@ import export as pick_export  # noqa: E402
 import rank as flaw_rank  # noqa: E402
 TEST_INTEGRITY = ROOT / 'skills/test-integrity/scan.py'
 FINGERPRINT = ROOT / 'skills/fingerprint/fingerprint.py'
+CHECKPOINTS = ROOT / 'skills/checkpoints'
 
 ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
        'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
@@ -2888,6 +2889,489 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual((too_fine[0]['count'], too_fine[0]['threshold']), (51, 50))
         table = self.run_fp(make_distinct(51, per_key=1))
         self.assertIn('WARNING TOO FINE: 51 keys have count 1 or 2 (limit 50)', table.stdout)
+
+
+class CheckpointsTests(unittest.TestCase):
+    """skills/checkpoints/: propose.py, verify.py, capture_py.py, join.py, and record.ts."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_tool(self, script: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(CHECKPOINTS / script), *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def write_jsonl(self, name: str, records: list[dict]) -> Path:
+        path = self.root / name
+        path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+        return path
+
+    def write_pkg(self, name: str, files: dict[str, str]) -> Path:
+        pkg_dir = self.root / name
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        for rel_path, content in files.items():
+            target = pkg_dir / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(textwrap.dedent(content), encoding='utf-8')
+        return pkg_dir
+
+    def test_end_to_end_four_stage_pipeline_with_three_planted_bugs(self) -> None:
+        old_code = '''
+            def parse_record(raw):
+                parts = raw.split(":")
+                return {
+                    "qty": int(parts[0]),
+                    "unit_cents": int(parts[1]),
+                    "tier": parts[2],
+                    "region": parts[3],
+                }
+
+            def compute_totals(parsed):
+                subtotal = parsed["qty"] * parsed["unit_cents"]
+                shipping = 500 if parsed["qty"] < 10 else 0
+                return {
+                    "subtotal": subtotal,
+                    "shipping": shipping,
+                    "tier": parsed["tier"],
+                    "region": parsed["region"],
+                }
+
+            def apply_rule(totals):
+                discount = totals["subtotal"] // 10 if totals["tier"] == "vip" else 0
+                net = totals["subtotal"] - discount + totals["shipping"]
+                return {"net": net, "discount": discount, "region": totals["region"]}
+
+            def format_summary(ruled):
+                prefix = "EUR " if ruled["region"] == "eu" else "USD "
+                return {"label": f"{prefix}{ruled['net']}", "net": ruled["net"]}
+
+            def run_pipeline(raw):
+                p = parse_record(raw)
+                t = compute_totals(p)
+                r = apply_rule(t)
+                return format_summary(r)
+        '''
+        # 3 planted bugs:
+        # 1. compute_totals: bulk orders (qty >= 10) wrongly charged shipping = 500
+        # 2. apply_rule: vip discount off by 100 cents
+        # 3. format_summary: eu region uses "USD " instead of "EUR "
+        new_code = old_code.replace(
+            'shipping = 500 if parsed["qty"] < 10 else 0',
+            'shipping = 500',
+        ).replace(
+            'discount = totals["subtotal"] // 10 if totals["tier"] == "vip" else 0',
+            'discount = (totals["subtotal"] // 10 + 100) if totals["tier"] == "vip" else 0',
+        ).replace(
+            'prefix = "EUR " if ruled["region"] == "eu" else "USD "',
+            'prefix = "USD "',
+        )
+        self.write_pkg('pipe_old', {'__init__.py': old_code})
+        self.write_pkg('pipe_new', {'__init__.py': new_code})
+
+        inputs = []
+        cases = [
+            ('ok1', '2:1000:std:us', []),
+            ('ok2', '3:1500:std:us', []),
+            ('ok3', '5:800:std:us', []),
+            ('ok4', '1:2000:std:us', []),
+            ('bulk1', '10:1000:std:us', ['bulk']),
+            ('bulk2', '12:500:std:us', ['bulk']),
+            ('vip1', '2:2000:vip:us', ['vip']),
+            ('vip2', '4:1500:vip:us', ['vip']),
+            ('eu1', '2:1000:std:eu', ['eu']),
+            ('eu2', '3:1200:std:eu', ['eu']),
+        ]
+        for cid, raw, tags in cases:
+            inputs.append({'id': cid, 'record': raw, 'tags': tags})
+        inputs_path = self.write_jsonl('inputs.jsonl', inputs)
+        old_contract_path = self.root / 'checkpoints_old.json'
+
+        # 1. Propose finds the 4 stages in order.
+        prop = self.run_tool(
+            'propose.py', '--entry', 'pipe_old.run_pipeline', str(inputs_path),
+            '--input-field', 'record', '--path', str(self.root),
+            '--json', '--write', str(old_contract_path),
+        )
+        self.assertEqual(prop.returncode, 0, prop.stderr)
+        prop_data = json.loads(prop.stdout)
+        self.assertEqual(
+            [c['target'] for c in prop_data['candidates']],
+            ['pipe_old.parse_record', 'pipe_old.compute_totals', 'pipe_old.apply_rule', 'pipe_old.format_summary'],
+        )
+        self.assertTrue(all(c['deterministic'] for c in prop_data['candidates']))
+        self.assertTrue(all(c['why'] == '' for c in prop_data['candidates']))
+        self.assertEqual(prop_data['warnings'], [])
+
+        # 2. Verify reports all 4 OK and deterministic.
+        ver = self.run_tool('verify.py', str(old_contract_path), str(inputs_path), '--path', str(self.root), '--json')
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        ver_data = json.loads(ver.stdout)
+        self.assertTrue(ver_data['ok'])
+        self.assertEqual([c['status'] for c in ver_data['checkpoints']], ['OK', 'OK', 'OK', 'OK'])
+
+        # 3. Build matching contract for pipe_new and capture both sides.
+        new_contract = json.loads(old_contract_path.read_text(encoding='utf-8'))
+        new_contract['entry'] = 'pipe_new.run_pipeline'
+        for cp in new_contract['checkpoints']:
+            cp['target'] = cp['target'].replace('pipe_old.', 'pipe_new.')
+        new_contract_path = self.root / 'checkpoints_new.json'
+        new_contract_path.write_text(json.dumps(new_contract, indent=2), encoding='utf-8')
+
+        old_cap = self.root / 'old.jsonl'
+        new_cap = self.root / 'new.jsonl'
+        cap_old = self.run_tool('capture_py.py', str(old_contract_path), str(inputs_path),
+                                '--path', str(self.root), '-o', str(old_cap))
+        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
+        cap_new = self.run_tool('capture_py.py', str(new_contract_path), str(inputs_path),
+                                '--path', str(self.root), '-o', str(new_cap))
+        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
+
+        # 4. Join and fingerprint -> 3 groups matching the 3 planted bugs.
+        joined_path = self.root / 'sweep.jsonl'
+        joined = self.run_tool('join.py', str(old_cap), str(new_cap),
+                               '--contract', str(old_contract_path),
+                               '--inputs', str(inputs_path), '-o', str(joined_path))
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', str(joined_path)],
+                            capture_output=True, text=True)
+        self.assertEqual(fp.returncode, 0, fp.stderr)
+        fp_data = json.loads(fp.stdout)
+        self.assertEqual((fp_data['passes'], fp_data['failures']), (4, 6))
+        self.assertEqual(len(fp_data['groups']), 3)
+        stages = {g['key'].split(' | ')[0]: g for g in fp_data['groups']}
+        self.assertEqual(set(stages.keys()), {'compute_totals', 'apply_rule', 'format_summary'})
+        self.assertEqual(stages['compute_totals']['tags'][0]['tag'], 'bulk')
+        self.assertEqual(stages['apply_rule']['tags'][0]['tag'], 'vip')
+        self.assertEqual(stages['format_summary']['tags'][0]['tag'], 'eu')
+
+    def test_serializer_rules_and_depth_limit(self) -> None:
+        sys.path.insert(0, str(CHECKPOINTS))
+        import common as cp_common
+        import xml.etree.ElementTree as ET
+
+        class Box:
+            def __init__(self, b, a):
+                self.b = b
+                self.a = a
+
+        root_el = ET.Element('doc', {'z': '1', 'a': '2'})
+        root_el.text = 'hi'
+        child = ET.SubElement(root_el, 'p')
+        child.text = 'body'
+        child.tail = 'end'
+
+        cyclic: dict = {'k': 1}
+        cyclic['self'] = cyclic
+
+        value = {
+            'z_dict': {'b': 2, 'a': 1},
+            'a_set': {3, 1, 2},
+            'tup': (10, 20),
+            'flt': 3.25,
+            'xml': root_el,
+            'obj': Box(b=2, a=1),
+            'cyc': cyclic,
+        }
+        ser1 = cp_common.serialize(value, max_depth=6)
+        ser2 = cp_common.serialize(value, max_depth=6)
+        self.assertEqual(cp_common.canonical_json(ser1), cp_common.canonical_json(ser2))
+        self.assertEqual(list(ser1['z_dict'].keys()), ['a', 'b'])
+        self.assertEqual(ser1['a_set'], [1, 2, 3])
+        self.assertEqual(ser1['tup'], [10, 20])
+        self.assertEqual(ser1['flt'], 3.25)
+        self.assertEqual(ser1['xml'], {
+            'tag': 'doc',
+            'attrib': {'a': '2', 'z': '1'},
+            'text': 'hi',
+            'tail': None,
+            'children': [{'tag': 'p', 'attrib': {}, 'text': 'body', 'tail': 'end', 'children': []}],
+        })
+        self.assertEqual(ser1['obj'], {'__type__': 'Box', 'a': 1, 'b': 2})
+        self.assertEqual(ser1['cyc']['self'], '<cycle:dict>')
+
+        # Depth limit stops deep nesting deterministically.
+        deep = {'a': {'b': {'c': {'d': 1}}}}
+        limited = cp_common.serialize(deep, max_depth=2)
+        self.assertEqual(limited, {'a': {'b': '<max_depth:dict>'}})
+
+    def test_repeated_calls_numbering_and_imported_by_name_patching(self) -> None:
+        self.write_pkg('rep_pkg', {
+            '__init__.py': '',
+            'helpers.py': '''
+                def step(x):
+                    return x * 2
+            ''',
+            'runner.py': '''
+                from rep_pkg.helpers import step
+
+                def run(items):
+                    return [step(x) for x in items]
+            ''',
+        })
+        contract = self.root / 'rep.json'
+        contract.write_text(json.dumps({
+            'entry': 'rep_pkg.runner.run',
+            'input': 'items',
+            'checkpoints': [{'name': 'step', 'target': 'rep_pkg.helpers.step'}],
+        }), encoding='utf-8')
+        inputs = self.write_jsonl('rep_in.jsonl', [{'id': 'r1', 'items': [1, 2, 3]}, {'id': 'r2', 'items': [5]}])
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual([c['name'] for c in rows[0]['checkpoints']], ['step#1', 'step#2', 'step#3'])
+        self.assertEqual([c['value'] for c in rows[0]['checkpoints']], [2, 4, 6])
+        self.assertEqual([c['name'] for c in rows[1]['checkpoints']], ['step'])
+        self.assertEqual([c['value'] for c in rows[1]['checkpoints']], [10])
+
+    def test_error_stops_line_in_capture_and_join(self) -> None:
+        self.write_pkg('err_pkg', {
+            '__init__.py': '''
+                def s1(x):
+                    return x + 1
+                def s2(x):
+                    if x == 0:
+                        raise ValueError("zero not allowed")
+                    return 10 // x
+                def s3(x):
+                    return x + 5
+                def run(x):
+                    if x < -1:
+                        raise RuntimeError("negative entry")
+                    return s3(s2(s1(x)))
+            ''',
+        })
+        contract = self.root / 'err.json'
+        contract.write_text(json.dumps({
+            'entry': 'err_pkg.run',
+            'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'err_pkg.s1'},
+                {'name': 's2', 'target': 'err_pkg.s2'},
+                {'name': 's3', 'target': 'err_pkg.s3'},
+            ],
+        }), encoding='utf-8')
+        inputs = self.write_jsonl('err_in.jsonl', [
+            {'id': 'e_stage', 'x': -1},  # s1(-1) == 0 -> s2 raises
+            {'id': 'e_entry', 'x': -5},  # run raises before s1 -> __entry__
+        ])
+        cap = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root))
+        self.assertEqual(cap.returncode, 0, cap.stderr)
+        rows = [json.loads(line) for line in cap.stdout.splitlines()]
+        self.assertEqual([c['name'] for c in rows[0]['checkpoints']], ['s1', 's2'])
+        self.assertIn('ValueError: zero not allowed', rows[0]['checkpoints'][1]['error'])
+        self.assertEqual([c['name'] for c in rows[1]['checkpoints']], ['__entry__'])
+        self.assertIn('RuntimeError: negative entry', rows[1]['checkpoints'][0]['error'])
+
+        # In join.py, an error on s2 stops the joined line before s3 even if old had s3.
+        old_p = self.write_jsonl('j_old.jsonl', [
+            {'id': 'x1', 'checkpoints': [
+                {'name': 's1', 'value': 1, 'error': None},
+                {'name': 's2', 'value': 2, 'error': None},
+                {'name': 's3', 'value': 3, 'error': None},
+            ]},
+        ])
+        new_p = self.write_jsonl('j_new.jsonl', [
+            {'id': 'x1', 'checkpoints': [
+                {'name': 's1', 'value': 1, 'error': None},
+                {'name': 's2', 'value': None, 'error': 'ZeroDivisionError: boom'},
+                {'name': 's3', 'value': 99, 'error': None},
+            ]},
+        ])
+        j = self.run_tool('join.py', str(old_p), str(new_p), '--contract', str(contract))
+        self.assertEqual(j.returncode, 0, j.stderr)
+        joined = json.loads(j.stdout.strip())
+        self.assertEqual([s['name'] for s in joined['stages']], ['s1', 's2'])
+        self.assertEqual(joined['stages'][1]['error'], 'ZeroDivisionError: boom')
+
+    def test_join_missing_ids_warning_and_fast_check_output(self) -> None:
+        old_p = self.write_jsonl('m_old.jsonl', [
+            {'id': 'only_old', 'checkpoints': [{'name': 's1', 'value': 'a', 'error': None}]},
+            {'id': 'both', 'checkpoints': [
+                {'name': 's1', 'value': {'text': 'secret-prefix-' + ('A' * 3000)}, 'error': None},
+                {'name': 's2', 'value': 1, 'error': None},
+            ]},
+        ])
+        new_p = self.write_jsonl('m_new.jsonl', [
+            {'id': 'both', 'checkpoints': [
+                {'name': 's1', 'value': {'text': 'secret-prefix-' + ('A' * 100) + 'B' + ('A' * 2899)}, 'error': None},
+                {'name': 's2', 'value': 2, 'error': None},
+            ]},
+            {'id': 'only_new', 'checkpoints': [{'name': 's1', 'value': 'b', 'error': None}]},
+        ])
+        j = self.run_tool('join.py', str(old_p), str(new_p))
+        self.assertEqual(j.returncode, 0)
+        self.assertIn('missing on new side: only_old', j.stderr)
+        self.assertIn('missing on old side: only_new', j.stderr)
+        self.assertEqual(len(j.stdout.splitlines()), 1)
+
+        t0 = time.monotonic()
+        chk = self.run_tool('join.py', 'check', str(old_p), str(new_p), '--id', 'both')
+        elapsed = time.monotonic() - t0
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertLess(elapsed, 1.0)
+        info = json.loads(chk.stdout)
+        self.assertEqual(set(info.keys()), {'stage', 'field', 'first_diff_byte', 'len_old', 'len_new'})
+        self.assertEqual(info['stage'], 's1')
+        self.assertEqual(info['field'], 'text')
+        self.assertEqual(info['first_diff_byte'], len('secret-prefix-') + 100)
+        self.assertEqual(info['len_old'], len('secret-prefix-') + 3000)
+        self.assertEqual(info['len_new'], len('secret-prefix-') + 3000)
+        self.assertNotIn('secret-prefix', chk.stdout)
+
+    def test_verify_detects_nondeterministic_not_localized_and_invisible(self) -> None:
+        self.write_pkg('ver_pkg', {
+            '__init__.py': '''
+                _counter = 0
+
+                def flaky(x):
+                    global _counter
+                    _counter += 1
+                    return x + _counter
+
+                def inner(x):
+                    return x + 10
+
+                def outer(x):
+                    return inner(x) * 2
+
+                def unused(x):
+                    return x + 99
+
+                def run_flaky(x):
+                    return flaky(x)
+
+                def run_nested(x):
+                    return outer(x)
+            ''',
+        })
+        inputs = self.write_jsonl('ver_in.jsonl', [{'id': 'v1', 'x': 3}, {'id': 'v2', 'x': 5}])
+
+        # 1. NONDETERMINISTIC
+        c_flaky = self.root / 'flaky.json'
+        c_flaky.write_text(json.dumps({
+            'entry': 'ver_pkg.run_flaky',
+            'input': 'x',
+            'checkpoints': [{'name': 'flaky', 'target': 'ver_pkg.flaky'}],
+        }), encoding='utf-8')
+        v1 = self.run_tool('verify.py', str(c_flaky), str(inputs), '--path', str(self.root), '--json')
+        self.assertEqual(v1.returncode, 1)
+        d1 = json.loads(v1.stdout)
+        self.assertFalse(d1['ok'])
+        self.assertEqual(d1['checkpoints'][0]['status'], 'NONDETERMINISTIC')
+
+        # 2. NOT LOCALIZED (outer listed before inner, where outer calls inner) and INVISIBLE (unused)
+        c_bad = self.root / 'bad.json'
+        c_bad.write_text(json.dumps({
+            'entry': 'ver_pkg.run_nested',
+            'input': 'x',
+            'checkpoints': [
+                {'name': 'outer', 'target': 'ver_pkg.outer'},
+                {'name': 'inner', 'target': 'ver_pkg.inner'},
+                {'name': 'unused', 'target': 'ver_pkg.unused'},
+            ],
+        }), encoding='utf-8')
+        v2 = self.run_tool('verify.py', str(c_bad), str(inputs), '--path', str(self.root), '--json')
+        self.assertEqual(v2.returncode, 1)
+        d2 = json.loads(v2.stdout)
+        by_name = {c['name']: c for c in d2['checkpoints']}
+        self.assertEqual(by_name['outer']['status'], 'OK')
+        self.assertEqual(by_name['inner']['status'], 'NOT LOCALIZED')
+        self.assertEqual(by_name['inner']['first_diff_stage'], 'outer')
+        self.assertEqual(by_name['unused']['status'], 'INVISIBLE')
+
+    def test_propose_flags_monolith_too_coarse_and_serialization_warnings(self) -> None:
+        self.write_pkg('flag_pkg', {
+            '__init__.py': '''
+                import xml.etree.ElementTree as ET
+
+                def mono(x):
+                    y = x + 1
+                    z = y * 2
+                    return z
+
+                def sub_a(x):
+                    a = x + 1
+                    b = a + 2
+                    c = b + 3
+                    d = c + 4
+                    return d
+
+                def sub_b(x):
+                    a = x * 2
+                    b = a * 2
+                    c = b * 2
+                    d = c * 2
+                    return d
+
+                def big_stage(x):
+                    u = sub_a(x)
+                    v = sub_b(u)
+                    el = ET.Element("item")
+                    el.text = "2026-01-01T12:00:00Z"
+                    return {"tags": {u, v}, "el": el, "ptr": "0x7ffee1234567"}
+
+                def tiny_stage(x):
+                    return x
+
+                def run_coarse(x):
+                    a = big_stage(x)
+                    return tiny_stage(a)
+            ''',
+        })
+        inputs = self.write_jsonl('flag_in.jsonl', [{'id': 'f1', 'input': 2}, {'id': 'f2', 'input': 4}])
+
+        # MONOLITH
+        p_mono = self.run_tool('propose.py', '--entry', 'flag_pkg.mono', str(inputs), '--path', str(self.root), '--json')
+        self.assertEqual(p_mono.returncode, 0, p_mono.stderr)
+        d_mono = json.loads(p_mono.stdout)
+        self.assertIn('MONOLITH', [w['type'] for w in d_mono['warnings']])
+
+        # TOO COARSE + sub_checkpoints + serialization warnings
+        p_coarse = self.run_tool('propose.py', '--entry', 'flag_pkg.run_coarse', str(inputs), '--path', str(self.root), '--json')
+        self.assertEqual(p_coarse.returncode, 0, p_coarse.stderr)
+        d_coarse = json.loads(p_coarse.stdout)
+        by_target = {c['target']: c for c in d_coarse['candidates']}
+        big = by_target['flag_pkg.big_stage']
+        self.assertTrue(big['too_coarse'])
+        self.assertIn('flag_pkg.sub_a', big['sub_checkpoints'])
+        self.assertIn('flag_pkg.sub_b', big['sub_checkpoints'])
+        self.assertLessEqual({'set', 'xml-element', 'memory-address', 'timestamp'}, set(big['serialization_warnings']))
+        self.assertIn('TOO COARSE', [w['type'] for w in d_coarse['warnings']])
+
+    def test_record_ts_with_bun_if_available(self) -> None:
+        bun = shutil.which('bun')
+        if not bun:
+            self.skipTest('bun not on PATH')
+        out_path = self.root / 'ts_new.jsonl'
+        driver = self.root / 'driver.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+
+            setOutput({json.dumps(str(out_path))});
+            begin("t1");
+            checkpoint("s1", {{ b: 2, a: 1, s: new Set([3, 1, 2]), m: new Map([["z", 9], ["a", 8]]) }});
+            checkpoint("step", 10);
+            checkpoint("step", 20);
+            end();
+        '''), encoding='utf-8')
+        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = out_path.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        self.assertEqual(rec['id'], 't1')
+        self.assertEqual([c['name'] for c in rec['checkpoints']], ['s1', 'step#1', 'step#2'])
+        self.assertEqual(rec['checkpoints'][0]['value'], {'a': 1, 'b': 2, 'm': {'a': 8, 'z': 9}, 's': [1, 2, 3]})
+        # Verify join.py accepts record.ts output seamlessly.
+        old_p = self.write_jsonl('ts_old.jsonl', [rec])
+        chk = self.run_tool('join.py', 'check', str(old_p), str(out_path))
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertIsNone(json.loads(chk.stdout)['stage'])
 
 
 if __name__ == '__main__':

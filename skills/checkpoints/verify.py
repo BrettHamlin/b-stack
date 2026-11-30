@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Verify a checkpoints.json contract for determinism and localization.
+
+Usage:
+  python3 verify.py checkpoints.json inputs.jsonl [--path DIR ...] [--json]
+
+Checks:
+  1. Self-vs-self: captures the old side twice and reports NONDETERMINISTIC for
+     any checkpoint whose serialized output differs between runs.
+  2. Planted change: perturbs each checkpoint's return value in turn (type-aware:
+     number + 1, string + 'x', list drops last item, dict drops one key, etc.),
+     joins against the clean capture, and checks that the first differing stage
+     is that checkpoint:
+       - OK             first differing stage is this checkpoint
+       - NOT LOCALIZED  first differing stage is another checkpoint
+       - INVISIBLE      no difference observed on any input
+
+Exit 0 if every checkpoint is OK, 1 if any check fails, 2 on usage/input error.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+from pathlib import Path
+import sys
+from typing import Any
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capture_py import capture_records  # noqa: E402
+from common import (  # noqa: E402
+    CheckpointsError,
+    add_sys_paths,
+    load_contract,
+    load_jsonl,
+)
+from join import _split_name, check_pair, exact_equal  # noqa: E402
+
+
+def perturb_value(value: Any) -> Any:
+    """Apply a deterministic, type-aware perturbation to a checkpoint return value."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value + 1
+    if isinstance(value, str):
+        return value + 'x'
+    if isinstance(value, bytes):
+        return value + b'x'
+    if isinstance(value, bytearray):
+        return bytearray(value) + b'x'
+    if isinstance(value, list):
+        return value[:-1] if value else ['__perturbed__']
+    if isinstance(value, tuple):
+        return value[:-1] if value else ('__perturbed__',)
+    if isinstance(value, dict):
+        out = dict(value)
+        if out:
+            drop_key = sorted(out.keys(), key=str)[-1]
+            del out[drop_key]
+        else:
+            out['__perturbed__'] = 1
+        return out
+    if isinstance(value, set):
+        out_set = set(value)
+        if out_set:
+            out_set.remove(sorted(out_set, key=repr)[-1])
+        else:
+            out_set.add('__perturbed__')
+        return out_set
+    if isinstance(value, frozenset):
+        if value:
+            drop = sorted(value, key=repr)[-1]
+            return frozenset(x for x in value if x != drop)
+        return frozenset({'__perturbed__'})
+    if value is None:
+        return '__perturbed__'
+    if isinstance(value, ET.Element):
+        cloned = copy.deepcopy(value)
+        cloned.attrib['__perturbed__'] = '1'
+        return cloned
+    try:
+        cloned = copy.copy(value)
+        if hasattr(cloned, '__dict__'):
+            setattr(cloned, '__perturbed__', 1)
+            return cloned
+    except Exception:
+        pass
+    return '__perturbed__'
+
+
+def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Return {checkpoint_base_name: [failing_input_ids]} for any checkpoint that differs across runs."""
+    bad: dict[str, list[str]] = {}
+    for r1, r2 in zip(run1, run2):
+        rec_id = r1['id']
+        m1 = {cp['name']: cp for cp in r1['checkpoints']}
+        m2 = {cp['name']: cp for cp in r2['checkpoints']}
+        for name in sorted(set(m1) | set(m2)):
+            c1 = m1.get(name)
+            c2 = m2.get(name)
+            same = (
+                c1 is not None
+                and c2 is not None
+                and c1.get('error') == c2.get('error')
+                and exact_equal(c1.get('value'), c2.get('value'))
+            )
+            if not same:
+                base, _ = _split_name(name)
+                bad.setdefault(base, [])
+                if rec_id not in bad[base]:
+                    bad[base].append(rec_id)
+    return bad
+
+
+def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> dict[str, Any]:
+    clean1 = capture_records(contract, inputs)
+    clean2 = capture_records(contract, inputs)
+    nondet = _find_nondeterministic(clean1, clean2)
+
+    results: list[dict[str, Any]] = []
+    for cp in contract['checkpoints']:
+        cp_name = cp['name']
+        if cp_name in nondet:
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'NONDETERMINISTIC',
+                'detail': f'differed across two runs on {len(nondet[cp_name])} input(s)',
+                'inputs': nondet[cp_name][:5],
+            })
+            continue
+
+        perturbed = capture_records(contract, inputs, perturb={cp_name: perturb_value})
+        diff_count = 0
+        mislocalized_stage: str | None = None
+        mislocalized_id: str | None = None
+
+        for c_rec, p_rec in zip(clean1, perturbed):
+            diff = check_pair(c_rec, p_rec, contract=contract)
+            stage = diff['stage']
+            if stage is None:
+                continue
+            diff_count += 1
+            base, _ = _split_name(stage)
+            if base != cp_name and mislocalized_stage is None:
+                mislocalized_stage = stage
+                mislocalized_id = c_rec['id']
+
+        if diff_count == 0:
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'INVISIBLE',
+                'detail': 'perturbation produced no difference on any input',
+            })
+        elif mislocalized_stage is not None:
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'NOT LOCALIZED',
+                'first_diff_stage': mislocalized_stage,
+                'example_id': mislocalized_id,
+                'detail': f'first difference appeared at {mislocalized_stage} (input {mislocalized_id})',
+            })
+        else:
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'OK',
+                'detail': f'localized on {diff_count}/{len(inputs)} input(s)',
+            })
+
+    ok = all(r['status'] == 'OK' for r in results) and not nondet
+    return {
+        'entry': contract['entry'],
+        'inputs': len(inputs),
+        'ok': ok,
+        'checkpoints': results,
+    }
+
+
+def format_table(result: dict[str, Any]) -> str:
+    lines = [
+        f'Entry: {result["entry"]}  Inputs: {result["inputs"]}  '
+        f'Status: {"OK" if result["ok"] else "FAILED"}'
+    ]
+    if result['checkpoints']:
+        columns = ['checkpoint', 'status', 'detail']
+        rows = [[r['name'], r['status'], r['detail']] for r in result['checkpoints']]
+        widths = [max(len(col), *(len(row[i]) for row in rows)) for i, col in enumerate(columns)]
+        lines.append('  '.join(col.ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+        lines.append('  '.join('-' * widths[i] for i in range(len(columns))).rstrip())
+        for row in rows:
+            lines.append('  '.join(row[i].ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+    return '\n'.join(lines) + '\n'
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Verify checkpoints.json for determinism and localization.')
+    parser.add_argument('contract', help='Path to checkpoints.json')
+    parser.add_argument('inputs', help='Path to sample inputs JSONL')
+    parser.add_argument('--path', action='append', default=[], metavar='DIR',
+                        help='Directory to prepend to sys.path (repeatable)')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of a table')
+    args = parser.parse_args(argv)
+
+    try:
+        add_sys_paths(args.path)
+        contract = load_contract(args.contract)
+        inputs = load_jsonl(args.inputs)
+        result = verify_contract(contract, inputs)
+    except CheckpointsError as exc:
+        print(f'verify.py: {exc}', file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_table(result), end='')
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
