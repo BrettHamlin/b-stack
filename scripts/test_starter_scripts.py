@@ -2758,6 +2758,12 @@ class FingerprintTests(unittest.TestCase):
         table = self.run_fp(rerun, '--since', str(r1_path))
         self.assertIn('WARNING SPLIT: s | - | changed | +1 dropped from 3 to 1', table.stdout)
 
+    def test_float_noise_does_not_shift_the_gap_bucket(self) -> None:
+        data = [{'id': 'pay1', 'tags': [], 'stages': [
+            {'name': 'gross', 'expected': {'pay': 1000.25}, 'actual': {'pay': 1000.26}, 'error': None}]}]
+        result = self.run_json(data)
+        self.assertEqual(result['groups'][0]['key'], 'gross | pay | changed | +0.01')
+
     def test_different_inputs_skip_split_merge_and_masking(self) -> None:
         fail = lambda i, actual: {'id': i, 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': actual, 'error': None}]}
         r1 = self.run_json([fail('a1', 11), fail('a2', 11), fail('a3', 11), fail('b1', 1000), fail('c1', 2000)])

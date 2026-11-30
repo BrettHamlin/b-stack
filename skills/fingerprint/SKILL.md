@@ -11,9 +11,9 @@ When a large batch of checks fails against an answer key (porting a library or s
 
 Before running the first sweep, derive the checkpoints and feature tags from the old code:
 
-- **Checkpoints:** take the stage boundaries and each stage's returned fields from the old code's structure.
+- **Checkpoints:** take the stage boundaries and each stage's returned fields from the old code's structure. If the old code is one big function with no stage boundaries, add seams first (record intermediate values at a few points), or refactor the old code into stages before porting it.
 - **Tags:** list the old code's branch conditions (each `if` or `match` on input data, such as leap year, daylight-saving transition, or remote zip). Each condition becomes a feature tag the generator must attach to matching inputs and a feature the generator must be able to produce.
-- **Confirm with coverage:** run coverage on the old code during a sweep. Any branch never reached is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
+- **Confirm with coverage:** run branch coverage on the old code during a sweep (for Python, `coverage run --branch`). Any branch never reached is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
 - **What this cannot find:** differences introduced by the new language or its libraries (rounding, date libraries, regex engines) have no branch in the old code; they show up only as failure clusters in the AI-reads-the-groups step. Coverage and branch lists also cannot know which inputs matter most to the business; a person decides that.
 
 ## 1. The goal
@@ -28,7 +28,7 @@ Answer three questions for each failing input:
 
 1. **WHERE did it first go wrong:** the stage (checkpoint), then the field or position inside it. Only the first wrong stage counts; everything after it is "can't tell", because it was given wrong input.
 2. **WHAT KIND of wrong:** crash or error type; missing, extra, or changed; for numbers, the size and direction of the gap ("1 hour early", "1 cent high", "x100"); or the same value in a different format.
-3. **WHAT the failing inputs share:** the trigger (leap day, empty table cell, remote zip code). The generator should tag each input with the features it contains; tags far more common among failures than among passes are the likely trigger.
+3. **WHAT the failing inputs share:** the trigger (leap day, empty table cell, remote zip code). The generator should tag each input with the features it contains; tags far more common among failures than among passes are the likely trigger (the script lists up to 3 per group whose failure rate beats their pass rate by at least 5 points).
 
 Then drop anything specific to one input (actual values, ids, text, exact lengths), keeping only what repeats every time the bug hits. Bucket numeric details (offset bucket, gap size) so near-identical failures do not split into separate groups.
 
@@ -82,7 +82,7 @@ AI reads the four groups and merges the two daylight-saving keys (`-3000` on `ds
 
 When run with previous sweeps, `fingerprint.py` reports warnings when the grouping itself needs adjustment. SPLIT, MERGE and masking versus regression compare the same inputs, so they need a rerun of the previous batch; against a fresh batch the script prints INPUTS DIFFER and skips them, because a group's count changes by chance when the inputs change.
 
-- **STUCK** (key present in N consecutive runs, default 3): pass only runs taken after a fix for that key merged, since a key still waiting for its worker is supposed to be there. Then it means the key is probably too coarse or the fix is wrong. Inspect the failing examples; either split the key on a finer field or revisit the fix.
+- **STUCK** (key present in N consecutive runs, default 3): the script can't tell which runs came after a fix, so choose the `--since` files yourself and pass only runs taken after a fix for that key merged, since a key still waiting for its worker is supposed to be there. Then it means the key is probably too coarse or the fix is wrong. Inspect the failing examples; either split the key on a finer field or revisit the fix.
 - **SPLIT** (key count dropped since the previous run without reaching 0): the leftovers are probably a second bug hidden under the same key. Split the key or inspect the remaining shortest example as a new bug.
 - **MERGE** (two or more keys went to 0 in the same run): they were probably one bug that the key split apart. Merge them in the grouping rules if the pattern recurs. Judging whether a proposed merge is right stays with a reviewer from another model family or a person.
 - **TOO FINE** (more than 50 keys each with count 1 or 2): the key probably still holds input-specific detail (an unbucketed number, raw text, or id). Coarsen or bucket the leaking field.
@@ -98,7 +98,7 @@ python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since run1.json --si
 python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since history.json
 ```
 
-Input is JSONL on stdin or from a file path. Each line has:
+Input is JSONL on stdin or from a file path, written by your harness: for each input, run the old and the new code, record each stage's output from both, and write one line. If a stage raises, put the error in `error` and stop that line there; later stages are "can't tell". Emit money as integer cents and other exact quantities as integers, so float noise doesn't reach the key. Each line has:
 
 ```json
 {"id": "dt-019", "tags": ["dst-spring"], "stages": [{"name": "convert", "expected": {"epoch_s": 1710057600}, "actual": {"epoch_s": 1710054000}, "error": null}]}
@@ -109,7 +109,7 @@ Stages are in pipeline order. A line where every stage has no error and `expecte
 Key format: `stage | field | kind | detail`.
 
 - `kind` is `error`, `missing`, `extra`, `format-only`, or `changed`.
-- `format-only` fires when raw values differ but match after simple normalisation: ISO UTC suffix (`+00:00` or `-00:00` to `Z`), whitespace normalisation (CRLF to LF, trim, collapse spaces and tabs), or numeric format equivalence (`"1.50"` vs `"1.5"`, `"42"` vs `42`).
+- `format-only` fires when raw values differ but match after simple normalisation. It is still a failure (the value is right, its representation isn't, and `"42"` for `42` is often a real type bug in a port), but usually a different bug from a wrong value: ISO UTC suffix (`+00:00` or `-00:00` to `Z`), whitespace normalisation (CRLF to LF, trim, collapse spaces and tabs), or numeric format equivalence (`"1.50"` vs `"1.5"`, `"42"` vs `42`).
 - Number `detail` uses an exact power-of-10 ratio (`x10`, `x100`, `x0.01`, ...) or sign flip (`x-1`) when exact, otherwise the signed gap bucketed to its leading digit (`+0.01`, `-3000`).
 - String `detail` uses the first-differing offset bucket (`0-15`, `16-63`, `64-255`, `256+`) and the bucketed length gap (`len=0`, `len+1`, `len-10`).
 - `--since FILE` may be passed one or more times in chronological order. Each file is either a single `--json` run object (`{...}`) or a history file containing a JSON array of previous `--json` run objects in chronological order (`[run1, run2, ...]`). `NEW`/`SEEN` and masking/regression compare against the most recent previous run; `STUCK`, `SPLIT`, `MERGE`, and `TOO FINE` use the full history (`--stuck-runs N`, default 3; `--too-fine N`, default 50).

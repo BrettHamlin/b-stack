@@ -136,7 +136,10 @@ def bucket_number_gap(expected: int | float, actual: int | float) -> str:
             target = 10 ** exp
             if math.isclose(ratio, target, rel_tol=1e-9, abs_tol=0.0):
                 return f'x{target:g}' if exp < 0 else f'x{target}'
-    return bucket_signed_gap(actual - expected)
+    gap = actual - expected
+    if isinstance(gap, float) and math.isfinite(gap):
+        gap = float(f'{gap:.10g}')  # drop float noise: 1000.26 - 1000.25 is 0.01, not 0.0099999
+    return bucket_signed_gap(gap)
 
 
 def bucket_string_diff(expected: str, actual: str) -> str:
