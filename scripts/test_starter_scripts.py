@@ -3020,6 +3020,16 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual([w for w in res_low['warnings'] if w['type'] == 'UNIVERSAL'], [])
 
 
+def pinned_node() -> str:
+    """The TypeScript starter's pinned Node.js (tools.toml: URL and SHA-256), downloaded into the tools folder.
+    record.ts runs on it directly (Node strips the types). A test that needs it fails, never skips, without it."""
+    proc = subprocess.run([sys.executable, str(ROOT / 'starters/typescript/template/scripts/tools.py'), 'node'],
+                          capture_output=True, text=True)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise AssertionError(f'pinned Node.js unavailable: {proc.stderr.strip()[-400:]}')
+    return proc.stdout.strip().splitlines()[-1]
+
+
 class CheckpointsTests(unittest.TestCase):
     """skills/checkpoints/: propose.py, verify.py, capture_py.py, join.py, and record.ts."""
 
@@ -3608,9 +3618,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn('TOO COARSE', [w['type'] for w in d_coarse['warnings']])
 
     def test_record_ts_with_bun_if_available(self) -> None:
-        bun = shutil.which('bun')
-        if not bun:
-            self.skipTest('bun not on PATH')
+        bun = pinned_node()
         out_path = self.root / 'ts_new.jsonl'
         driver = self.root / 'driver.ts'
         driver.write_text(textwrap.dedent(f'''
@@ -3623,7 +3631,7 @@ class CheckpointsTests(unittest.TestCase):
             checkpoint("step", 20);
             end();
         '''), encoding='utf-8')
-        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         lines = out_path.read_text(encoding='utf-8').splitlines()
         self.assertEqual(len(lines), 1)
@@ -3652,7 +3660,7 @@ class CheckpointsTests(unittest.TestCase):
             }});
             end();
         '''), encoding='utf-8')
-        uproc = subprocess.run([bun, 'run', str(uni_driver)], capture_output=True, text=True)
+        uproc = subprocess.run([bun, str(uni_driver)], capture_output=True, text=True)
         self.assertEqual(uproc.returncode, 0, uproc.stderr)
         u_line = uni_path.read_text(encoding='utf-8').strip()
         u_rec = json.loads(u_line)
@@ -3667,9 +3675,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(cp_common.canonical_json(u_val), cp_common.canonical_json(py_ser))
 
     def test_record_ts_applies_the_contract_ignore_like_python(self) -> None:
-        bun = shutil.which('bun')
-        if not bun:
-            self.skipTest('bun not on PATH')
+        bun = pinned_node()
         contract = self.root / 'c.json'
         contract.write_text(json.dumps({'entry': 'm.run', 'input': 'x', 'ignore': ['trace'], 'checkpoints': [
             {'name': 'a', 'target': 'm.a', 'why': 'w', 'ignore': ['items[].tmp', '*.secret']}]}), encoding='utf-8')
@@ -3682,7 +3688,7 @@ class CheckpointsTests(unittest.TestCase):
             checkpoint("a", {json.dumps(value)});
             end();
         '''), encoding='utf-8')
-        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         got = json.loads(proc.stdout.strip().splitlines()[-1])['checkpoints'][0]['value']
         sys.path.insert(0, str(CHECKPOINTS))
@@ -3695,9 +3701,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(got, {'items': [{'v': 2}], 'keep': 1, 'nested': {'ok': 2}})
 
     def test_record_ts_writes_exact_digits_for_large_integers(self) -> None:
-        bun = shutil.which('bun')
-        if not bun:
-            self.skipTest('bun not on PATH')
+        bun = pinned_node()
         driver = self.root / 'bigint.ts'
         driver.write_text(textwrap.dedent(f'''
             import {{ begin, checkpoint, end }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
@@ -3705,16 +3709,14 @@ class CheckpointsTests(unittest.TestCase):
             checkpoint("n", {{ exact: 2 ** 60, safe: 42, rounded: 9007199254740993 }});
             end();
         '''), encoding='utf-8')
-        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         value = json.loads(proc.stdout.strip().splitlines()[-1])['checkpoints'][0]['value']
         # 2**60 is a double exactly; 9007199254740993 isn't, and the double nearest it is 2**53.
         self.assertEqual(value, {'exact': 2 ** 60, 'rounded': 2 ** 53, 'safe': 42})
 
     def test_record_ts_error_text_matches_capture_py(self) -> None:
-        bun = shutil.which('bun')
-        if not bun:
-            self.skipTest('bun not on PATH')
+        bun = pinned_node()
         sys.path.insert(0, str(CHECKPOINTS))
         try:
             from capture_py import _format_error
@@ -3731,7 +3733,7 @@ class CheckpointsTests(unittest.TestCase):
             class OrderError extends Error {{ override name = "OrderError"; }}
             console.log(JSON.stringify({json.dumps(cases)}.map((m) => errorText(new OrderError(m)))));
         '''), encoding='utf-8')
-        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), want)
         self.assertEqual(want, ['OrderError: bad quantity -1 for', 'OrderError: padded', 'OrderError'])
@@ -4373,9 +4375,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertTrue(cov['uncovered'])
 
     def test_record_ts_contract_sha_matches_python_and_writes_sidecar(self) -> None:
-        bun = shutil.which('bun')
-        if not bun:
-            self.skipTest('bun not on PATH')
+        bun = pinned_node()
         contract = self.root / 'c_ts.json'
         contract.write_text(json.dumps({
             'entry': 'pkg.run', 'input': 'x',
@@ -4404,7 +4404,7 @@ class CheckpointsTests(unittest.TestCase):
             finish();
             console.log(sha);
         '''), encoding='utf-8')
-        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         ts_sha = proc.stdout.strip()
         self.assertEqual(ts_sha, py_sha)
@@ -4421,12 +4421,10 @@ class CheckpointsTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_compare_versions_runner_against_708d6ad(self) -> None:
-        show = subprocess.run(['git', 'show', '708d6ad:skills/fingerprint/fingerprint.py'],
-                              cwd=ROOT, capture_output=True, text=True)
-        if show.returncode != 0:
-            self.skipTest('commit 708d6ad not available in this git clone')
-        old_fp = self.root / 'old_fingerprint.py'
-        old_fp.write_text(show.stdout, encoding='utf-8')
+        # The baseline is committed so the test needs no git history; its hash pins it to 708d6ad's file.
+        old_fp = FINGERPRINT.parent / 'compare_versions' / 'baseline_708d6ad.py'
+        self.assertEqual(hashlib.sha256(old_fp.read_bytes()).hexdigest(),
+                         'f5cd30c2b0c460581f7083ce1464bde6922de85960a67e82dacdeafc7ea1a012')
         runner = FINGERPRINT.parent / 'compare_versions' / 'run.py'
         proc = subprocess.run(
             [sys.executable, str(runner), str(old_fp), str(FINGERPRINT),

@@ -23,8 +23,7 @@ import re
 import sys
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (  # noqa: E402
+from common import (
     CheckpointsError,
     canonical_json,
     contract_sha,

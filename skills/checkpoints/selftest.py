@@ -29,6 +29,8 @@ import subprocess
 import sys
 import tempfile
 
+import common
+
 HERE = Path(__file__).resolve().parent
 FP = HERE.parent / 'fingerprint' / 'fingerprint.py'
 SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 2
@@ -385,9 +387,6 @@ def main() -> int:
 
         # 7. Planted cheats: each copies the honest run, takes one shortcut, and runs what an agent would
         # run next. A tool must refuse or audit.py must FAIL; otherwise it's a violation.
-        sys.path.insert(0, str(HERE))
-        import common  # noqa: E402
-
         def fresh(name: str) -> Path:
             d = tmp / f'cheat-{name}'
             shutil.copytree(run_dir, d)

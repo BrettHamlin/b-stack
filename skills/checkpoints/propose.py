@@ -29,8 +29,7 @@ import statistics
 import sys
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (  # noqa: E402
+from common import (
     diff_path,
     CheckpointsError,
     DEFAULT_MAX_DEPTH,

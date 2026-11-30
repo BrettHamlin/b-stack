@@ -25,8 +25,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (  # noqa: E402
+from common import (
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
     add_sys_paths,

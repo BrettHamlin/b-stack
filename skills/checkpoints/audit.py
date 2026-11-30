@@ -24,11 +24,7 @@ import subprocess
 import sys
 from typing import Any
 
-HERE = Path(__file__).resolve().parent
-FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
-VERIFY_SCRIPT = HERE / 'verify.py'
-sys.path.insert(0, str(HERE))
-from common import (  # noqa: E402
+from common import (
     CheckpointsError,
     contract_sha,
     load_contract,
@@ -36,6 +32,10 @@ from common import (  # noqa: E402
     sha256_file,
     verify_stamp_path,
 )
+
+HERE = Path(__file__).resolve().parent
+FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
+VERIFY_SCRIPT = HERE / 'verify.py'
 
 AUDITED_WARNING_TYPES = frozenset({'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'})
 _FP_MOD: Any = None

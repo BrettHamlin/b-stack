@@ -27,9 +27,8 @@ import sys
 from typing import Any
 import xml.etree.ElementTree as ET
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture_py import capture_records  # noqa: E402
-from common import (  # noqa: E402
+from capture_py import capture_records
+from common import (
     diff_path,
     CheckpointsError,
     TOOL_VERSION,
@@ -40,7 +39,7 @@ from common import (  # noqa: E402
     sha256_file,
     verify_stamp_path,
 )
-from join import _split_name, check_pair, exact_equal  # noqa: E402
+from join import _split_name, check_pair, exact_equal
 
 
 def perturb_value(value: Any) -> Any:
