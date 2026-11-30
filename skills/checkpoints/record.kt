@@ -707,21 +707,23 @@ class CheckpointRecorder {
         private set
 
     private fun resolveTarget(path: String): String {
-        val p = Path.of(path).toAbsolutePath().normalize()
-        return try {
-            p.toRealPath().toString()
-        } catch (_: Exception) {
-            val parent = p.parent
-            if (parent != null) {
-                try {
-                    parent.toRealPath().resolve(p.fileName).toString()
+        val p = Path.of(path).toAbsolutePath()
+        val parent = p.parent
+        val base = p.fileName
+        if (parent != null && base != null) {
+            try {
+                val realDir = parent.toRealPath()
+                val joined = realDir.resolve(base)
+                return try {
+                    joined.toRealPath().toString()
                 } catch (_: Exception) {
-                    p.toString()
+                    joined.toString()
                 }
-            } else {
-                p.toString()
+            } catch (_: Exception) {
+                // fall through
             }
         }
+        return p.normalize().toString()
     }
 
     fun setMaxDepth(depth: Int) {

@@ -19,12 +19,14 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 from typing import Any
+import zipfile
 
 from common import (
     CheckpointsError,
@@ -197,6 +199,82 @@ def _cmd_matches_builtin_tool(tool: str, cmd_str: str | None, cmd_cwd: str | Non
             return False
         return data[:4] in _BINARY_MAGICS and b'CheckpointRecorder' in data and (
             b'libswiftCore' in data or b'record.swift' in data)
+
+    if tool == 'record.kt':
+        def _path(tok: str | None) -> Path | None:
+            if not tok:
+                return None
+            p = Path(tok)
+            return p if p.is_absolute() else base_dir / p
+
+        def _has_record_kt_class(p: Path | None) -> bool:
+            if p is None:
+                return False
+            if p.is_file() and p.suffix.lower() in {'.jar', '.zip'}:
+                try:
+                    with zipfile.ZipFile(p) as zf:
+                        for name in zf.namelist():
+                            if name == 'CheckpointRecorder.class' or name.endswith('/CheckpointRecorder.class'):
+                                if b'record.kt' in zf.read(name):
+                                    return True
+                except (OSError, zipfile.BadZipFile):
+                    return False
+                return False
+            if p.is_dir():
+                try:
+                    for cls_file in p.rglob('CheckpointRecorder.class'):
+                        if b'record.kt' in cls_file.read_bytes():
+                            return True
+                except OSError:
+                    return False
+            return False
+
+        idx = 0
+        while idx < len(tokens) and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tokens[idx]) or Path(tokens[idx]).name == 'env'):
+            idx += 1
+        if idx >= len(tokens):
+            return False
+        prog_name = Path(tokens[idx]).name
+        rest = tokens[idx + 1:]
+
+        if prog_name in {'java', 'kotlin'}:
+            cp_entries: list[str] = []
+            j = 0
+            while j < len(rest):
+                tok = rest[j]
+                if tok == '-jar':
+                    return j + 1 < len(rest) and _has_record_kt_class(_path(rest[j + 1]))
+                if tok in {'-cp', '-classpath', '--class-path'}:
+                    if j + 1 < len(rest):
+                        cp_entries.extend(rest[j + 1].split(os.pathsep))
+                    j += 2
+                    continue
+                if tok.startswith('--class-path='):
+                    cp_entries.extend(tok.split('=', 1)[1].split(os.pathsep))
+                    j += 1
+                    continue
+                if tok.startswith('-'):
+                    j += 1
+                    continue
+                # First non-flag token: jar for `kotlin X.jar` or main class for `java -cp ... Main`
+                if prog_name == 'kotlin' and _has_record_kt_class(_path(tok)):
+                    return True
+                break
+            return any(_has_record_kt_class(_path(entry)) for entry in cp_entries if entry)
+
+        if prog_name == 'kotlinc':
+            j = 0
+            while j < len(rest):
+                if rest[j] == '-script' and j + 1 < len(rest):
+                    script_file = _file(rest[j + 1])
+                    if script_file is not None and script_file.suffix.lower() == '.kts':
+                        text = _text(script_file)
+                        return 'CheckpointRecorder' in text or 'record.kt' in text
+                    return False
+                j += 1
+            return False
+
+        return False
 
     return False
 

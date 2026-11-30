@@ -6169,6 +6169,22 @@ class CheckpointsTests(unittest.TestCase):
         sym_ids = [json.loads(l)['id'] for l in (sub / 'sym_out.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertEqual(sym_ids, ['s-1', 's-2'])
 
+        # 5. outer/link/../capture.jsonl when outer/link -> dirA/real_dir resolves to dirA/capture.jsonl
+        dir_a = self.root / 'kt_dirA'
+        real_dir = dir_a / 'real_dir'
+        real_dir.mkdir(parents=True)
+        outer = self.root / 'kt_outer'
+        outer.mkdir()
+        (outer / 'link').symlink_to(real_dir, target_is_directory=True)
+        sym_p2 = subprocess.run(
+            [java_bin, '-jar', str(sym_jar), str(contract), str(inp),
+             'kt_outer/link/../capture.jsonl', str(dir_a / 'capture.jsonl')],
+            cwd=str(self.root), capture_output=True, text=True,
+        )
+        self.assertEqual(sym_p2.returncode, 0, sym_p2.stdout + sym_p2.stderr)
+        sym_ids2 = [json.loads(l)['id'] for l in (dir_a / 'capture.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(sym_ids2, ['s-1', 's-2'])
+
     def test_audit_requires_coverage_on_path_verify_even_when_tool_edited(self) -> None:
         # R1 regression: a Python --path capture without coverage must fail audit even if its
         # sidecar's "tool" field is removed or changed to "record.ts".
@@ -7237,6 +7253,35 @@ class CheckpointsTests(unittest.TestCase):
         self.assertTrue(check('record.ts', 'FOO=1 node --experimental-strip-types drv.ts {contract} {inputs} {out}', cwd))
         self.assertTrue(check('record.ts', 'bun drv.ts {contract} {inputs} {out}', cwd))
         self.assertTrue(check('record.ts', f'node {CHECKPOINTS / "record.ts"}', cwd))
+
+        # Kotlin decoy and real cases (java -jar, java -cp, kotlin, kotlinc -script)
+        import zipfile
+        real_jar = d / 'real.jar'
+        with zipfile.ZipFile(real_jar, 'w') as zf:
+            zf.writestr('CheckpointRecorder.class', b'\xca\xfe\xba\xbe...record.kt...')
+        fake_jar = d / 'fake.jar'
+        with zipfile.ZipFile(fake_jar, 'w') as zf:
+            zf.writestr('MainKt.class', b'\xca\xfe\xba\xbe...Main.kt...')
+        real_cls = d / 'real_classes'
+        real_cls.mkdir()
+        (real_cls / 'CheckpointRecorder.class').write_bytes(b'\xca\xfe\xba\xbe...record.kt...')
+        fake_cls = d / 'fake_classes'
+        fake_cls.mkdir()
+        (fake_cls / 'MainKt.class').write_bytes(b'\xca\xfe\xba\xbe...Main.kt...')
+        (d / 'real.main.kts').write_text('@file:Import("record.kt")\nval r = CheckpointRecorder.shared\n', encoding='utf-8')
+        (d / 'fake.main.kts').write_text('println("hi")\n', encoding='utf-8')
+
+        self.assertFalse(check('record.kt', 'python3 h.py real.jar {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.kt', 'python3 h.py real.main.kts {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.kt', 'java -jar fake.jar {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.kt', 'java -cp fake_classes MainKt {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.kt', 'kotlinc -script fake.main.kts {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.kt', 'java -jar real.jar {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.kt', 'FOO=1 /opt/jdk/bin/java -Xmx256m -jar real.jar {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.kt', 'java -cp real_classes:fake.jar MainKt {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.kt', 'java -classpath real.jar MainKt {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.kt', 'kotlin real.jar {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.kt', 'kotlinc -script real.main.kts {contract} {inputs} {out}', cwd))
 
     def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
         # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
