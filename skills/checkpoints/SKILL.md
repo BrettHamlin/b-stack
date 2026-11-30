@@ -13,7 +13,7 @@ Work in a single work folder with three run subfolders: `run/` (normal sweep), `
 
 1. **Propose** (`propose.py`): run the old entry point on a sample of inputs to measure its direct package callees, call counts, output sizes, determinism, and line coverage.
 2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, choose `capture`/`view`/`ignore` where needed, and trim `run/checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
-3. **Verify** (`verify.py`): run on the same `run/inputs.jsonl` you will capture (the generator's sweep inputs, see [fingerprint](../fingerprint/SKILL.md); not the propose sample) to confirm every checkpoint has a `why` and is deterministic, visible, and localized. Writes `run/checkpoints.json.verified.json`.
+3. **Verify** (`verify.py`): once `run/checkpoints.json` exists, build `run/inputs.jsonl` (for structured JSON inputs, use `generator/generate.py --tier valid` below; otherwise a custom generator, see [fingerprint](../fingerprint/SKILL.md)), then run `verify.py` on that same `run/inputs.jsonl` (not the propose sample) to confirm every checkpoint has a `why` and is deterministic, visible, and localized. Writes `run/checkpoints.json.verified.json`.
 4. **Capture**: run `capture_py.py` on the old side (records line/branch coverage by default) and call `record.ts` (with `setContract`, `setInputs`, `setOutput` and `confirmEntry`) or `capture_py.py` on the new side. Both write `.meta.json` sidecars tied to the verified contract and inputs hashes.
 5. **Join & fingerprint**: run `join.py` (writes `sweep.jsonl.meta.json`), then `fingerprint.py --json --provenance run/sweep.jsonl.meta.json run/sweep.jsonl > run/fingerprint.json`, and write `run/groups.json`.
 6. **Unmask & probe**: run the isolated-stage sweep in `isolated/` and the directed input-handling batch in `directed/` through the same chain.
@@ -215,20 +215,22 @@ After the generator sweep, read the old code's input-handling rules (type conver
 
 ### Shared input generator (`generator/generate.py`)
 
-When inputs are structured JSON records and you have a small sample file (5 to 20 valid inputs), use the shared generator instead of hand-writing a sweep generator from scratch:
+When inputs are structured JSON records and you have a small sample file (5 to 20 valid rows in the same JSONL format as `inputs.jsonl`, i.e. `id` plus the contract's `input` field; the `propose.py` sample works, and rows without that field are skipped), use the shared generator instead of writing a sweep generator from scratch:
 
 ```sh
 # Main sweep (type-preserving boundaries within the inferred shape):
 python3 <this skill's folder>/generator/generate.py run/checkpoints.json \
   --samples samples.jsonl --tier valid --path src -n 3000 -o run/inputs.jsonl
 
-# Directed malformed sweep (wrong types, missing/extra keys, NaN/Infinity, non-dict roots):
+# Directed malformed sweep (write to directed/generated.jsonl, then combine with hand-built probes):
 python3 <this skill's folder>/generator/generate.py directed/checkpoints.json \
-  --samples samples.jsonl --tier malformed --path src -n 1000 -o directed/inputs.jsonl
+  --samples samples.jsonl --tier malformed --id-prefix gen- --path src -n 1000 -o directed/generated.jsonl
+cat directed/probes.jsonl directed/generated.jsonl > directed/inputs.jsonl
 ```
 
-- **Two tiers:** `--tier valid` keeps inputs type-preserving (boundary integers/floats, rounding ties on both sides of zero, Unicode whitespace, non-BMP characters) so the main sweep stays clean of malformed noise. `--tier malformed` probes missing/extra keys, wrong types, `NaN`/`Infinity`, and non-dict roots in `directed/`.
-- **Optional `hints.json` (`--hints`):** supply validity rules the samples cannot show (unseen enum values, numeric bounds, required/nullable flags, non-empty lists). Example:
+- **Two tiers (`--tier valid|malformed|all`):** `--tier valid` (default) keeps inputs type-preserving (boundary integers/floats, signed even/odd rounding ties, Unicode whitespace, non-BMP characters) so `run/` stays clean of malformed noise. `--tier malformed` probes missing/extra keys, wrong types, `NaN`/`Infinity`, and non-dict roots; `--tier all` emits both tiers combined. Keep IDs unique when combining `directed/generated.jsonl` with hand-built probes (default generator IDs are `g0000`..., or set `--id-prefix`, and prefix hand-built probes with e.g. `d-`). Only hand-built rule probes count toward the rule-to-case list.
+- **Bare `NaN` / `Infinity` in malformed rows:** `--tier malformed` intentionally emits bare `NaN` and `Infinity` JSON literals (Python's `json.dumps` output) to catch CLI/parser crashes. A TypeScript harness must either read those rows with a tolerant parser (or replace the bare tokens before feeding the same value to the new code) or record the parse failure as an error checkpoint; a row the reader cannot parse is never a pass.
+- **Optional `hints.json` (`--hints`):** hints steer valid generation and inferred shape; they do **not** filter edge mutations (for example, `{"qty": {"min": 1, "max": 20}}` still yields `-1`, `0`, and `10**25` in `--tier valid`). Paths use dot-separated keys with `[]` for array elements (for example `items[].qty`). Accepted keys are `enum`, `extra_values`, `min`, `max`, `int_only`, `required`, `nullable`, `non_empty`, `min_len`, and `max_len`; unknown keys fail with exit `2`. Example:
   ```json
   {
     "fields": {
@@ -238,8 +240,8 @@ python3 <this skill's folder>/generator/generate.py directed/checkpoints.json \
     }
   }
   ```
-- **Coverage adapter & automatic tags:** Python's `sys.settrace` is built in and attaches `br:<fn>:L<src>->L<dst>` and `err:<Exc>@<fn>:L<ln>` tags automatically. For a non-Python old side, pass `--coverage-cmd '<cmd> {input} {out}'` (runs once per candidate and writes a JSON list of branch IDs to `{out}`). Without either (or with `--no-coverage`), the generator falls back to shape + edges with no coverage growth, prints a notice, and records `"coverage_mode": "none"` in `<out>.meta.json`.
-- **Shrinking (`generate.py shrink`):** reduce any failing row to a minimal reproducer that keeps the exact same `join.py` + `fingerprint.py` key (supports `--old-cmd`/`--new-cmd` templates with `{contract}`, `{inputs}`, `{out}`, or persistent `--old-worker`/`--new-worker` commands):
+- **Coverage adapter & automatic tags:** Python's `sys.settrace` is built in and attaches `br:<fn>:L<src>->L<dst>` and `err:<Exc>@<fn>:L<ln>` tags automatically. For any old side, you can pass `--coverage-cmd '<cmd> {input} {out}'`: `{input}` is a file holding the raw input value (not wrapped in `{id, ...}`), `{out}` must receive a JSON list of branch ID strings (which become tags verbatim), and a nonzero exit adds `err:ExitN`. Without an importable Python entry or `--coverage-cmd` (or with `--no-coverage`), the generator falls back to shape + edges with no growth, prints a stderr notice that rows are untagged, and records `"coverage_mode": "none"` in `<out>.meta.json` (skipped when `-o` is not a regular file, such as `/dev/null`).
+- **Shrinking (`generate.py shrink`):** reduce any failing row to a minimal reproducer keeping the exact same `join.py` + `fingerprint.py` key. `--new-cmd` (and optional `--old-cmd`) receives `{contract}`, `{inputs}`, and `{out}` in argv and must write capture JSONL to `{out}` for the single row in `{inputs}`. For faster shrinking, `--new-worker` / `--old-worker` runs a persistent subprocess that reads one input JSONL row per line on stdin and writes one capture JSONL record per line on stdout. `shrink` prints the minimal row under a new id `<id>-min`, ready to paste into the fix hand-off or append to `directed/inputs.jsonl`:
   ```sh
   python3 <this skill's folder>/generator/generate.py shrink \
     --input run/inputs.jsonl --id g0042 --contract run/checkpoints.json \

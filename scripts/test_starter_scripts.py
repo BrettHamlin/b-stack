@@ -5415,6 +5415,7 @@ class TestCheckpointGenerator(unittest.TestCase):
             )
             self.assertEqual(proc_fb.returncode, 0, proc_fb.stdout + proc_fb.stderr)
             self.assertIn('no coverage', proc_fb.stderr.lower())
+            self.assertIn('untagged', proc_fb.stderr.lower())
             self.assertIn('nonexistent.entry', proc_fb.stderr)
             fb_meta = json.loads(Path(f'{out_fb}.meta.json').read_text(encoding='utf-8'))
             self.assertEqual(fb_meta['coverage_mode'], 'none')
@@ -5491,9 +5492,85 @@ class TestCheckpointGenerator(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             res = json.loads(proc.stdout)
+            self.assertEqual(res['id'], 'f0-min')
             self.assertEqual(res['key'], 'step | bonus | changed | -1')
             self.assertNotEqual(res['minimized'], {'items': []})
             self.assertEqual(res['minimized'], {'items': [{'qty': 10}]})
+
+    def test_unknown_hint_key_exits_2_naming_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'qty': 3}}) + '\n', encoding='utf-8')
+            hints_path = tdp / 'hints.json'
+            hints_path.write_text(json.dumps({'fields': {'qty': {'bogus_limit': 5}}}), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--hints', str(hints_path),
+                 '--no-coverage', '-n', '10'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn('bogus_limit', proc.stderr)
+            self.assertNotIn('Traceback', proc.stderr)
+
+    def test_id_prefix_and_dev_null_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'qty': 3}}) + '\n', encoding='utf-8')
+            out = tdp / 'gen.jsonl'
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--id-prefix', 'gen-',
+                 '--no-coverage', '-n', '15', '-o', str(out)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            rows = [json.loads(l) for l in out.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertEqual(rows[0]['id'], 'gen-0000')
+            self.assertTrue(all(r['id'].startswith('gen-') for r in rows))
+
+            proc_null = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--no-coverage', '-n', '10', '-o', os.devnull],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_null.returncode, 0, proc_null.stdout + proc_null.stderr)
+
+    def test_shrink_missing_id_exits_2_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            inputs_path = tdp / 'inputs.jsonl'
+            inputs_path.write_text(json.dumps({'id': 'g0000', 'req': {'qty': 3}}) + '\n', encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', str(inputs_path), '--id', 'nope',
+                 '--contract', str(contract_path), '--new-cmd', 'true {contract} {inputs} {out}'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn('nope', proc.stderr)
+            self.assertNotIn('Traceback', proc.stderr)
+            self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
 
     def test_generate_cli_direct_invocation_and_package_import(self) -> None:
         # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.

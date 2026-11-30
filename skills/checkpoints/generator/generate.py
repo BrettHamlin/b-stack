@@ -105,6 +105,7 @@ def generate_inputs(
     count: int = 3000,
     seed: int = 1,
     tier: str = 'valid',
+    id_prefix: str = 'g',
     hints: dict[str, dict[str, Any]] | None = None,
     max_cov_evals: int = 1500,
     max_stale: int = 250,
@@ -284,7 +285,7 @@ def generate_inputs(
         else:
             tags = []
         records.append({
-            'id': f'g{idx:04d}',
+            'id': f'{id_prefix}{idx:04d}',
             input_field: val,
             'tags': tags,
         })
@@ -424,15 +425,19 @@ def _main_shrink(argv: list[str]) -> int:
 
     _ensure_import_paths()
     from capture_py import capture_records
-    from common import add_sys_paths, load_contract
+    from common import CheckpointsError, add_sys_paths, load_contract
     from fingerprint import fingerprint_record
     from join import join_captures
     from checkpoints.generator.shrink import shrink_input
 
-    add_sys_paths(args.path)
-    contract = load_contract(args.contract)
-    input_field = contract['input']
-    rec_id, orig_val = _load_single_input_row(args.input, input_field, args.rec_id)
+    try:
+        add_sys_paths(args.path)
+        contract = load_contract(args.contract)
+        input_field = contract['input']
+        rec_id, orig_val = _load_single_input_row(args.input, input_field, args.rec_id)
+    except (CheckpointsError, OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f'generate.py shrink: {exc}', file=sys.stderr)
+        return 2
 
     workers: list[_PersistentWorkerCapturer] = []
     try:
@@ -472,8 +477,10 @@ def _main_shrink(argv: list[str]) -> int:
         for w in workers:
             w.close()
 
+    min_id = f'{rec_id}-min'
     out_obj = {
-        'id': rec_id,
+        'id': min_id,
+        'original_id': rec_id,
         'key': res.target_key,
         'evals': res.evals,
         'accepted_steps': res.accepted_steps,
@@ -487,7 +494,7 @@ def _main_shrink(argv: list[str]) -> int:
         print(f'Key: {res.target_key}')
         print(f'Shrunk: {res.original_size[0]}B -> {res.minimized_size[0]}B '
               f'({res.accepted_steps} steps, {res.evals} evals)')
-        print(_jsonl_dumps({'id': rec_id, input_field: res.minimized}))
+        print(_jsonl_dumps({'id': min_id, input_field: res.minimized}))
     return 0
 
 
@@ -507,6 +514,7 @@ def _main_generate(argv: list[str]) -> int:
     parser.add_argument('--no-coverage', action='store_true',
                         help='Disable coverage-guided growth and branch tagging (shape + edges fallback)')
     parser.add_argument('-n', '--count', type=int, default=3000, help='Target number of inputs (default: 3000)')
+    parser.add_argument('--id-prefix', default='g', help='Prefix for generated row ids (default: g -> g0000)')
     parser.add_argument('--seed', type=int, default=1, help='PRNG seed (default: 1)')
     parser.add_argument('--hints', help='Optional per-project hints JSON file')
     parser.add_argument('--max-cov-evals', type=int, default=1500, help='Max evaluations for coverage growth')
@@ -525,7 +533,8 @@ def _main_generate(argv: list[str]) -> int:
         contract = load_contract(args.contract)
         input_field = contract['input']
         sample_rows = load_jsonl(args.samples)
-    except (CheckpointsError, OSError, ValueError) as exc:
+        hints = load_hints(args.hints) if args.hints else None
+    except (CheckpointsError, OSError, ValueError, json.JSONDecodeError) as exc:
         print(f'generate.py: {exc}', file=sys.stderr)
         return 2
 
@@ -534,13 +543,13 @@ def _main_generate(argv: list[str]) -> int:
         print(f'generate.py: no records with field {input_field!r} in {args.samples}', file=sys.stderr)
         return 2
 
-    hints = load_hints(args.hints) if args.hints else None
     records, stats = generate_inputs(
         contract,
         samples,
         count=args.count,
         seed=args.seed,
         tier=args.tier,
+        id_prefix=args.id_prefix,
         hints=hints,
         max_cov_evals=args.max_cov_evals,
         max_stale=args.max_stale,
@@ -552,7 +561,7 @@ def _main_generate(argv: list[str]) -> int:
     if stats['coverage_mode'] == 'none':
         reason = stats.get('coverage_fallback_reason') or 'no coverage adapter'
         print(
-            f'generate.py: no coverage growth ({reason}); fell back to shape + {args.tier} edges only',
+            f'generate.py: no coverage growth ({reason}); fell back to shape + {args.tier} edges only (rows are untagged)',
             file=sys.stderr,
         )
 
@@ -561,9 +570,10 @@ def _main_generate(argv: list[str]) -> int:
     if args.out:
         out_path = Path(args.out)
         out_path.write_text(payload, encoding='utf-8')
-        sidecar = dict(stats)
-        sidecar['inputs_sha'] = sha256_file(out_path)
-        meta_path(out_path).write_text(json.dumps(sidecar, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        if out_path.is_file():
+            sidecar = dict(stats)
+            sidecar['inputs_sha'] = sha256_file(out_path)
+            meta_path(out_path).write_text(json.dumps(sidecar, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     else:
         sys.stdout.write(payload)
 

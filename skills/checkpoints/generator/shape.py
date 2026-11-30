@@ -17,6 +17,18 @@ from typing import Any
 MAX_SAMPLES_STORED = 64
 ENUM_MAX_DISTINCT = 32
 PREFIX_DIGITS_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_-]*?)(\d+)$')
+VALID_HINT_KEYS = frozenset({
+    'enum',
+    'extra_values',
+    'min',
+    'max',
+    'int_only',
+    'required',
+    'nullable',
+    'non_empty',
+    'min_len',
+    'max_len',
+})
 
 
 def _type_tag(value: Any) -> str:
@@ -239,8 +251,15 @@ def load_hints(path: str | Path | None) -> dict[str, dict[str, Any]]:
         raise ValueError(f'hints file {path}: "fields" must be a JSON object')
     out: dict[str, dict[str, Any]] = {}
     for k, v in fields.items():
-        if isinstance(v, dict):
-            out[str(k)] = v
+        if not isinstance(v, dict):
+            raise ValueError(f'hints file {path}: entry for {k!r} must be a JSON object')
+        unknown = sorted(set(v.keys()) - VALID_HINT_KEYS)
+        if unknown:
+            raise ValueError(
+                f'hints file {path}: unknown hint key(s) for {k!r}: {", ".join(unknown)} '
+                f'(accepted: {", ".join(sorted(VALID_HINT_KEYS))})'
+            )
+        out[str(k)] = v
     return out
 
 
