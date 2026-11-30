@@ -13,7 +13,7 @@ Before running the first sweep, derive the checkpoints and feature tags from the
 
 - **Checkpoints:** use the [checkpoints](../checkpoints/SKILL.md) skill to derive and verify stage boundaries from the old code: propose candidates (`propose.py`), confirm them with a one-line `why`, verify determinism and localization (`verify.py`), capture both sides (`capture_py.py` and `record.ts`), and join them (`join.py`). If `propose.py` flags `MONOLITH`, add seams or refactor the old code into stages before porting it.
 - **Tags:** list the old code's branch conditions (each `if` or `match` on input data, such as leap year, daylight-saving transition, or remote zip). Each condition becomes a feature tag the generator must attach to matching inputs and a feature the generator must be able to produce.
-- **Confirm with coverage:** run branch coverage on the old code during a sweep (for Python, `coverage run --branch`). Any branch never reached is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
+- **Confirm with coverage:** check the line and branch coverage in `capture_py.py`'s `old.jsonl.meta.json` sidecar after a sweep. Any uncovered branch or line is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
 - **What this cannot find:** differences introduced by the new language or its libraries (rounding, date libraries, regex engines) have no branch in the old code; they show up only as failure clusters in the AI-reads-the-groups step. Coverage and branch lists also cannot know which inputs matter most to the business; a person decides that.
 
 ## 1. The goal
@@ -98,16 +98,16 @@ Two cases no key can get right from one failure, so expect them and let the next
 
 ## Running the script
 
-End-to-end pipeline with [checkpoints](../checkpoints/SKILL.md):
+End-to-end pipeline with [checkpoints](../checkpoints/SKILL.md), run from the work folder (`run/`, `isolated/`, `directed/`):
 
 ```sh
-# capture_py.py (old) + record.ts (new) -> join.py -> fingerprint.py -> groups.json -> audit.py
-python3 skills/checkpoints/capture_py.py checkpoints.json inputs.jsonl -o old.jsonl
-# new side writes new.jsonl (and new.jsonl.meta.json) using skills/checkpoints/record.ts
-python3 skills/checkpoints/join.py old.jsonl new.jsonl --contract checkpoints.json --inputs inputs.jsonl -o sweep.jsonl
-python3 <this skill's folder>/fingerprint.py sweep.jsonl --json --provenance sweep.jsonl.meta.json > fingerprint.json
-# write groups.json, then verify the full chain before handing back:
-python3 skills/checkpoints/audit.py .
+# capture_py.py (old) + record.ts or capture_py.py (new) -> join.py -> fingerprint.py -> groups.json -> audit.py
+python3 <checkpoints skill folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
+# new side writes run/new.jsonl (and run/new.jsonl.meta.json) using <checkpoints skill folder>/record.ts or capture_py.py
+python3 <checkpoints skill folder>/join.py run/old.jsonl run/new.jsonl --contract run/checkpoints.json --inputs run/inputs.jsonl -o run/sweep.jsonl
+python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --json --provenance run/sweep.jsonl.meta.json > run/fingerprint.json
+# write run/groups.json, repeat for isolated/ and directed/, then verify the full work folder before handing back:
+python3 <checkpoints skill folder>/audit.py --handback .
 ```
 
 ### `groups.json` format (AI-reads-the-groups output)
@@ -128,7 +128,7 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 - Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
 - Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
 - Every `decision: "accept"` must show by script, on every affected input, that the stated cause explains the whole difference: apply only the change the cause predicts to the old output and compare the full result with the new output, so a second difference in the same field can't hide behind the first. Include `checked_inputs` (>= the total count of its keys in `fingerprint.json`) and `unexplained_ids` (list, may be empty). If `unexplained_ids` is non-empty, place those ids in their own group (`{"name": ..., "keys": [], "ids": [...], "brief": ...}`).
-- Do not hand back until `audit.py` passes (`audit.py` reruns both `verify.py` and `fingerprint.py`, so an edited `fingerprint.json` or hand-written verify stamp cannot pass).
+- Do not hand back until `audit.py --handback .` passes (`audit.py` checks `run/`, `isolated/`, and `directed/` and reruns both `verify.py` and `fingerprint.py`, so an edited `fingerprint.json` or hand-written verify stamp cannot pass).
 
 ### The hand-back
 

@@ -9,13 +9,15 @@ When porting or migrating a system against an old answer key, record what each p
 
 ## Workflow
 
+Work in a single work folder with three run subfolders: `run/` (normal sweep), `isolated/` (isolated-stage sweep), and `directed/` (directed input-handling probes). Each holds `checkpoints.json`, `inputs.jsonl`, `old.jsonl`, `new.jsonl`, `sweep.jsonl`, `fingerprint.json`, and `groups.json` (plus `.verified.json` and `.meta.json` sidecars). Run every command below from the work folder.
+
 1. **Propose** (`propose.py`): run the old entry point on a sample of inputs to measure its direct package callees, call counts, output sizes, determinism, and line coverage.
-2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, choose `capture`/`view`/`ignore` where needed, and trim `checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
-3. **Verify** (`verify.py`): run on the same `inputs.jsonl` you will capture (not a sample) to confirm every checkpoint has a `why` and is deterministic, visible, and localized. Writes `<contract>.verified.json`.
-4. **Capture**: run `capture_py.py` on the old side (records line/branch coverage by default) and call `record.ts` (with `setContract` and `confirmEntry`) on the new side. Both write `.meta.json` sidecars tied to the verified contract and inputs hashes.
-5. **Join & fingerprint**: run `join.py` (writes `sweep.jsonl.meta.json`), then `fingerprint.py --json --provenance sweep.jsonl.meta.json > fingerprint.json`, and write `groups.json`.
-6. **Unmask & probe**: run an isolated-stage sweep and a directed input-handling batch, each in its own run folder through the same chain.
-7. **Audit** (`audit.py`): verify the entire hash chain on disk for every run folder. Do not hand back until `audit.py` passes.
+2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, choose `capture`/`view`/`ignore` where needed, and trim `run/checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
+3. **Verify** (`verify.py`): run on the same `run/inputs.jsonl` you will capture (not a sample) to confirm every checkpoint has a `why` and is deterministic, visible, and localized. Writes `run/checkpoints.json.verified.json`.
+4. **Capture**: run `capture_py.py` on the old side (records line/branch coverage by default) and call `record.ts` (with `setContract` and `confirmEntry`) or `capture_py.py` on the new side. Both write `.meta.json` sidecars tied to the verified contract and inputs hashes.
+5. **Join & fingerprint**: run `join.py` (writes `sweep.jsonl.meta.json`), then `fingerprint.py --json --provenance run/sweep.jsonl.meta.json run/sweep.jsonl > run/fingerprint.json`, and write `run/groups.json`.
+6. **Unmask & probe**: run the isolated-stage sweep in `isolated/` and the directed input-handling batch in `directed/` through the same chain.
+7. **Audit** (`audit.py`): run `audit.py --handback .` from the work folder to verify `run/`, `isolated/`, and `directed/` together. Do not hand back until it passes.
 
 ## Contract: `checkpoints.json`
 
@@ -76,7 +78,7 @@ Internal Python objects often drag in settings, caches, loggers, and reporter st
 
 ```sh
 python3 <this skill's folder>/propose.py --entry payroll.run_payroll sample.jsonl \
-  --input-field record --path src --write checkpoints.json
+  --input-field record --path src --write run/checkpoints.json
 ```
 
 Options:
@@ -92,15 +94,15 @@ The table reports `order`, `target`, defining `location` (`file:line`), `calls` 
 - **`returns-none`**: flagged when a candidate returns `None` on most calls; if a positional argument's serialized snapshot changed during the call, `propose.py` suggests `capture:arg:N`.
 - **Serialization warnings** (`ser:...`): flags return values containing objects, sets, XML elements, memory addresses (`0x...`), or timestamps.
 
-After running `propose.py --write checkpoints.json`, read each candidate function, fill its `why` field in one line, add `view`/`ignore`/`capture` as needed, and drop helper calls that are not real stage boundaries. Keep any `capture: "arg:N"` that propose wrote for a `returns-none` stage unless reading the function shows a different argument changes.
+After running `propose.py --write run/checkpoints.json`, read each candidate function, fill its `why` field in one line, add `view`/`ignore`/`capture` as needed, and drop helper calls that are not real stage boundaries. Keep any `capture: "arg:N"` that propose wrote for a `returns-none` stage unless reading the function shows a different argument changes.
 
 ## 2. Verify the contract (`verify.py`)
 
 ```sh
-python3 <this skill's folder>/verify.py checkpoints.json inputs.jsonl --path src
+python3 <this skill's folder>/verify.py run/checkpoints.json run/inputs.jsonl --path src
 ```
 
-Run `verify.py` on the same `inputs.jsonl` you capture (`audit.py` fails if the verify stamp's `inputs_sha` differs from the captures'). `propose.py` can still use a small sample.
+Run `verify.py` on the same `run/inputs.jsonl` you capture (`audit.py` fails if the verify stamp's `inputs_sha` differs from the captures'). `propose.py` can still use a small sample.
 
 Runs three mechanical checks:
 
@@ -118,12 +120,12 @@ Runs three mechanical checks:
 ### Old side (Python: `capture_py.py`)
 
 ```sh
-python3 <this skill's folder>/capture_py.py checkpoints.json inputs.jsonl --path src -o old.jsonl
+python3 <this skill's folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
 ```
 
 `capture_py.py` refuses to run unless a passing `<contract>.verified.json` exists for the contract's current hash. It writes `<out>.meta.json` alongside `-o`, including `entry_check` (it runs the real entry point) and `coverage` (`{lines_hit, lines_total, branches_hit, branches_total, uncovered}`) measured via `sys.settrace`, approximating branch outcomes by line-to-line arcs at `if`/`elif`/`while`/`for`/`match` headers. Pass `--no-coverage` only when debugging (`audit.py` fails an old capture without `coverage`), and `--unverified` only for propose-time experiments (`audit.py` rejects it). Report the coverage numbers and uncovered `file:line` locations in your hand-back.
 
-The same `checkpoints.json` works for any Python implementation with the same module names: to capture a Python new side (a rewrite, or a test double), run `capture_py.py` again with `--path` pointing at the new code.
+The same `checkpoints.json` works for any Python implementation with the same module names: to capture a Python new side (a rewrite, or a test double), run `capture_py.py` again with `--path` pointing at the new code. Because `capture_py.py` runs the real entry point directly, `entry_check` is trivially true for a Python new side and is not independent evidence of harness parity there.
 
 Writes one JSONL line per input: `{"id": "...", "checkpoints": [{"name": "...", "value": ..., "error": null}]}`. Repeated calls to the same checkpoint within one input are numbered `name#1`, `name#2` in call order. If a checkpoint raises, its error is recorded and that input stops; an exception outside any checkpoint is recorded on `__entry__`.
 
@@ -136,9 +138,9 @@ Import `record.ts` in the new implementation's harness (works in Bun or Node wit
 ```ts
 import { begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput } from "./record.ts";
 
-setContract("checkpoints.json");
-setInputs("inputs.jsonl");
-setOutput("new.jsonl"); // omit to write to stdout
+setContract("run/checkpoints.json");
+setInputs("run/inputs.jsonl");
+setOutput("run/new.jsonl"); // omit to write to stdout
 for (const item of inputs) {
   begin(item.id);
   const parsed = parseRecord(item.record);
@@ -160,11 +162,22 @@ After `setContract`, `checkpoint()` drops the contract's `ignore` paths itself, 
 
 ### Isolated-stage sweep (unmasking)
 
-After the normal sweep, run a second sweep in its own run folder where each new-side stage is fed the old side's previous-stage value (read from `old.jsonl`), so later bugs surface at once instead of hiding behind earlier stages:
+After the normal sweep in `run/`, run a second sweep in `isolated/` where each new-side stage is fed the old side's previous-stage value (read from `run/old.jsonl`), so later bugs surface at once instead of hiding behind earlier stages.
+
+For a Python new side, pass `--isolated-from run/old.jsonl` to `capture_py.py`:
+
+```sh
+python3 <this skill's folder>/capture_py.py isolated/checkpoints.json isolated/inputs.jsonl \
+  --path new_src --isolated-from run/old.jsonl -o isolated/new.jsonl
+```
+
+Before each checkpoint target runs, `capture_py.py` replaces the value it captures from (the named argument for `arg:*` captures, or the first positional argument for `return` captures) with the old capture's value from the checkpoint recorded just before it in that input. When that value cannot stand in (not plain JSON data, no earlier checkpoint, previous checkpoint errored, or no replaceable argument), the call runs unisolated and `isolated/new.jsonl.meta.json` lists `{name, reason}` under `not_isolated` (and records `isolated: true` and `isolated_from_sha`, omitting `entry_check`).
+
+For a TypeScript new side, use `setIsolated(true)` in `record.ts`:
 
 ```ts
-setContract("checkpoints.json");
-setInputs("inputs.jsonl");
+setContract("isolated/checkpoints.json");
+setInputs("isolated/inputs.jsonl");
 setIsolated(true);
 setOutput("isolated/new.jsonl");
 for (const row of oldRows) {
@@ -176,17 +189,17 @@ for (const row of oldRows) {
 finish();
 ```
 
-Reuse the verified `checkpoints.json` and `old.jsonl` from the normal sweep (no need to re-verify when the contract and inputs are unchanged; pass `--contract ../run/checkpoints.json --old ../run/old.jsonl` to `audit.py` or copy them into the isolated folder). An isolated sweep has no entry check of its own, because its stages get the old side's input, so audit it with `--main DIR` pointing at the normal sweep's run folder: `audit.py isolated --main run`. It passes only when that normal sweep passes in full, entry check included, on the same contract and inputs. Join it with `join.py --split-stages`, which writes one record per stage (`<id>@<stage>`): fingerprint keys a record by its first differing stage, so without the split an early bug still hides the later ones even though every stage got correct input. Report both sweeps' groups, and list any stage that cannot accept old-side input (different types) as not isolated.
+Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/` (no need to re-verify when the contract and inputs are unchanged). Join `isolated/` with `join.py --split-stages`, which writes one record per stage (`<id>@<stage>`): fingerprint keys a record by its first differing stage, so without the split an early bug still hides the later ones even though every stage got correct input. An isolated sweep has no entry check of its own, so `audit.py isolated --main run` checks it against `run/` (which must pass in full on the same contract and inputs) and fails if `isolated/new.jsonl.meta.json` does not say `isolated: true`. Report both sweeps' groups, and list every not-isolated stage (including `not_isolated` from the sidecar) in your hand-back.
 
 ### Directed input-handling probes
 
-After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Run it through the same chain (verify, capture, join, fingerprint, `groups.json`, `audit.py`) in its own run folder. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
+After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch in `directed/` with its own `directed/inputs.jsonl`: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Run `directed/` through the same chain (verify, capture, join, fingerprint, `groups.json`). Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
 
 ## 4. Join and inner-loop check (`join.py`)
 
 ```sh
-python3 <this skill's folder>/join.py old.jsonl new.jsonl \
-  --contract checkpoints.json --inputs inputs.jsonl -o sweep.jsonl
+python3 <this skill's folder>/join.py run/old.jsonl run/new.jsonl \
+  --contract run/checkpoints.json --inputs run/inputs.jsonl -o run/sweep.jsonl
 ```
 
 Joins old and new captures by `id` into `fingerprint.py`'s JSONL format:
@@ -203,7 +216,7 @@ Joins old and new captures by `id` into `fingerprint.py`'s JSONL format:
 For the fast inner loop on a single input:
 
 ```sh
-python3 <this skill's folder>/join.py check old.jsonl new.jsonl --id item-042 --contract checkpoints.json
+python3 <this skill's folder>/join.py check run/old.jsonl run/new.jsonl --id item-042 --contract run/checkpoints.json
 ```
 
 Prints `{stage, field, first_diff_byte, len_old, len_new}` with no payload text (`--id` may be omitted when both files contain a single matching input). When the input matches on every checkpoint, `stage`, `field` and `first_diff_byte` are `null` and both lengths are `0`.
@@ -211,7 +224,7 @@ Prints `{stage, field, first_diff_byte, len_old, len_new}` with no payload text 
 ## 5. Audit the full chain (`audit.py`)
 
 ```sh
-python3 <this skill's folder>/audit.py run_dir/
+python3 <this skill's folder>/audit.py --handback .
 ```
 
-`join.py` requires matching `.meta.json` sidecars on both captures and writes `<out>.meta.json`. Run `fingerprint.py sweep.jsonl --json --provenance sweep.jsonl.meta.json > fingerprint.json`, write `groups.json` (format in [fingerprint](../fingerprint/SKILL.md)), and run `audit.py`. It checks every link on disk (contract `why`, passing verify stamp for the current contract hash, verified capture sidecars, exact join file hashes, fingerprint provenance, complete `groups.json` key coverage, and a decision for every warning) and reruns both `verify.py` and `fingerprint.py` so a hand-written stamp or edited `fingerprint.json` cannot pass. Do not hand back until `audit.py` exits `0`.
+`join.py` requires matching `.meta.json` sidecars on both captures and writes `<out>.meta.json`. Run `fingerprint.py run/sweep.jsonl --json --provenance run/sweep.jsonl.meta.json > run/fingerprint.json`, write `run/groups.json` (format in [fingerprint](../fingerprint/SKILL.md)), do the same for `isolated/` and `directed/`, and run `audit.py --handback .` from the work folder. It checks `run/` (normal audit), `isolated/` (audited with `--main run`, requiring `isolated: true`), and `directed/` (normal audit, requiring `inputs_sha` different from `run/`), and fails naming whichever folder is missing or failing. For iterating on a single folder, run `audit.py run` or `audit.py isolated --main run`. Every audit checks every link on disk (contract `why`, passing verify stamp for the current contract hash, verified capture sidecars, exact join file hashes, fingerprint provenance, complete `groups.json` key coverage, and a decision for every warning) and reruns both `verify.py` and `fingerprint.py` so a hand-written stamp or edited `fingerprint.json` cannot pass. Do not hand back until `audit.py --handback .` exits `0`.

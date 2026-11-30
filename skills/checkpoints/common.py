@@ -417,5 +417,9 @@ def number_checkpoints(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             final_name = f'{name}#{seen[name]}'
         else:
             final_name = name
-        out.append({'name': final_name, 'value': ev['value'], 'error': ev['error']})
+        item = {'name': final_name, 'value': ev['value'], 'error': ev['error']}
+        for k, v in ev.items():
+            if k not in item:
+                item[k] = v
+        out.append(item)
     return out

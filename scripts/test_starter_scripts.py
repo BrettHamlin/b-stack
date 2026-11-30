@@ -4415,6 +4415,229 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(meta['records'], 2)
         self.assertEqual(meta['entry_check'], {'checked': 2, 'disagreements': ['x2']})
 
+    def test_capture_py_isolated_from_unmasks_later_stage_bug(self) -> None:
+        old_src = '''
+            def s1(x):
+                return {"v": x + 1}
+            def s2(d):
+                return {"v": d["v"] * 2}
+            def s3(d):
+                return {"out": d["v"] + 10}
+            def run(x):
+                return s3(s2(s1(x)))
+        '''
+        new_src = '''
+            def s1(x):
+                return {"v": x + 2}
+            def s2(d):
+                return {"v": d["v"] * 2}
+            def s3(d):
+                return {"out": d["v"] + 20}
+            def run(x):
+                return s3(s2(s1(x)))
+        '''
+        old_dir = self.write_pkg('iso_old', {'pipe/__init__.py': old_src})
+        new_dir = self.write_pkg('iso_new', {'pipe/__init__.py': new_src})
+        inputs = self.write_jsonl('iso_in.jsonl', [{'id': f'i{i}', 'x': i} for i in range(1, 5)])
+        contract = self.root / 'iso_contract.json'
+        contract.write_text(json.dumps({
+            'entry': 'pipe.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'pipe.s1', 'why': 'Adds one'},
+                {'name': 's2', 'target': 'pipe.s2', 'why': 'Doubles'},
+                {'name': 's3', 'target': 'pipe.s3', 'why': 'Adds ten'},
+            ],
+        }), encoding='utf-8')
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(old_dir)).returncode, 0)
+
+        old_cap = self.root / 'iso_old.jsonl'
+        norm_new = self.root / 'iso_norm_new.jsonl'
+        iso_new = self.root / 'iso_new.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_dir), '-o', str(old_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '-o', str(norm_new)).returncode, 0)
+        iso_proc = self.run_tool(
+            'capture_py.py', str(contract), str(inputs), '--path', str(new_dir),
+            '--isolated-from', str(old_cap), '-o', str(iso_new),
+        )
+        self.assertEqual(iso_proc.returncode, 0, iso_proc.stderr)
+
+        # Normal sweep: s1 masks s3 on all inputs hitting both.
+        norm_sweep = self.root / 'norm_sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_cap), str(norm_new), '--contract', str(contract), '-o', str(norm_sweep)).returncode, 0)
+        norm_fp = json.loads(subprocess.run(
+            [sys.executable, str(FINGERPRINT), '--json', str(norm_sweep)], capture_output=True, text=True, check=True,
+        ).stdout)
+        norm_stages = {g['key'].split(' | ')[0] for g in norm_fp['groups']}
+        self.assertEqual(norm_stages, {'s1'})
+
+        # Isolated sweep with --split-stages: both s1 and s3 surface (s2 matches on old s1 output).
+        iso_sweep = self.root / 'iso_sweep.jsonl'
+        self.assertEqual(self.run_tool(
+            'join.py', str(old_cap), str(iso_new), '--contract', str(contract), '--split-stages', '-o', str(iso_sweep),
+        ).returncode, 0)
+        iso_fp = json.loads(subprocess.run(
+            [sys.executable, str(FINGERPRINT), '--json', str(iso_sweep)], capture_output=True, text=True, check=True,
+        ).stdout)
+        iso_stages = {g['key'].split(' | ')[0] for g in iso_fp['groups']}
+        self.assertEqual(iso_stages, {'s1', 's3'})
+
+        # Sidecar records isolated=True, isolated_from_sha, not_isolated for s1, and omits entry_check.
+        iso_meta = json.loads(Path(f'{iso_new}.meta.json').read_text(encoding='utf-8'))
+        self.assertTrue(iso_meta['isolated'])
+        self.assertEqual(iso_meta['isolated_from_sha'], hashlib.sha256(old_cap.read_bytes()).hexdigest())
+        self.assertNotIn('entry_check', iso_meta)
+        not_iso_names = {entry['name'] for entry in iso_meta['not_isolated']}
+        self.assertEqual(not_iso_names, {'s1'})
+
+        # Non-plain-JSON previous checkpoint value (serialized object with __type__) leaves next stage unisolated.
+        obj_src = '''
+            class Box:
+                def __init__(self, v):
+                    self.v = v
+            def make(x):
+                return Box(x + 1)
+            def read_box(b):
+                return {"out": b.v * 2}
+            def run(x):
+                return read_box(make(x))
+        '''
+        obj_dir = self.write_pkg('iso_obj', {'objm/__init__.py': obj_src})
+        obj_contract = self.root / 'iso_obj.json'
+        obj_contract.write_text(json.dumps({
+            'entry': 'objm.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'make', 'target': 'objm.make', 'why': 'Wraps x in Box'},
+                {'name': 'read_box', 'target': 'objm.read_box', 'why': 'Reads Box'},
+            ],
+        }), encoding='utf-8')
+        self.assertEqual(self.run_tool('verify.py', str(obj_contract), str(inputs), '--path', str(obj_dir)).returncode, 0)
+        obj_old = self.root / 'obj_old.jsonl'
+        obj_iso = self.root / 'obj_iso.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(obj_contract), str(inputs), '--path', str(obj_dir), '-o', str(obj_old)).returncode, 0)
+        self.assertEqual(self.run_tool(
+            'capture_py.py', str(obj_contract), str(inputs), '--path', str(obj_dir),
+            '--isolated-from', str(obj_old), '-o', str(obj_iso),
+        ).returncode, 0)
+        obj_rows = [json.loads(line) for line in obj_iso.read_text(encoding='utf-8').splitlines() if line.strip()]
+        read_ev = next(c for c in obj_rows[0]['checkpoints'] if c['name'] == 'read_box')
+        self.assertIs(read_ev.get('isolated'), False)
+        self.assertIn('plain JSON', read_ev.get('isolated_reason', ''))
+        obj_meta = json.loads(Path(f'{obj_iso}.meta.json').read_text(encoding='utf-8'))
+        self.assertIn('read_box', {entry['name'] for entry in obj_meta['not_isolated']})
+
+    def test_audit_main_requires_isolated_and_handback_checks_all_three_folders(self) -> None:
+        old_src = '''
+            def s1(x):
+                return {"v": x + 1}
+            def s2(d):
+                return {"out": d["v"] * 2}
+            def run(x):
+                return s2(s1(x))
+        '''
+        new_src = old_src.replace('x + 1', 'x + 2').replace('* 2', '* 3')
+        old_dir = self.write_pkg('hb_old', {'m/__init__.py': old_src})
+        new_dir = self.write_pkg('hb_new', {'m/__init__.py': new_src})
+
+        def make_groups(fp_data: dict) -> dict:
+            kc = {g['key']: g['count'] for g in fp_data['groups']}
+            return {
+                'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(fp_data['groups'])],
+                'warnings': [
+                    {
+                        'warning_type': w['type'],
+                        'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                        'decision': 'accept',
+                        'reason': 'Checked',
+                        'checked_inputs': sum(kc.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                        'unexplained_ids': [],
+                    }
+                    for w in fp_data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+                ],
+            }
+
+        def build_run(folder: Path, rows: list[dict], *, isolated_from: Path | None = None) -> None:
+            folder.mkdir(parents=True, exist_ok=True)
+            inp = folder / 'inputs.jsonl'
+            inp.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+            contract = folder / 'checkpoints.json'
+            contract.write_text(json.dumps({
+                'entry': 'm.run', 'input': 'x',
+                'checkpoints': [
+                    {'name': 's1', 'target': 'm.s1', 'why': 'Adds one'},
+                    {'name': 's2', 'target': 'm.s2', 'why': 'Doubles'},
+                ],
+            }), encoding='utf-8')
+            self.assertEqual(self.run_tool('verify.py', str(contract), str(inp), '--path', str(old_dir)).returncode, 0)
+            old_cap = folder / 'old.jsonl'
+            new_cap = folder / 'new.jsonl'
+            sweep = folder / 'sweep.jsonl'
+            self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inp), '--path', str(old_dir), '-o', str(old_cap)).returncode, 0)
+            new_args = ['capture_py.py', str(contract), str(inp), '--path', str(new_dir), '-o', str(new_cap)]
+            if isolated_from is not None:
+                new_args += ['--isolated-from', str(isolated_from)]
+            self.assertEqual(self.run_tool(*new_args).returncode, 0)
+            join_args = ['join.py', str(old_cap), str(new_cap), '--contract', str(contract), '--inputs', str(inp), '-o', str(sweep)]
+            if isolated_from is not None:
+                join_args.append('--split-stages')
+            self.assertEqual(self.run_tool(*join_args).returncode, 0)
+            fp_proc = subprocess.run(
+                [sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                capture_output=True, text=True, check=True,
+            )
+            (folder / 'fingerprint.json').write_text(fp_proc.stdout, encoding='utf-8')
+            (folder / 'groups.json').write_text(json.dumps(make_groups(json.loads(fp_proc.stdout))), encoding='utf-8')
+
+        work = self.root / 'handback_work'
+        main_rows = [{'id': f'm{i}', 'x': i} for i in range(1, 5)]
+        dir_rows = [{'id': 'd0', 'x': 0}, {'id': 'd_neg', 'x': -1}]
+        build_run(work / 'run', main_rows)
+        build_run(work / 'isolated', main_rows, isolated_from=work / 'run' / 'old.jsonl')
+        build_run(work / 'directed', dir_rows)
+
+        # (a) --main on non-isolated captures must FAIL isolated.
+        non_iso_main = self.run_tool('audit.py', str(work / 'run'), '--main', str(work / 'run'), '--json')
+        self.assertEqual(non_iso_main.returncode, 1)
+        checks = {c['name']: c['status'] for c in json.loads(non_iso_main.stdout)['checks']}
+        self.assertEqual(checks['isolated'], 'FAIL')
+
+        # (b) --handback passes on complete run/ + isolated/ + directed/.
+        hb_ok = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(hb_ok.returncode, 0, hb_ok.stdout)
+        self.assertTrue(json.loads(hb_ok.stdout)['ok'])
+
+        # Missing each required folder fails and names it.
+        for missing in ('directed', 'isolated', 'run'):
+            partial = self.root / f'hb_no_{missing}'
+            shutil.copytree(work, partial)
+            shutil.rmtree(partial / missing)
+            res = self.run_tool('audit.py', '--handback', str(partial), '--json')
+            self.assertEqual(res.returncode, 1)
+            report = json.loads(res.stdout)
+            chk = next(c for c in report['checks'] if c['name'] == missing)
+            self.assertEqual(chk['status'], 'FAIL')
+            self.assertIn('missing', chk['detail'])
+
+        # directed/ reusing run/'s inputs fails directed.
+        same_dir = self.root / 'hb_same_inputs'
+        shutil.copytree(work, same_dir)
+        shutil.rmtree(same_dir / 'directed')
+        shutil.copytree(same_dir / 'run', same_dir / 'directed')
+        res_same = self.run_tool('audit.py', '--handback', str(same_dir), '--json')
+        self.assertEqual(res_same.returncode, 1)
+        chk_same = next(c for c in json.loads(res_same.stdout)['checks'] if c['name'] == 'directed')
+        self.assertEqual(chk_same['status'], 'FAIL')
+        self.assertIn('match run inputs', chk_same['detail'])
+
+        # isolated/ that is not actually isolated fails isolated.
+        non_iso_hb = self.root / 'hb_non_iso'
+        shutil.copytree(work, non_iso_hb)
+        shutil.rmtree(non_iso_hb / 'isolated')
+        shutil.copytree(non_iso_hb / 'run', non_iso_hb / 'isolated')
+        res_ni = self.run_tool('audit.py', '--handback', str(non_iso_hb), '--json')
+        self.assertEqual(res_ni.returncode, 1)
+        chk_ni = next(c for c in json.loads(res_ni.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertEqual(chk_ni['status'], 'FAIL')
+
     def test_planted_bug_selftest_passes(self) -> None:
         for seed in ('2', '3'):
             proc = self.run_tool('selftest.py', seed)

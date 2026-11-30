@@ -343,6 +343,8 @@ def audit_run(
                 add('isolated', 'FAIL', '--main run used a different contract or inputs')
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
+    elif main_paths is not None:
+        add('isolated', 'FAIL', '--main passed, but new capture sidecar does not have isolated: true')
 
     # 5. Capture inputs must match each other AND the verify stamp's inputs_sha
     old_in = cap_metas['old'].get('inputs_sha') if cap_metas['old'] else None
@@ -532,6 +534,88 @@ def audit_run(
     return {'ok': ok, 'checks': checks}
 
 
+def _dir_paths(run_dir: Path) -> dict[str, Path]:
+    contract_p = run_dir / 'checkpoints.json'
+    return {
+        'contract_path': contract_p,
+        'stamp_path': verify_stamp_path(contract_p),
+        'old_path': run_dir / 'old.jsonl',
+        'new_path': run_dir / 'new.jsonl',
+        'joined_path': run_dir / 'sweep.jsonl',
+        'fingerprint_path': run_dir / 'fingerprint.json',
+        'groups_path': run_dir / 'groups.json',
+    }
+
+
+def _first_failure(res: dict[str, Any]) -> str:
+    for c in res.get('checks', []):
+        if c['status'] == 'FAIL':
+            return f'{c["name"]}: {c["detail"]}'
+    return 'audit failed'
+
+
+def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
+    """Audit a complete hand-back work folder containing run/, isolated/, and directed/."""
+    checks: list[dict[str, str]] = []
+    sub_results: dict[str, Any] = {}
+    verify_cache: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({'name': name, 'status': status, 'detail': detail})
+
+    run_dir = root / 'run'
+    iso_dir = root / 'isolated'
+    dir_dir = root / 'directed'
+
+    # 1. Normal sweep: ROOT/run
+    run_in_sha: str | None = None
+    if not run_dir.is_dir():
+        add('run', 'FAIL', f'missing required run folder {run_dir}')
+    else:
+        run_res = audit_run(**_dir_paths(run_dir), no_recheck=no_recheck, _verify_cache=verify_cache)
+        sub_results['run'] = run_res
+        run_old_meta, _ = _read_json(meta_path(run_dir / 'old.jsonl'))
+        run_in_sha = run_old_meta.get('inputs_sha') if run_old_meta else None
+        if not run_res['ok']:
+            add('run', 'FAIL', _first_failure(run_res))
+        else:
+            add('run', 'PASS', f'normal sweep at {run_dir} passed')
+
+    # 2. Isolated-stage sweep: ROOT/isolated audited with --main ROOT/run
+    if not iso_dir.is_dir():
+        add('isolated', 'FAIL', f'missing required isolated folder {iso_dir}')
+    else:
+        iso_res = audit_run(
+            **_dir_paths(iso_dir),
+            main_paths=_dir_paths(run_dir),
+            no_recheck=no_recheck,
+            _verify_cache=verify_cache,
+        )
+        sub_results['isolated'] = iso_res
+        if not iso_res['ok']:
+            add('isolated', 'FAIL', _first_failure(iso_res))
+        else:
+            add('isolated', 'PASS', f'isolated sweep at {iso_dir} passed against {run_dir}')
+
+    # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
+    if not dir_dir.is_dir():
+        add('directed', 'FAIL', f'missing required directed folder {dir_dir}')
+    else:
+        dir_res = audit_run(**_dir_paths(dir_dir), no_recheck=no_recheck, _verify_cache=verify_cache)
+        sub_results['directed'] = dir_res
+        dir_old_meta, _ = _read_json(meta_path(dir_dir / 'old.jsonl'))
+        dir_in_sha = dir_old_meta.get('inputs_sha') if dir_old_meta else None
+        if not dir_res['ok']:
+            add('directed', 'FAIL', _first_failure(dir_res))
+        elif run_in_sha and dir_in_sha and dir_in_sha == run_in_sha:
+            add('directed', 'FAIL', f'directed inputs ({dir_in_sha[:12]}) match run inputs; directed/ must use distinct probe inputs')
+        else:
+            add('directed', 'PASS', f'directed sweep at {dir_dir} passed with distinct inputs')
+
+    ok = all(c['status'] != 'FAIL' for c in checks)
+    return {'ok': ok, 'checks': checks, 'runs': sub_results}
+
+
 def format_report(result: dict[str, Any]) -> str:
     lines = [f'{c["status"]} {c["name"]}: {c["detail"]}' for c in result['checks']]
     lines.append(f'AUDIT {"PASS" if result["ok"] else "FAIL"}')
@@ -541,6 +625,7 @@ def format_report(result: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Audit a checkpoints + fingerprint run from files on disk.')
     parser.add_argument('run_dir', nargs='?', help='Directory holding checkpoints.json, old.jsonl, new.jsonl, sweep.jsonl, fingerprint.json, groups.json')
+    parser.add_argument('--handback', metavar='ROOT', help='Audit full work folder containing run/, isolated/, and directed/')
     parser.add_argument('--contract', help='Path to checkpoints.json')
     parser.add_argument('--stamp', help='Path to verify stamp (default: <contract>.verified.json)')
     parser.add_argument('--old', help='Path to old capture JSONL')
@@ -553,6 +638,14 @@ def main(argv: list[str] | None = None) -> int:
                         help='Skip rerunning verify.py (marks verify_recheck as FAIL/SKIPPED)')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of lines')
     args = parser.parse_args(argv)
+
+    if args.handback:
+        result = audit_handback(Path(args.handback), no_recheck=args.no_recheck)
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(format_report(result), end='')
+        return 0 if result['ok'] else 1
 
     base = Path(args.run_dir) if args.run_dir else None
 
@@ -571,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
     groups_p = pick(args.groups, 'groups.json')
 
     if not all([contract_p, old_p, new_p, joined_p, fp_p, groups_p]):
-        print('audit.py: pass RUN_DIR or all of --contract, --old, --new, --joined, --fingerprint, --groups', file=sys.stderr)
+        print('audit.py: pass --handback ROOT, RUN_DIR, or all of --contract, --old, --new, --joined, --fingerprint, --groups', file=sys.stderr)
         return 2
 
     assert contract_p and old_p and new_p and joined_p and fp_p and groups_p
@@ -585,15 +678,7 @@ def main(argv: list[str] | None = None) -> int:
         joined_path=joined_p,
         fingerprint_path=fp_p,
         groups_path=groups_p,
-        main_paths=None if not args.main else {
-            'contract_path': Path(args.main) / 'checkpoints.json',
-            'stamp_path': verify_stamp_path(Path(args.main) / 'checkpoints.json'),
-            'old_path': Path(args.main) / 'old.jsonl',
-            'new_path': Path(args.main) / 'new.jsonl',
-            'joined_path': Path(args.main) / 'sweep.jsonl',
-            'fingerprint_path': Path(args.main) / 'fingerprint.json',
-            'groups_path': Path(args.main) / 'groups.json',
-        },
+        main_paths=None if not args.main else _dir_paths(Path(args.main)),
         no_recheck=args.no_recheck,
     )
 

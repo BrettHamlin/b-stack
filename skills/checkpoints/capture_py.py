@@ -51,12 +51,78 @@ class _RunState:
         max_depth: int,
         perturb: dict[str, Callable[[Any], Any]] | None = None,
         perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
+        old_checkpoints: list[dict[str, Any]] | None = None,
     ) -> None:
         self.max_depth = max_depth
         self.perturb = perturb or {}
         self.perturb_serialized = perturb_serialized or {}
+        self.old_checkpoints = old_checkpoints
+        self.call_counts: dict[str, int] = {}
         self.events: list[dict[str, Any]] = []
         self.error_recorded = False
+
+
+def _is_plain_json_value(value: Any) -> bool:
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
+    if isinstance(value, str):
+        return not (value.startswith('<cycle:') or value.startswith('<max_depth:'))
+    if isinstance(value, list):
+        return all(_is_plain_json_value(v) for v in value)
+    if isinstance(value, dict):
+        if '__type__' in value:
+            return False
+        return all(_is_plain_json_value(v) for v in value.values())
+    return False
+
+
+def _replace_input_arg(
+    fn: Any,
+    capture_spec: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    replacement: Any,
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+    if capture_spec == 'return':
+        if args:
+            return (replacement, *args[1:]), kwargs
+        params = list(inspect.signature(fn).parameters.keys())
+        if params and params[0] in kwargs:
+            return args, {**kwargs, params[0]: replacement}
+        return None
+    arg_key = capture_spec[4:]
+    if arg_key.isdigit():
+        idx = int(arg_key)
+        if idx < len(args):
+            new_args = list(args)
+            new_args[idx] = replacement
+            return tuple(new_args), kwargs
+        params = list(inspect.signature(fn).parameters.keys())
+        if idx < len(params) and params[idx] in kwargs:
+            return args, {**kwargs, params[idx]: replacement}
+        return None
+    if arg_key in kwargs:
+        return args, {**kwargs, arg_key: replacement}
+    params = list(inspect.signature(fn).parameters.keys())
+    if arg_key in params:
+        idx = params.index(arg_key)
+        if idx < len(args):
+            new_args = list(args)
+            new_args[idx] = replacement
+            return tuple(new_args), kwargs
+    return None
+
+
+def _find_old_checkpoint_pos(old_cps: list[dict[str, Any]], name: str, call_num: int) -> int | None:
+    numbered = f'{name}#{call_num}'
+    for idx, cp in enumerate(old_cps):
+        if cp.get('name') == numbered:
+            return idx
+    if call_num == 1:
+        for idx, cp in enumerate(old_cps):
+            if cp.get('name') == name:
+                return idx
+    return None
 
 
 def _extract_captured(fn: Any, capture_spec: str, args: tuple[Any, ...], kwargs: dict[str, Any], result: Any) -> Any:
@@ -215,6 +281,8 @@ def capture_records(
     perturb: dict[str, Callable[[Any], Any]] | None = None,
     perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
     coverage_out: dict[str, Any] | None = None,
+    isolated_from_map: dict[str, list[dict[str, Any]]] | None = None,
+    not_isolated_out: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run contract['entry'] over inputs while recording all configured checkpoints."""
     entry_dotted = contract['entry']
@@ -250,11 +318,41 @@ def capture_records(
                 state = active_state[0]
                 if state is None:
                     return fn(*args, **kwargs)
+                iso_flag: bool | None = None
+                iso_reason: str | None = None
+                if state.old_checkpoints is not None:
+                    state.call_counts[name] = state.call_counts.get(name, 0) + 1
+                    pos = _find_old_checkpoint_pos(state.old_checkpoints, name, state.call_counts[name])
+                    if pos is None:
+                        iso_flag, iso_reason = False, 'checkpoint not found in old capture'
+                    elif pos == 0:
+                        iso_flag, iso_reason = False, 'no earlier checkpoint'
+                    else:
+                        prev_cp = state.old_checkpoints[pos - 1]
+                        if prev_cp.get('error'):
+                            iso_flag, iso_reason = False, 'previous checkpoint errored'
+                        elif not _is_plain_json_value(prev_cp.get('value')):
+                            iso_flag, iso_reason = False, 'previous value is not plain JSON data'
+                        else:
+                            replaced = _replace_input_arg(
+                                fn, capture_spec, args, kwargs, copy.deepcopy(prev_cp.get('value')),
+                            )
+                            if replaced is None:
+                                iso_flag, iso_reason = False, 'target has no replaceable input argument'
+                            else:
+                                args, kwargs = replaced
+                                iso_flag = True
+                    if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
+                        not_isolated_out.setdefault(name, iso_reason)
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as exc:
                     if not state.error_recorded:
-                        state.events.append({'name': name, 'value': None, 'error': _format_error(exc)})
+                        ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc)}
+                        if iso_flag is False:
+                            ev['isolated'] = False
+                            ev['isolated_reason'] = iso_reason
+                        state.events.append(ev)
                         state.error_recorded = True
                     raise
                 if capture_spec == 'return' and name in state.perturb:
@@ -266,11 +364,15 @@ def capture_records(
                     serialized = apply_ignore(serialized, ignore_paths)
                     if name in state.perturb_serialized:
                         serialized = state.perturb_serialized[name](serialized)
-                    state.events.append({
+                    ev = {
                         'name': name,
                         'value': serialized,
                         'error': None,
-                    })
+                    }
+                    if iso_flag is False:
+                        ev['isolated'] = False
+                        ev['isolated_reason'] = iso_reason
+                    state.events.append(ev)
                 return result
             return wrapper
 
@@ -353,7 +455,13 @@ def capture_records(
         for idx, rec in enumerate(inputs, 1):
             if input_field not in rec:
                 raise CheckpointsError(f'input record {rec["id"]!r} (row {idx}): missing field {input_field!r}')
-            state = _RunState(max_depth=max_depth, perturb=perturb, perturb_serialized=perturb_serialized)
+            old_cps = isolated_from_map.get(rec['id'], []) if isolated_from_map is not None else None
+            state = _RunState(
+                max_depth=max_depth,
+                perturb=perturb,
+                perturb_serialized=perturb_serialized,
+                old_checkpoints=old_cps,
+            )
             active_state[0] = state
             arg = copy.deepcopy(rec[input_field])
             if tracer is not None:
@@ -422,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='Allow capture without a passing verify stamp (for propose-time experiments only; fails audit.py)')
     parser.add_argument('--no-coverage', action='store_true',
                         help='Disable line/branch coverage tracing (fails audit.py for the old capture)')
+    parser.add_argument('--isolated-from', metavar='OLD.jsonl',
+                        help='Feed each checkpoint the previous checkpoint value from OLD.jsonl (isolated-stage sweep)')
     args = parser.parse_args(argv)
 
     try:
@@ -437,8 +547,21 @@ def main(argv: list[str] | None = None) -> int:
                 stamp_sha = sha256_file(stamp_file)
         in_sha = sha256_file(args.inputs)
         inputs = load_jsonl(args.inputs)
+        isolated_from_map: dict[str, list[dict[str, Any]]] | None = None
+        isolated_from_sha: str | None = None
+        not_isolated: dict[str, str] = {}
+        if args.isolated_from:
+            isolated_from_sha = sha256_file(args.isolated_from)
+            old_records = load_jsonl(args.isolated_from)
+            isolated_from_map = {r['id']: r.get('checkpoints', []) for r in old_records}
         cov_data: dict[str, Any] | None = None if args.no_coverage else {}
-        records = capture_records(contract, inputs, coverage_out=cov_data)
+        records = capture_records(
+            contract,
+            inputs,
+            coverage_out=cov_data,
+            isolated_from_map=isolated_from_map,
+            not_isolated_out=not_isolated if isolated_from_map is not None else None,
+        )
     except CheckpointsError as exc:
         print(f'capture_py.py: {exc}', file=sys.stderr)
         return 2
@@ -456,11 +579,16 @@ def main(argv: list[str] | None = None) -> int:
                 'inputs_sha': in_sha,
                 'output_sha': sha256_bytes(out_bytes),
                 'records': len(records),
-                'entry_check': {
+            }
+            if isolated_from_map is not None:
+                meta['isolated'] = True
+                meta['isolated_from_sha'] = isolated_from_sha
+                meta['not_isolated'] = [{'name': k, 'reason': v} for k, v in sorted(not_isolated.items())]
+            else:
+                meta['entry_check'] = {
                     'checked': len(records),
                     'disagreements': [],
-                },
-            }
+                }
             if cov_data is not None:
                 meta['coverage'] = cov_data
             if args.unverified:

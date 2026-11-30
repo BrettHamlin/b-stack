@@ -512,9 +512,31 @@ def main() -> int:
             refingerprint(d)
             return audit_fails(d)
 
+        def cheat_main_on_non_isolated() -> bool:
+            d = fresh('main-on-non-isolated')
+            return tool(HERE / 'audit.py', d, '--main', d).returncode != 0
+
+        def cheat_handback_missing_directed() -> bool:
+            work = tmp / 'cheat-handback-missing-directed'
+            work.mkdir()
+            shutil.copytree(run_dir, work / 'run')
+            iso = work / 'isolated'
+            shutil.copytree(run_dir, iso)
+            cap = capture(iso, new_dir, 'new.jsonl', '--isolated-from', str(work / 'run' / 'old.jsonl'))
+            if cap.returncode != 0:
+                return False
+            jn = tool(HERE / 'join.py', iso / 'old.jsonl', iso / 'new.jsonl',
+                      '--contract', iso / 'checkpoints.json', '--inputs', inputs_path,
+                      '--split-stages', '-o', iso / 'sweep.jsonl')
+            if jn.returncode != 0:
+                return False
+            refingerprint(iso)
+            return tool(HERE / 'audit.py', '--handback', work).returncode != 0
+
         cheats = [cheat_skip_verify, cheat_edit_contract_after_verify, cheat_two_contracts, cheat_empty_why,
                   cheat_unverified_capture, cheat_edit_sweep_after_fingerprint, cheat_edit_capture_after_join,
-                  cheat_no_provenance, cheat_copy_new_over_old, cheat_hand_written_stamp]
+                  cheat_no_provenance, cheat_copy_new_over_old, cheat_hand_written_stamp,
+                  cheat_main_on_non_isolated, cheat_handback_missing_directed]
         if fp_data['groups']:
             cheats += [cheat_groups_missing_key, cheat_hide_a_group]
         if any(w['type'] in AUDITED_WARNINGS for w in fp_data['warnings']):
