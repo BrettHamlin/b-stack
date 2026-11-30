@@ -2566,7 +2566,7 @@ class FingerprintTests(unittest.TestCase):
         result = self.run_json(data)
         keys = {g['ids'][0]: g['key'] for g in result['groups']}
         self.assertEqual(keys['f1'], 'parse | x | changed | +1')
-        self.assertEqual(keys['f2'], 'lex | - | error | SyntaxError')
+        self.assertEqual(keys['f2'], 'lex | - | error | SyntaxError: bad token <n>')
 
     def test_number_gap_ratio_and_string_offset_bucketing(self) -> None:
         s16 = 'a' * 20
@@ -2689,8 +2689,8 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(by_key['emit | - | changed | 0-15 len=0']['status'], 'NEW')
         self.assertEqual(by_key['emit | - | changed | 0-15 len=0']['since'],
                          {'masking': 2, 'regression': 0, 'same_stage': 0, 'unknown': 0})
-        self.assertEqual(by_key['emit | - | error | ValueError']['status'], 'NEW')
-        self.assertEqual(by_key['emit | - | error | ValueError']['since'],
+        self.assertEqual(by_key['emit | - | error | ValueError: bad']['status'], 'NEW')
+        self.assertEqual(by_key['emit | - | error | ValueError: bad']['since'],
                          {'masking': 0, 'regression': 1, 'same_stage': 0, 'unknown': 0})
 
         table = self.run_fp(run2, '--since', str(prev_file))
@@ -2698,6 +2698,32 @@ class FingerprintTests(unittest.TestCase):
         self.assertIn('SEEN', table.stdout)
         self.assertIn('NEW (masking: 2, regression: 0)', table.stdout)
         self.assertIn('NEW (masking: 0, regression: 1)', table.stdout)
+
+    def test_error_keys_split_one_exception_type_by_message(self) -> None:
+        err = lambda i, msg: {'id': i, 'tags': [], 'stages': [
+            {'name': 'parse', 'expected': None, 'actual': None, 'error': msg}]}
+        result = self.run_json([err('a', "OrderError: unknown region 'ZZ'"), err('b', "OrderError: unknown region 'QQ'"),
+                                err('c', 'OrderError: bad quantity 0 for SKU001')])
+        self.assertEqual(sorted(g['key'] for g in result['groups']), [
+            'parse | - | error | OrderError: bad quantity <n> for SKU<n>',
+            'parse | - | error | OrderError: unknown region <str>'])
+
+    def test_lines_holding_unicode_line_separators_parse(self) -> None:
+        # U+2028 and U+0085 are legal inside JSON strings; str.splitlines would cut the line there.
+        rec = {'id': 'u', 'tags': [], 'stages': [
+            {'name': 's', 'expected': 'a\u2028b\u0085c', 'actual': 'a\u2028b\u0085d', 'error': None}]}
+        payload = json.dumps(rec, ensure_ascii=False) + '\n'
+        proc = self.run_fp(payload, '--json')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)['failures'], 1)
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import common
+            path = self.root / 'u.jsonl'
+            path.write_text(payload, encoding='utf-8')
+            self.assertEqual(common.load_jsonl(path)[0]['stages'][0]['actual'], 'a\u2028b\u0085d')
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
 
     def test_per_item_stage_keys_drop_the_call_number(self) -> None:
         line = lambda i, n: {'id': i, 'tags': [], 'stages': [
@@ -3794,9 +3820,9 @@ class CheckpointsTests(unittest.TestCase):
         fp_data = json.loads(fp.stdout)
         self.assertEqual(fp_data['pass_ids'], ['both_same'])
         keys = {g['ids'][0]: g['key'] for g in fp_data['groups']}
-        self.assertEqual(keys['only_new'], 's1 | - | error | RuntimeError')
+        self.assertEqual(keys['only_new'], 's1 | - | error | RuntimeError: boom')
         self.assertEqual(keys['only_old'], 's1 | - | changed | object->number')
-        self.assertEqual(keys['both_diff'], 's1 | - | error | TypeError')
+        self.assertEqual(keys['both_diff'], 's1 | - | error | TypeError: new')
 
         # Same 4 rules in join.py check.
         for cid, want_stage in [('both_same', None), ('only_new', 's1'), ('only_old', 's1'), ('both_diff', 's1')]:
@@ -4043,6 +4069,10 @@ class CheckpointsTests(unittest.TestCase):
                 or key.startswith('summarize | groups[].since')
                 # Added after 708d6ad: exact first stage per input, for per-item masking.
                 or key.startswith('summarize | groups[].first_stage')
+                # Added after 708d6ad: error keys keep the masked message, so the old key is a prefix
+                # of the new one.
+                or (stage == 'fingerprint_record' and ' | changed | end len+' in key)
+                or (stage == 'summarize' and key.startswith('summarize | groups[].key | changed | end len+'))
             )
             self.assertTrue(intended, f'unexpected regression group: {key}')
 

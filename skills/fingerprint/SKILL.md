@@ -41,7 +41,7 @@ AI then works on the few dozen groups:
 - names the pattern,
 - merges groups the key split wrongly (for example, 1 hour early and 1 hour late on daylight-saving dates are probably one bug),
 - spots triggers the tags missed, and
-- writes each worker's brief from the group's shortest example.
+- writes each worker's brief: the stage and field, the shortest example's id with both values, the trigger (checked against that example), and the file and function in the old code where the rule lives. Say what differs, not how to fix it; the worker reads the rule and verifies the fix.
 
 AI never assigns the key itself, because its labels vary from run to run.
 
@@ -50,7 +50,7 @@ AI never assigns the key itself, because its labels vary from run to run.
 - **One group can hide two bugs:** after the fix, the group shrinks instead of vanishing; the leftovers become their own group.
 - **Two groups can be one bug:** both vanish after one fix; some wasted work, nothing broken.
 
-The sweep reruns after every fix, so grouping mistakes correct themselves. Start coarse; split a group only when a fix leaves leftovers.
+The sweep reruns after every fix, so grouping mistakes correct themselves. Start coarse; split a group only when a fix leaves leftovers. When you read a key as holding more than one cause, check each input against each cause's trigger before handing it out, and give the worker the ids you couldn't place.
 
 ## 5. Reading the next sweep
 
@@ -128,6 +128,13 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 - Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
 - Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
 - Do not hand back until `audit.py` passes.
+
+### The hand-back
+
+Take every number from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
+
+- **Masking:** for each group, name the later groups it can hide. Its inputs are "can't tell" past its stage, so the counts move once it's fixed.
+- **Not covered:** what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger you found by reading examples rather than by a tag. A case you probed by hand but left out of the audited sweep is listed as probed, not covered.
 
 Later runs, with history:
 

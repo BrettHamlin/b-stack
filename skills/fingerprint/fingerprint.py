@@ -218,15 +218,14 @@ def format_only_detail(expected: Any, actual: Any) -> str | None:
 
 
 def normalize_error(error: str) -> str:
-    first_line = error.strip().splitlines()[0].strip() if error.strip() else 'unknown'
-    if ':' in first_line:
-        prefix = first_line.split(':', 1)[0].strip()
-        if prefix and len(prefix) <= 40 and ' ' not in prefix:
-            return prefix
+    """Error type plus its message with the input-specific parts (quoted text, numbers) masked, so
+    `OrderError: unknown region 'ZZ'` and `... 'QQ'` share a key but `OrderError: bad quantity 0`
+    doesn't: one exception type often has several causes."""
+    first_line = error.strip().split('\n')[0].strip() if error.strip() else 'unknown'
     cleaned = QUOTED_RE.sub('<str>', first_line)
     cleaned = NUM_RE.sub('<n>', cleaned)
     cleaned = SPACE_RE.sub(' ', cleaned).strip()
-    return cleaned[:40] if cleaned else 'unknown'
+    return cleaned[:60] if cleaned else 'unknown'
 
 
 def first_diff(expected: Any, actual: Any, path: str = '') -> tuple[str, str, str]:
@@ -802,11 +801,13 @@ def main(argv: list[str] | None = None) -> int:
                 raw_bytes = Path(args.input).read_bytes()
             except OSError as exc:
                 raise FingerprintError(f'cannot read {args.input}: {exc}') from exc
-            raw_lines = raw_bytes.decode('utf-8').splitlines()
+            # Split on newline only: str.splitlines also breaks on U+2028, U+0085 and others, which
+            # are legal inside JSON strings.
+            raw_lines = raw_bytes.decode('utf-8').split('\n')
         else:
             raw_text = sys.stdin.read()
             raw_bytes = raw_text.encode('utf-8')
-            raw_lines = raw_text.splitlines()
+            raw_lines = raw_text.split('\n')
 
         provenance: dict[str, str] | None = None
         if args.provenance:

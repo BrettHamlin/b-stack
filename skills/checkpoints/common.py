@@ -383,7 +383,8 @@ def load_contract(path: str | Path) -> dict[str, Any]:
 
 def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     try:
-        raw_lines = Path(path).read_text(encoding='utf-8').splitlines()
+        # Newline only: str.splitlines also splits on U+2028 and U+0085, which JSON strings may hold.
+        raw_lines = Path(path).read_text(encoding='utf-8').split('\n')
     except OSError as exc:
         raise CheckpointsError(f'cannot read {path}: {exc}') from exc
     records: list[dict[str, Any]] = []
