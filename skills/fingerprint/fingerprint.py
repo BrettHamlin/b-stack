@@ -37,6 +37,9 @@ History and grouping-health checks:
     SPLIT      key count dropped since the previous run without reaching 0
     MERGE      two or more keys went to 0 in the same run
     TOO FINE   more than N keys (default 50, --too-fine) have count 1 or 2
+    INPUTS DIFFER  the previous run used a different set of input ids; SPLIT,
+               MERGE and masking/regression need the same batch rerun, so
+               SPLIT and MERGE are skipped and NEW groups count as unknown
 
 Exit 0 on success, 2 on usage or input error.
 """
@@ -332,6 +335,7 @@ def compute_warnings(
     history: list[dict[str, Any]],
     stuck_runs: int = DEFAULT_STUCK_RUNS,
     too_fine_limit: int = DEFAULT_TOO_FINE_LIMIT,
+    same_inputs: bool = True,
 ) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
     current_counts = {g['key']: g['count'] for g in groups_out}
@@ -355,6 +359,15 @@ def compute_warnings(
                 })
 
         prev_counts = history_counts[-1]
+        if not same_inputs:
+            warnings.append({
+                'type': 'INPUTS DIFFER',
+                'message': (
+                    'INPUTS DIFFER: the previous run used different inputs; rerun that batch '
+                    '(same seed) to check SPLIT, MERGE and masking versus regression'
+                ),
+            })
+            prev_counts = {}
         for key in sorted(current_counts):
             prev_count = prev_counts.get(key, 0)
             cur_count = current_counts[key]
@@ -434,6 +447,11 @@ def summarize(
         for pid in prev_run.get('pass_ids', []):
             if isinstance(pid, str):
                 prev_pass_ids.add(pid)
+    current_ids = {rec['id'] for rec in records}
+    same_inputs = prev_run is None or current_ids == (prev_fail_ids | prev_pass_ids)
+    if not same_inputs:
+        prev_fail_ids = set()
+        prev_pass_ids = set()
 
     groups_out: list[dict[str, Any]] = []
     for key, items in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
@@ -481,7 +499,8 @@ def summarize(
                 }
         groups_out.append(entry)
 
-    warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit)
+    warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit,
+                                same_inputs=same_inputs)
 
     return {
         'total': len(records),

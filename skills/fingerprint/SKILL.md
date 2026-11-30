@@ -54,8 +54,10 @@ The sweep reruns after every fix, so grouping mistakes correct themselves. Start
 
 ## 5. Reading the next sweep
 
+Two kinds of run do two jobs. A **fresh batch** (new random inputs) finds bugs nobody has seen. A **rerun** of the previous batch (same seed, same ids) on the fixed code judges a fix: only a rerun can show what happened to the same inputs. After each fix, do both.
+
 - **Parallel work:** groups whose first wrong stage differs are independent; a group that matched at stage N cannot be fixed by a change to stage N. Groups at the same stage can run in parallel in separate worktrees, with the full test suite and a sweep rerun on main after every merge.
-- **Masking versus regression:** when a new group appears after a fix, check where its inputs were before the fix. If they all came from groups that failed earlier in the pipeline (later stages were "can't tell"), it is **masking**: a hidden bug uncovered, which is progress. If any of them passed completely before, it is a **regression**: reject the fix.
+- **Masking versus regression:** when a new group appears after a fix, rerun the previous batch and check where its inputs were before the fix. If they all came from groups that failed earlier in the pipeline (later stages were "can't tell"), it is **masking**: a hidden bug uncovered, which is progress. If any of them passed completely before, it is a **regression**: reject the fix.
 
 ## 6. Worked example
 
@@ -78,12 +80,13 @@ AI reads the four groups and merges the two daylight-saving keys (`-3000` on `ds
 
 ## 7. Grouping-health warnings
 
-When run with previous sweeps, `fingerprint.py` reports warnings when the grouping itself needs adjustment:
+When run with previous sweeps, `fingerprint.py` reports warnings when the grouping itself needs adjustment. SPLIT, MERGE and masking versus regression compare the same inputs, so they need a rerun of the previous batch; against a fresh batch the script prints INPUTS DIFFER and skips them, because a group's count changes by chance when the inputs change.
 
-- **STUCK** (key present in N consecutive runs, default 3): the key is probably too coarse or the attempted fix is wrong. Inspect the failing examples; either split the key on a finer field or revisit the fix.
+- **STUCK** (key present in N consecutive runs, default 3): pass only runs taken after a fix for that key merged, since a key still waiting for its worker is supposed to be there. Then it means the key is probably too coarse or the fix is wrong. Inspect the failing examples; either split the key on a finer field or revisit the fix.
 - **SPLIT** (key count dropped since the previous run without reaching 0): the leftovers are probably a second bug hidden under the same key. Split the key or inspect the remaining shortest example as a new bug.
 - **MERGE** (two or more keys went to 0 in the same run): they were probably one bug that the key split apart. Merge them in the grouping rules if the pattern recurs. Judging whether a proposed merge is right stays with a reviewer from another model family or a person.
 - **TOO FINE** (more than 50 keys each with count 1 or 2): the key probably still holds input-specific detail (an unbucketed number, raw text, or id). Coarsen or bucket the leaking field.
+- **INPUTS DIFFER** (the previous run's ids aren't the current run's ids): rerun the previous batch with the same seed to compare.
 
 ## Running the script
 

@@ -2747,14 +2747,34 @@ class FingerprintTests(unittest.TestCase):
         r1_path = self.root / 'split_r1.json'
         r1_path.write_text(json.dumps(r1), encoding='utf-8')
 
-        # +1 drops from 3 to 1 (SPLIT); x100 stays at 2 (no SPLIT).
-        r2 = self.run_json([make_fail(1), make_same(1), make_same(2)], '--since', str(r1_path))
+        make_pass = lambda idx: {'id': f'f{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': 10, 'error': None}]}
+        # Same batch rerun: +1 drops from 3 to 1 (SPLIT); x100 stays at 2 (no SPLIT).
+        rerun = [make_fail(1), make_pass(2), make_pass(3), make_same(1), make_same(2)]
+        r2 = self.run_json(rerun, '--since', str(r1_path))
         splits = [w for w in r2['warnings'] if w['type'] == 'SPLIT']
         self.assertEqual(len(splits), 1)
         self.assertEqual(splits[0]['key'], 's | - | changed | +1')
         self.assertEqual((splits[0]['previous_count'], splits[0]['current_count']), (3, 1))
-        table = self.run_fp([make_fail(1), make_same(1), make_same(2)], '--since', str(r1_path))
+        table = self.run_fp(rerun, '--since', str(r1_path))
         self.assertIn('WARNING SPLIT: s | - | changed | +1 dropped from 3 to 1', table.stdout)
+
+    def test_different_inputs_skip_split_merge_and_masking(self) -> None:
+        fail = lambda i, actual: {'id': i, 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': actual, 'error': None}]}
+        r1 = self.run_json([fail('a1', 11), fail('a2', 11), fail('a3', 11), fail('b1', 1000), fail('c1', 2000)])
+        r1_path = self.root / 'differ_r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # A fresh batch (new ids): +1 has fewer hits and two keys are absent, but that's sampling, not a fix.
+        fresh = [fail('n1', 11), fail('n2', 12000)]
+        r2 = self.run_json(fresh, '--since', str(r1_path))
+        types = [w['type'] for w in r2['warnings']]
+        self.assertIn('INPUTS DIFFER', types)
+        self.assertNotIn('SPLIT', types)
+        self.assertNotIn('MERGE', types)
+        new_group = next(g for g in r2['groups'] if g['status'] == 'NEW')
+        self.assertEqual(new_group['since'], {'from_failing': 0, 'from_passing': 0, 'unknown': 1})
+        table = self.run_fp(fresh, '--since', str(r1_path))
+        self.assertIn('WARNING INPUTS DIFFER', table.stdout)
 
     def test_merge_warning_when_two_keys_vanish_together(self) -> None:
         f_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 6400, 'error': None}]}
