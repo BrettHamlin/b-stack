@@ -43,6 +43,7 @@ import build as pick_build  # noqa: E402
 import export as pick_export  # noqa: E402
 import rank as flaw_rank  # noqa: E402
 TEST_INTEGRITY = ROOT / 'skills/test-integrity/scan.py'
+FINGERPRINT = ROOT / 'skills/fingerprint/fingerprint.py'
 
 ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
        'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
@@ -2508,6 +2509,385 @@ class TestIntegrityScanTests(unittest.TestCase):
         self.write('src/feed.py', 'x = 1\n')
         self.assert_flags({}, {'src/latin1.py': ['assertion removed or changed'],
                                'src/feed.py': ['assertion removed or changed']})
+
+
+class FingerprintTests(unittest.TestCase):
+    """skills/fingerprint/fingerprint.py: grouping differential-test failures into deterministic keys."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_fp(self, records: list[dict] | str, *args: str, use_file: bool = False) -> subprocess.CompletedProcess:
+        payload = records if isinstance(records, str) else '\n'.join(json.dumps(r) for r in records) + '\n'
+        cmd = [sys.executable, str(FINGERPRINT), *args]
+        if use_file:
+            path = self.root / 'input.jsonl'
+            path.write_text(payload, encoding='utf-8')
+            cmd.append(str(path))
+            return subprocess.run(cmd, capture_output=True, text=True)
+        return subprocess.run(cmd, input=payload, capture_output=True, text=True)
+
+    def run_json(self, records: list[dict], *args: str, use_file: bool = False) -> dict:
+        proc = self.run_fp(records, '--json', *args, use_file=use_file)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_pass_lines_are_ignored_in_groups(self) -> None:
+        data = [
+            {'id': 'p1', 'tags': ['normal'], 'stages': [
+                {'name': 'parse', 'expected': {'n': 1}, 'actual': {'n': 1}, 'error': None},
+                {'name': 'format', 'expected': 'ok', 'actual': 'ok', 'error': None},
+            ]},
+            {'id': 'p2', 'tags': ['normal'], 'stages': [
+                {'name': 'parse', 'expected': {'n': 2}, 'actual': {'n': 2.0}, 'error': None},
+            ]},
+        ]
+        result = self.run_json(data)
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['passes'], 2)
+        self.assertEqual(result['failures'], 0)
+        self.assertEqual(result['pass_ids'], ['p1', 'p2'])
+        self.assertEqual(result['groups'], [])
+
+    def test_first_differing_stage_wins(self) -> None:
+        data = [
+            {'id': 'f1', 'tags': [], 'stages': [
+                {'name': 'lex', 'expected': 'a', 'actual': 'a', 'error': None},
+                {'name': 'parse', 'expected': {'x': 10}, 'actual': {'x': 11}, 'error': None},
+                {'name': 'emit', 'expected': 'ok', 'actual': None, 'error': 'RuntimeError: boom'},
+            ]},
+            {'id': 'f2', 'tags': [], 'stages': [
+                {'name': 'lex', 'expected': 'a', 'actual': None, 'error': 'SyntaxError: bad token 42'},
+                {'name': 'parse', 'expected': {'x': 10}, 'actual': {'x': 11}, 'error': None},
+            ]},
+        ]
+        result = self.run_json(data)
+        keys = {g['ids'][0]: g['key'] for g in result['groups']}
+        self.assertEqual(keys['f1'], 'parse | x | changed | +1')
+        self.assertEqual(keys['f2'], 'lex | - | error | SyntaxError')
+
+    def test_number_gap_ratio_and_string_offset_bucketing(self) -> None:
+        s16 = 'a' * 20
+        s64 = 'a' * 70
+        s256 = 'a' * 260
+        data = [
+            {'id': 'cent', 'tags': [], 'stages': [{'name': 'calc', 'expected': 10.00, 'actual': 10.012, 'error': None}]},
+            {'id': 'hour', 'tags': [], 'stages': [{'name': 'calc', 'expected': 10000, 'actual': 6400, 'error': None}]},
+            {'id': 'ratio', 'tags': [], 'stages': [{'name': 'calc', 'expected': 12.5, 'actual': 1250, 'error': None}]},
+            {'id': 'inv', 'tags': [], 'stages': [{'name': 'calc', 'expected': 500, 'actual': 5, 'error': None}]},
+            {'id': 'sign', 'tags': [], 'stages': [{'name': 'calc', 'expected': 42, 'actual': -42, 'error': None}]},
+            {'id': 'str0', 'tags': [], 'stages': [{'name': 'fmt', 'expected': 'hello', 'actual': 'hxllo', 'error': None}]},
+            {'id': 'str16', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s16 + 'x', 'actual': s16 + 'yy', 'error': None}]},
+            {'id': 'str64', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s64 + 'x' * 12, 'actual': s64 + 'y', 'error': None}]},
+            {'id': 'strend', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s64 + 'x' * 12, 'actual': s64, 'error': None}]},
+            {'id': 'str256', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s256 + 'a', 'actual': s256 + 'b', 'error': None}]},
+            {'id': 'utc', 'tags': [], 'stages': [
+                {'name': 'fmt', 'expected': '2024-05-01T12:00:00Z', 'actual': '2024-05-01T12:00:00+00:00', 'error': None},
+            ]},
+            {'id': 'miss', 'tags': [], 'stages': [{'name': 'obj', 'expected': {'a': 1, 'b': 2}, 'actual': {'a': 1}, 'error': None}]},
+            {'id': 'extra', 'tags': [], 'stages': [{'name': 'obj', 'expected': {'a': 1}, 'actual': {'a': 1, 'c': 'x'}, 'error': None}]},
+        ]
+        result = self.run_json(data)
+        keys = {g['ids'][0]: g['key'] for g in result['groups']}
+        self.assertEqual(keys['cent'], 'calc | - | changed | +0.01')
+        self.assertEqual(keys['hour'], 'calc | - | changed | -3000')
+        self.assertEqual(keys['ratio'], 'calc | - | changed | x100')
+        self.assertEqual(keys['inv'], 'calc | - | changed | x0.01')
+        self.assertEqual(keys['sign'], 'calc | - | changed | x-1')
+        self.assertEqual(keys['str0'], 'fmt | - | changed | 0-15 len=0')
+        self.assertEqual(keys['str16'], 'fmt | - | changed | 16-63 len+1')
+        self.assertEqual(keys['str64'], 'fmt | - | changed | 64-255 len-10')
+        self.assertEqual(keys['strend'], 'fmt | - | changed | end len-10')
+        self.assertEqual(keys['str256'], 'fmt | - | changed | 256+ len=0')
+        self.assertEqual(keys['utc'], 'fmt | - | format-only | utc-suffix')
+        self.assertEqual(keys['miss'], 'obj | b | missing | number')
+        self.assertEqual(keys['extra'], 'obj | c | extra | string')
+
+    def test_different_values_hitting_same_bug_share_key_and_pick_shortest(self) -> None:
+        data = [
+            {'id': 'long-case', 'tags': ['dst'], 'stages': [
+                {'name': 'convert', 'expected': {'epoch_s': 1710057600, 'note': 'a' * 50},
+                 'actual': {'epoch_s': 1710054000, 'note': 'a' * 50}, 'error': None},
+            ]},
+            {'id': 'short-case', 'tags': ['dst'], 'stages': [
+                {'name': 'convert', 'expected': {'epoch_s': 1741507200},
+                 'actual': {'epoch_s': 1741503600}, 'error': None},
+            ]},
+        ]
+        result = self.run_json(data)
+        self.assertEqual(len(result['groups']), 1)
+        group = result['groups'][0]
+        self.assertEqual(group['key'], 'convert | epoch_s | changed | -3000')
+        self.assertEqual(group['count'], 2)
+        self.assertEqual(group['shortest_id'], 'short-case')
+        self.assertEqual(group['ids'], ['long-case', 'short-case'])
+
+    def test_tag_over_representation_versus_passes(self) -> None:
+        data = [
+            # 4 passes: all have 'common', 1 has 'rare', 0 have 'leap'
+            {'id': 'p1', 'tags': ['common', 'rare'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
+            {'id': 'p2', 'tags': ['common'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
+            {'id': 'p3', 'tags': ['common'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
+            {'id': 'p4', 'tags': ['common'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
+            # 2 failures: both have 'common' (100% vs 100%, not over-represented), both have 'leap' (100% vs 0%), 1 has 'rare' (50% vs 25%)
+            {'id': 'f1', 'tags': ['common', 'leap', 'rare'], 'stages': [{'name': 's', 'expected': 0, 'actual': 86400, 'error': None}]},
+            {'id': 'f2', 'tags': ['common', 'leap'], 'stages': [{'name': 's', 'expected': 100, 'actual': 86500, 'error': None}]},
+        ]
+        result = self.run_json(data)
+        tags = result['groups'][0]['tags']
+        self.assertEqual([t['tag'] for t in tags], ['leap', 'rare'])
+        self.assertEqual(tags[0], {'tag': 'leap', 'fail_rate': 1.0, 'pass_rate': 0.0})
+        self.assertEqual(tags[1], {'tag': 'rare', 'fail_rate': 0.5, 'pass_rate': 0.25})
+
+    def test_since_distinguishes_seen_masking_and_regression(self) -> None:
+        run1 = [
+            {'id': 'a1', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 1, 'actual': 2, 'error': None},
+                {'name': 'emit', 'expected': 'x', 'actual': 'y', 'error': None},
+            ]},
+            {'id': 'a2', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 1, 'actual': 2, 'error': None},
+                {'name': 'emit', 'expected': 'x', 'actual': 'y', 'error': None},
+            ]},
+            {'id': 'b1', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 1, 'actual': 1, 'error': None},
+                {'name': 'emit', 'expected': 'ok', 'actual': 'ok', 'error': None},
+            ]},
+            {'id': 'c1', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 5, 'actual': 500, 'error': None},
+            ]},
+        ]
+        prev = self.run_json(run1)
+        prev_file = self.root / 'prev.json'
+        prev_file.write_text(json.dumps(prev), encoding='utf-8')
+
+        # After fixing parse +1: a1 and a2 now pass parse and hit emit (masking);
+        # b1 used to pass completely and now fails emit with a different key (regression);
+        # c1 still hits the same x100 group (SEEN).
+        run2 = [
+            {'id': 'a1', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 1, 'actual': 1, 'error': None},
+                {'name': 'emit', 'expected': 'x', 'actual': 'y', 'error': None},
+            ]},
+            {'id': 'a2', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 1, 'actual': 1, 'error': None},
+                {'name': 'emit', 'expected': 'x', 'actual': 'y', 'error': None},
+            ]},
+            {'id': 'b1', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 1, 'actual': 1, 'error': None},
+                {'name': 'emit', 'expected': 'ok', 'actual': None, 'error': 'ValueError: bad'},
+            ]},
+            {'id': 'c1', 'tags': [], 'stages': [
+                {'name': 'parse', 'expected': 5, 'actual': 500, 'error': None},
+            ]},
+        ]
+        result = self.run_json(run2, '--since', str(prev_file))
+        by_key = {g['key']: g for g in result['groups']}
+        self.assertEqual(by_key['parse | - | changed | x100']['status'], 'SEEN')
+        self.assertEqual(by_key['emit | - | changed | 0-15 len=0']['status'], 'NEW')
+        self.assertEqual(by_key['emit | - | changed | 0-15 len=0']['since'],
+                         {'masking': 2, 'regression': 0, 'same_stage': 0, 'unknown': 0})
+        self.assertEqual(by_key['emit | - | error | ValueError']['status'], 'NEW')
+        self.assertEqual(by_key['emit | - | error | ValueError']['since'],
+                         {'masking': 0, 'regression': 1, 'same_stage': 0, 'unknown': 0})
+
+        table = self.run_fp(run2, '--since', str(prev_file))
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('SEEN', table.stdout)
+        self.assertIn('NEW (masking: 2, regression: 0)', table.stdout)
+        self.assertIn('NEW (masking: 0, regression: 1)', table.stdout)
+
+    def test_failing_later_before_and_earlier_now_is_a_regression(self) -> None:
+        stage = lambda name, e, a: {'name': name, 'expected': e, 'actual': a, 'error': None}
+        before = [
+            {'id': 'r1', 'tags': [], 'stages': [stage('parse', 1, 1), stage('emit', 'x', 'y')]},
+            {'id': 's1', 'tags': [], 'stages': [stage('parse', 1, 2)]},
+        ]
+        prev = self.run_json(before)
+        prev_file = self.root / 'order_prev.json'
+        prev_file.write_text(json.dumps(prev), encoding='utf-8')
+        # r1 matched at parse and failed at emit; now parse itself is wrong (the fix broke parse).
+        # s1 failed at parse by +1 and still fails at parse, now by x100 (same stage, different way).
+        after = [
+            {'id': 'r1', 'tags': [], 'stages': [stage('parse', 1, 9), stage('emit', 'x', 'y')]},
+            {'id': 's1', 'tags': [], 'stages': [stage('parse', 1, 100)]},
+        ]
+        result = self.run_json(after, '--since', str(prev_file))
+        by_key = {g['key']: g for g in result['groups']}
+        self.assertEqual(by_key['parse | - | changed | +8']['since'],
+                         {'masking': 0, 'regression': 1, 'same_stage': 0, 'unknown': 0})
+        self.assertEqual(by_key['parse | - | changed | x100']['since'],
+                         {'masking': 0, 'regression': 0, 'same_stage': 1, 'unknown': 0})
+        table = self.run_fp(after, '--since', str(prev_file))
+        self.assertIn('NEW (masking: 0, regression: 0, same stage: 1)', table.stdout)
+
+    def test_deterministic_output_and_invalid_input_exits_2(self) -> None:
+        data = [
+            {'id': 'z', 'tags': ['t1'], 'stages': [{'name': 's', 'expected': 1, 'actual': 2, 'error': None}]},
+            {'id': 'a', 'tags': ['t1'], 'stages': [{'name': 's', 'expected': 10, 'actual': 11, 'error': None}]},
+        ]
+        stdin_out = self.run_fp(data)
+        file_out = self.run_fp(data, use_file=True)
+        self.assertEqual(stdin_out.returncode, 0)
+        self.assertEqual(stdin_out.stdout, file_out.stdout)
+        bad = self.run_fp('not-json\n')
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn('fingerprint.py:', bad.stderr)
+
+    def test_stuck_warning_after_three_consecutive_runs(self) -> None:
+        fail_a = {'id': 'a1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 2, 'error': None}]}
+        fail_b = {'id': 'b1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 100, 'error': None}]}
+        pass_b = {'id': 'b1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]}
+
+        r1 = self.run_json([fail_a, fail_b])
+        r1_path = self.root / 'r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # Run 2: fail_a has streak 2 (< 3, not stuck); fail_b vanishes.
+        r2 = self.run_json([fail_a, pass_b], '--since', str(r1_path))
+        self.assertEqual([w['type'] for w in r2['warnings']], [])
+        r2_path = self.root / 'r2.json'
+        r2_path.write_text(json.dumps(r2), encoding='utf-8')
+
+        # Run 3: fail_a has streak 3 (STUCK); fail_b reappears (streak 1, not stuck).
+        r3_multi = self.run_json([fail_a, fail_b], '--since', str(r1_path), '--since', str(r2_path))
+        stuck = [w for w in r3_multi['warnings'] if w['type'] == 'STUCK']
+        self.assertEqual(len(stuck), 1)
+        self.assertEqual(stuck[0]['key'], 's | - | changed | +1')
+        self.assertEqual(stuck[0]['runs'], 3)
+
+        # Same history passed as a single JSON array file gives identical warnings and text line.
+        hist_path = self.root / 'history.json'
+        hist_path.write_text(json.dumps([r1, r2]), encoding='utf-8')
+        r3_hist = self.run_json([fail_a, fail_b], '--since', str(hist_path))
+        self.assertEqual(r3_hist['warnings'], r3_multi['warnings'])
+        table = self.run_fp([fail_a, fail_b], '--since', str(hist_path))
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('WARNING STUCK: s | - | changed | +1 present in 3 consecutive runs', table.stdout)
+
+    def test_split_warning_when_count_drops_above_zero(self) -> None:
+        make_fail = lambda idx: {'id': f'f{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': 11, 'error': None}]}
+        make_same = lambda idx: {'id': f'g{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 5, 'actual': 500, 'error': None}]}
+        r1 = self.run_json([make_fail(1), make_fail(2), make_fail(3), make_same(1), make_same(2)])
+        r1_path = self.root / 'split_r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        make_pass = lambda idx: {'id': f'f{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': 10, 'error': None}]}
+        # Same batch rerun: +1 drops from 3 to 1 (SPLIT); x100 stays at 2 (no SPLIT).
+        rerun = [make_fail(1), make_pass(2), make_pass(3), make_same(1), make_same(2)]
+        r2 = self.run_json(rerun, '--since', str(r1_path))
+        splits = [w for w in r2['warnings'] if w['type'] == 'SPLIT']
+        self.assertEqual(len(splits), 1)
+        self.assertEqual(splits[0]['key'], 's | - | changed | +1')
+        self.assertEqual((splits[0]['previous_count'], splits[0]['current_count']), (3, 1))
+        table = self.run_fp(rerun, '--since', str(r1_path))
+        self.assertIn('WARNING SPLIT: s | - | changed | +1 dropped from 3 to 1', table.stdout)
+
+    def test_truncation_keys_the_same_at_any_length(self) -> None:
+        cut = lambda i, text: {'id': i, 'tags': [], 'stages': [
+            {'name': 'fmt', 'expected': text, 'actual': text[:-1], 'error': None}]}
+        result = self.run_json([cut('short', 'Total 5'), cut('mid', 'T' * 40), cut('long', 'T' * 300)])
+        self.assertEqual([g['key'] for g in result['groups']], ['fmt | - | changed | end len-1'])
+
+    def test_proportional_warning_merges_a_gap_that_grows_with_the_value(self) -> None:
+        pct = lambda i, n: {'id': i, 'tags': [], 'stages': [
+            {'name': 'calc', 'expected': {'total': n}, 'actual': {'total': round(n * 1.1)}, 'error': None}]}
+        const = lambda i, n: {'id': i, 'tags': [], 'stages': [
+            {'name': 'calc', 'expected': {'tax': n}, 'actual': {'tax': n + 3600}, 'error': None}]}
+        # 10% too high on values of very different sizes: three gap buckets, one ratio.
+        rows = [pct('p1', 1000), pct('p2', 1100), pct('p3', 20000), pct('p4', 300000),
+                const('c1', 1000), const('c2', 90000)]
+        result = self.run_json(rows)
+        prop = [w for w in result['warnings'] if w['type'] == 'PROPORTIONAL']
+        self.assertEqual(len(prop), 1)
+        self.assertEqual(prop[0]['ratio'], 1.1)
+        self.assertEqual(prop[0]['keys'], ['calc | total | changed | +100', 'calc | total | changed | +2000',
+                                           'calc | total | changed | +30000'])
+        table = self.run_fp(rows)
+        self.assertIn('WARNING PROPORTIONAL: 3 keys on calc | total all have actual = expected x 1.1', table.stdout)
+
+    def test_planted_bug_selftest_passes(self) -> None:
+        # skills/fingerprint/selftest.py plants known bugs and checks the grouping against them.
+        for seed in ('2', '3'):
+            proc = subprocess.run([sys.executable, str(FINGERPRINT.parent / 'selftest.py'), seed],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_float_noise_does_not_shift_the_gap_bucket(self) -> None:
+        data = [{'id': 'pay1', 'tags': [], 'stages': [
+            {'name': 'gross', 'expected': {'pay': 1000.25}, 'actual': {'pay': 1000.26}, 'error': None}]}]
+        result = self.run_json(data)
+        self.assertEqual(result['groups'][0]['key'], 'gross | pay | changed | +0.01')
+
+    def test_different_inputs_skip_split_merge_and_masking(self) -> None:
+        fail = lambda i, actual: {'id': i, 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': actual, 'error': None}]}
+        r1 = self.run_json([fail('a1', 11), fail('a2', 11), fail('a3', 11), fail('b1', 1000), fail('c1', 2000)])
+        r1_path = self.root / 'differ_r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # A fresh batch (new ids): +1 has fewer hits and two keys are absent, but that's sampling, not a fix.
+        fresh = [fail('n1', 11), fail('n2', 12000)]
+        r2 = self.run_json(fresh, '--since', str(r1_path))
+        types = [w['type'] for w in r2['warnings']]
+        self.assertIn('INPUTS DIFFER', types)
+        self.assertNotIn('SPLIT', types)
+        self.assertNotIn('MERGE', types)
+        new_group = next(g for g in r2['groups'] if g['status'] == 'NEW')
+        self.assertEqual(new_group['since'], {'masking': 0, 'regression': 0, 'same_stage': 0, 'unknown': 1})
+        table = self.run_fp(fresh, '--since', str(r1_path))
+        self.assertIn('WARNING INPUTS DIFFER', table.stdout)
+
+    def test_merge_warning_when_two_keys_vanish_together(self) -> None:
+        f_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 6400, 'error': None}]}
+        f_late = {'id': 'd2', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 13600, 'error': None}]}
+        p_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 10000, 'error': None}]}
+        p_late = {'id': 'd2', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 10000, 'error': None}]}
+
+        r1 = self.run_json([f_early, f_late])
+        r1_path = self.root / 'merge_r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # Only 1 key vanishes -> no MERGE warning.
+        one_gone = self.run_json([p_early, f_late], '--since', str(r1_path))
+        self.assertEqual([w for w in one_gone['warnings'] if w['type'] == 'MERGE'], [])
+
+        # Both keys vanish together (0 groups left) -> MERGE warning in JSON and text output.
+        both_gone = self.run_json([p_early, p_late], '--since', str(r1_path))
+        merges = [w for w in both_gone['warnings'] if w['type'] == 'MERGE']
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(merges[0]['keys'], ['convert | - | changed | +3000', 'convert | - | changed | -3000'])
+        table = self.run_fp([p_early, p_late], '--since', str(r1_path))
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('WARNING MERGE: 2 keys went to 0 together', table.stdout)
+
+    def test_too_fine_warning_above_fifty_small_groups(self) -> None:
+        def make_distinct(n: int, per_key: int = 1) -> list[dict]:
+            rows = []
+            for i in range(n):
+                for j in range(per_key):
+                    rows.append({
+                        'id': f'k{i}-{j}',
+                        'tags': [],
+                        'stages': [{'name': 's', 'expected': {f'f{i}': 1}, 'actual': {f'f{i}': 2}, 'error': None}],
+                    })
+            return rows
+
+        # Exactly 50 keys with count 1 -> no TOO FINE warning.
+        at_limit = self.run_json(make_distinct(50, per_key=1))
+        self.assertEqual([w for w in at_limit['warnings'] if w['type'] == 'TOO FINE'], [])
+
+        # 51 keys each with count 3 -> no TOO FINE warning (only count 1 or 2 counts).
+        large_groups = self.run_json(make_distinct(51, per_key=3))
+        self.assertEqual([w for w in large_groups['warnings'] if w['type'] == 'TOO FINE'], [])
+
+        # 51 keys with count 1 or 2 -> TOO FINE warning fires in JSON and text output.
+        over_limit = self.run_json(make_distinct(51, per_key=1))
+        too_fine = [w for w in over_limit['warnings'] if w['type'] == 'TOO FINE']
+        self.assertEqual(len(too_fine), 1)
+        self.assertEqual((too_fine[0]['count'], too_fine[0]['threshold']), (51, 50))
+        table = self.run_fp(make_distinct(51, per_key=1))
+        self.assertIn('WARNING TOO FINE: 51 keys have count 1 or 2 (limit 50)', table.stdout)
 
 
 if __name__ == '__main__':
