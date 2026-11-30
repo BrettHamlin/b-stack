@@ -114,6 +114,8 @@ def _validate_capture(records: list[dict[str, Any]], label: str) -> dict[str, di
         for idx, cp in enumerate(cps):
             if not isinstance(cp, dict) or not isinstance(cp.get('name'), str):
                 raise CheckpointsError(f'{label} record {rec["id"]!r}: checkpoints[{idx}] needs string "name"')
+        if rec['id'] in by_id:
+            raise CheckpointsError(f'{label} capture has duplicate id {rec["id"]!r}; recapture into an empty file')
         by_id[rec['id']] = rec
     return by_id
 

@@ -4553,6 +4553,68 @@ class CheckpointsTests(unittest.TestCase):
         obj_meta = json.loads(Path(f'{obj_iso}.meta.json').read_text(encoding='utf-8'))
         self.assertIn('read_box', {entry['name'] for entry in obj_meta['not_isolated']})
 
+    def test_isolated_from_skips_values_recorded_through_ignore(self) -> None:
+        # s1's recorded value drops "dbg" (ignore), but s2 needs it: feeding the recorded value would crash s2.
+        src = '''
+            def s1(x):
+                return {"v": x + 1, "dbg": "k"}
+            def s2(d):
+                return {"out": d["v"] * 2, "tag": d["dbg"]}
+            def run(x):
+                return s2(s1(x))
+        '''
+        pkg = self.write_pkg('iso_ign', {'ig/__init__.py': src})
+        inputs = self.write_jsonl('iso_ign_in.jsonl', [{'id': f'i{i}', 'x': i} for i in range(1, 4)])
+        contract = self.root / 'iso_ign.json'
+        contract.write_text(json.dumps({
+            'entry': 'ig.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'ig.s1', 'why': 'Adds one', 'ignore': ['dbg']},
+                {'name': 's2', 'target': 'ig.s2', 'why': 'Doubles'},
+            ],
+        }), encoding='utf-8')
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(pkg)).returncode, 0)
+        old_cap = self.root / 'iso_ign_old.jsonl'
+        iso_cap = self.root / 'iso_ign_iso.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '-o', str(old_cap)).returncode, 0)
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg),
+                             '--isolated-from', str(old_cap), '-o', str(iso_cap))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Same code on both sides: an honest isolated capture records exactly what the old side did.
+        def stages(path: Path) -> list:
+            return [[(c['name'], c['value'], c['error']) for c in json.loads(l)['checkpoints']]
+                    for l in path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(stages(iso_cap), stages(old_cap))
+        meta = json.loads(Path(f'{iso_cap}.meta.json').read_text(encoding='utf-8'))
+        reasons = {e['name']: e['reason'] for e in meta['not_isolated']}
+        self.assertEqual(set(reasons), {'s1', 's2'})
+        self.assertIn('view or ignore', reasons['s2'])
+
+    def test_join_refuses_duplicate_ids_and_record_ts_rerun_overwrites(self) -> None:
+        rec = {'id': 'd1', 'checkpoints': [{'name': 's', 'value': 1, 'error': None}]}
+        once = self.write_jsonl('dup_once.jsonl', [rec])
+        twice = self.write_jsonl('dup_twice.jsonl', [rec, rec])
+        res = self.run_tool('join.py', 'check', str(once), str(twice), '--id', 'd1')
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("duplicate id 'd1'", res.stderr)
+
+        out_path = self.root / 'rerun_new.jsonl'
+        driver = self.root / 'rerun_driver.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, finish, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+
+            setOutput({json.dumps(str(out_path))});
+            begin("r1");
+            checkpoint("s", 1);
+            end();
+            finish();
+        '''), encoding='utf-8')
+        node = pinned_node()
+        for _ in range(2):
+            proc = subprocess.run([node, str(driver)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(out_path.read_text(encoding='utf-8').splitlines()), 1)
+
     def test_audit_main_requires_isolated_and_handback_checks_all_three_folders(self) -> None:
         old_src = '''
             def s1(x):

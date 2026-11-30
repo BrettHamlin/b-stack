@@ -50,6 +50,8 @@ export function setMaxDepth(depth: number): void {
 
 export function setOutput(path: string | null): void {
   defaultOutputPath = path;
+  // Start the file empty: end() appends, so rerunning a harness would otherwise duplicate every record.
+  if (path) fs.writeFileSync(path, "", "utf8");
   recordCount = 0;
   entryChecked = 0;
   entryDisagreements = [];

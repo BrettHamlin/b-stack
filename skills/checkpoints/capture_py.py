@@ -295,6 +295,7 @@ def capture_records(
         raise CheckpointsError(f'entry {entry_dotted!r} is not callable')
 
     prefixes = _package_prefixes(entry_dotted, cp_specs)
+    spec_by_name = {sp['name']: sp for sp in cp_specs}
     active_state: list[_RunState | None] = [None]
     patches: list[tuple[Any, str, Any]] = []
 
@@ -331,6 +332,10 @@ def capture_records(
                         prev_cp = state.old_checkpoints[pos - 1]
                         if prev_cp.get('error'):
                             iso_flag, iso_reason = False, 'previous checkpoint errored'
+                        elif (lambda sp: bool(sp.get('view') or sp.get('ignore')))(
+                            spec_by_name.get(str(prev_cp.get('name', '')).split('#')[0], {})
+                        ):
+                            iso_flag, iso_reason = False, 'previous checkpoint is recorded through a view or ignore, not its real value'
                         elif not _is_plain_json_value(prev_cp.get('value')):
                             iso_flag, iso_reason = False, 'previous value is not plain JSON data'
                         else:

@@ -14,7 +14,7 @@ Work in a single work folder with three run subfolders: `run/` (normal sweep), `
 1. **Propose** (`propose.py`): run the old entry point on a sample of inputs to measure its direct package callees, call counts, output sizes, determinism, and line coverage.
 2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, choose `capture`/`view`/`ignore` where needed, and trim `run/checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
 3. **Verify** (`verify.py`): run on the same `run/inputs.jsonl` you will capture (not a sample) to confirm every checkpoint has a `why` and is deterministic, visible, and localized. Writes `run/checkpoints.json.verified.json`.
-4. **Capture**: run `capture_py.py` on the old side (records line/branch coverage by default) and call `record.ts` (with `setContract` and `confirmEntry`) or `capture_py.py` on the new side. Both write `.meta.json` sidecars tied to the verified contract and inputs hashes.
+4. **Capture**: run `capture_py.py` on the old side (records line/branch coverage by default) and call `record.ts` (with `setContract`, `setInputs` and `confirmEntry`) or `capture_py.py` on the new side. Both write `.meta.json` sidecars tied to the verified contract and inputs hashes.
 5. **Join & fingerprint**: run `join.py` (writes `sweep.jsonl.meta.json`), then `fingerprint.py --json --provenance run/sweep.jsonl.meta.json run/sweep.jsonl > run/fingerprint.json`, and write `run/groups.json`.
 6. **Unmask & probe**: run the isolated-stage sweep in `isolated/` and the directed input-handling batch in `directed/` through the same chain.
 7. **Audit** (`audit.py`): run `audit.py --handback .` from the work folder to verify `run/`, `isolated/`, and `directed/` together. Do not hand back until it passes.
@@ -154,6 +154,8 @@ for (const item of inputs) {
 finish();
 ```
 
+The stage names in these examples (`parse`, `totals`) stand for your contract's names; use exactly the names in `checkpoints.json`. Run the harness from the work folder (for example `bun /path/to/harness.ts`) so its relative paths resolve. `setOutput` starts the file empty, so rerunning the harness replaces the earlier records, and `join.py` refuses a capture that repeats an id.
+
 Call `confirmEntry(matches)` once per input: a harness that re-wires stages can drift from the real program, so `finish()` records `entry_check: {checked, disagreements}` and `audit.py` fails if `checked !== records` or any input disagrees.
 
 When a stage throws, pass `errorText(err)` as the third argument and stop that input: `checkpoint("totals", null, errorText(err))`. It gives the text `capture_py.py` records, `<ExceptionType>: <message>` with the message trimmed (or just the type when the message is empty), so name the error class after the Python exception. Any other format makes inputs both sides reject the same way show up as failures.
@@ -173,7 +175,7 @@ python3 <this skill's folder>/capture_py.py isolated/checkpoints.json isolated/i
   --path new_src --isolated-from run/old.jsonl -o isolated/new.jsonl
 ```
 
-Before each checkpoint target runs, `capture_py.py` replaces the value it captures from (the named argument for `arg:*` captures, or the first positional argument for `return` captures, counting `self` as the first for a method, as `arg:N` does) with the old capture's value from the checkpoint recorded just before it in that input. When that value cannot stand in (not plain JSON data, no earlier checkpoint, previous checkpoint errored, or no replaceable argument), the call runs unisolated and `isolated/new.jsonl.meta.json` lists `{name, reason}` under `not_isolated` (and records `isolated: true` and `isolated_from_sha`, omitting `entry_check`).
+Before each checkpoint target runs, `capture_py.py` replaces the value it captures from (the named argument for `arg:*` captures, or the first positional argument for `return` captures, counting `self` as the first for a method, as `arg:N` does) with the old capture's value from the checkpoint recorded just before it in that input. When that value cannot stand in (not plain JSON data, recorded through a `view` or `ignore` so it is not the real value, no earlier checkpoint, previous checkpoint errored, or no replaceable argument), the call runs unisolated and `isolated/new.jsonl.meta.json` lists `{name, reason}` under `not_isolated` (and records `isolated: true` and `isolated_from_sha`, omitting `entry_check`).
 
 For a TypeScript new side, use `setIsolated(true)` in `record.ts`:
 
@@ -192,7 +194,7 @@ for (const row of oldRows) {          // rows of run/old.jsonl, in inputs.jsonl 
 finish();
 ```
 
-Record every stage the old side recorded, the first one included: a stage missing from `isolated/new.jsonl` shows up as a failure on every input. `prev` is keyed by recorded name, so a stage called more than once per input appears as `name#1`, `name#2`. `record.ts` does not list unisolated stages for you: note yourself which stages you could not feed an old value (the first stage always), for the hand-back.
+Feed a stage the old value only when the stage recorded just before it has no `view` or `ignore` and its value is plain data the stage accepts; otherwise pass the new side's own previous value and count the stage as not isolated, as `capture_py.py` does. Record every stage the old side recorded, the first one included: a stage missing from `isolated/new.jsonl` shows up as a failure on every input. `prev` is keyed by recorded name, so a stage called more than once per input appears as `name#1`, `name#2`; the Nth call of a stage takes the value recorded just before that call's own entry in `row.checkpoints`. `record.ts` does not list unisolated stages for you: note yourself which stages you could not feed an old value (the first stage always), for the hand-back.
 
 Join `isolated/` with `join.py --split-stages`, which writes one record per stage (`<id>@<stage>`): fingerprint keys a record by its first differing stage, so without the split an early bug still hides the later ones even though every stage got correct input. An isolated sweep has no entry check of its own, so `audit.py isolated --main run` checks it against `run/` (which must pass in full on the same contract and inputs) and fails if `isolated/new.jsonl.meta.json` does not say `isolated: true` or the join was made without `--split-stages`. Report both sweeps' groups, and list every not-isolated stage (for Python, `not_isolated` from the sidecar) in your hand-back.
 
