@@ -5,6 +5,13 @@ export interface CheckpointEvent {
   name: string;
   value: unknown;
   error: string | null;
+  isolated?: boolean;
+  isolated_reason?: string;
+}
+
+export interface CheckpointOptions {
+  isolated?: boolean;
+  isolatedReason?: string;
 }
 
 export interface CaptureRecord {
@@ -17,13 +24,20 @@ export interface EntryCheck {
   disagreements: string[];
 }
 
+export interface NotIsolatedEntry {
+  name: string;
+  reason: string;
+}
+
 export interface CaptureMeta {
   contract_sha: string | null;
   entry_check?: EntryCheck;
   inputs_sha: string | null;
   isolated?: boolean;
   isolated_from_sha?: string | null;
+  not_isolated?: NotIsolatedEntry[];
   output_sha: string | null;
+  perturb_mode?: "live" | "recorded";
   records: number;
   tool: "record.ts";
   verify_stamp_sha: string | null;
@@ -37,6 +51,8 @@ let inputsHash: string | null = null;
 let isolatedMode = false;
 let isolatedFromHash: string | null = null;
 let perturbOverride: string | null | undefined = undefined;
+let perturbMode: "live" | "recorded" | null = null;
+let notIsolatedByName = new Map<string, string>();
 let recordCount = 0;
 let entryChecked = 0;
 let entryDisagreements: string[] = [];
@@ -59,6 +75,8 @@ export function setOutput(path: string | null): void {
   recordCount = 0;
   entryChecked = 0;
   entryDisagreements = [];
+  perturbMode = null;
+  notIsolatedByName = new Map();
   lastId = null;
 }
 
@@ -203,11 +221,17 @@ function writeMeta(target: string): void {
     if (isolatedFromHash !== null) {
       meta.isolated_from_sha = isolatedFromHash;
     }
+    meta.not_isolated = Array.from(notIsolatedByName.entries())
+      .sort((a, b) => compareCodePoints(a[0], b[0]))
+      .map(([name, reason]) => ({ name, reason }));
     if (entryChecked > 0) {
       meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
     }
   } else {
     meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
+  }
+  if (perturbMode !== null) {
+    meta.perturb_mode = perturbMode;
   }
   fs.writeFileSync(`${target}.meta.json`, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
 }
@@ -332,12 +356,18 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
   const seen = new Map<string, number>();
   return events.map((ev) => {
     const total = totals.get(ev.name) ?? 0;
+    let finalName = ev.name;
     if (total > 1) {
       const n = (seen.get(ev.name) ?? 0) + 1;
       seen.set(ev.name, n);
-      return { name: `${ev.name}#${n}`, value: ev.value, error: ev.error };
+      finalName = `${ev.name}#${n}`;
     }
-    return { name: ev.name, value: ev.value, error: ev.error };
+    const out: CheckpointEvent = { name: finalName, value: ev.value, error: ev.error };
+    if (ev.isolated === false) {
+      out.isolated = false;
+      if (ev.isolated_reason !== undefined) out.isolated_reason = ev.isolated_reason;
+    }
+    return out;
   });
 }
 
@@ -439,14 +469,77 @@ export function begin(id: string): void {
   currentCallCounts = new Map();
 }
 
-export function checkpoint<T>(name: string, value: T, error: string | null = null): T {
+export function isPlainJsonValue(value: unknown): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "number") return true;
+  if (typeof value === "string") {
+    return !value.startsWith("<cycle:") && !value.startsWith("<max_depth:");
+  }
+  if (Array.isArray(value)) return value.every((v) => isPlainJsonValue(v));
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if ("__type__" in rec) return false;
+    return Object.values(rec).every((v) => isPlainJsonValue(v));
+  }
+  return false;
+}
+
+export interface OldStageLookup {
+  ok: boolean;
+  value?: unknown;
+  reason?: string;
+}
+
+export interface OldCapture {
+  byId: Map<string, CheckpointEvent[]>;
+  get(id: string, stageName: string): OldStageLookup;
+}
+
+export function loadOldCapture(path: string): OldCapture {
+  const byId = new Map<string, CheckpointEvent[]>();
+  const raw = fs.readFileSync(path, "utf8").split("\n");
+  for (const line of raw) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const rec = JSON.parse(trimmed) as CaptureRecord;
+    byId.set(rec.id, Array.isArray(rec.checkpoints) ? rec.checkpoints : []);
+  }
+  return {
+    byId,
+    get(id: string, stageName: string): OldStageLookup {
+      const cps = byId.get(id);
+      if (!cps) return { ok: false, reason: "input id not found in old capture" };
+      const cp = cps.find((c) => c.name === stageName);
+      if (!cp) return { ok: false, reason: `stage ${stageName} not found in old capture` };
+      if (cp.error) return { ok: false, reason: "previous checkpoint errored" };
+      if (!isPlainJsonValue(cp.value)) return { ok: false, reason: "previous value is not plain JSON data" };
+      return { ok: true, value: structuredClone(cp.value) };
+    },
+  };
+}
+
+export function checkpoint<T>(
+  name: string,
+  value: T,
+  error: string | null = null,
+  opts?: CheckpointOptions,
+): T {
   if (currentId === null) {
     throw new Error("checkpoint() called before begin(id)");
   }
   const occ = (currentCallCounts.get(name) ?? 0) + 1;
   currentCallCounts.set(name, occ);
+  const unisolated = opts?.isolated === false;
+  const isoReason = opts?.isolatedReason ?? "not isolated";
+  if (unisolated && !notIsolatedByName.has(name)) {
+    notIsolatedByName.set(name, isoReason);
+  }
   if (error) {
-    currentEvents.push({ name, value: null, error });
+    const ev: CheckpointEvent = { name, value: null, error };
+    if (unisolated) {
+      ev.isolated = false;
+      ev.isolated_reason = isoReason;
+    }
+    currentEvents.push(ev);
     return value;
   }
   const patterns = ignoreByName.get(name);
@@ -461,18 +554,26 @@ export function checkpoint<T>(name: string, value: T, error: string | null = nul
       if (canonicalJson(liveSerialized) !== canonicalJson(cleanSerialized)) {
         recorded = liveSerialized;
         returned = live.value as T;
+        if (perturbMode !== "recorded") perturbMode = "live";
       } else {
         recorded = perturbSerialized(cleanSerialized);
+        perturbMode = "recorded";
       }
     } else {
       recorded = perturbSerialized(cleanSerialized);
+      perturbMode = "recorded";
     }
   }
-  currentEvents.push({
+  const ev: CheckpointEvent = {
     name,
     value: recorded,
     error: null,
-  });
+  };
+  if (unisolated) {
+    ev.isolated = false;
+    ev.isolated_reason = isoReason;
+  }
+  currentEvents.push(ev);
   return returned;
 }
 
@@ -482,11 +583,16 @@ export function end(outputPath?: string): string {
   }
   const numbered = numberCheckpoints(currentEvents);
   const record: CaptureRecord = {
-    checkpoints: numbered.map((ev) => ({
-      error: ev.error,
-      name: ev.name,
-      value: ev.value,
-    })),
+    checkpoints: numbered.map((ev) => {
+      const item: Record<string, unknown> = { error: ev.error };
+      if (ev.isolated === false) {
+        item.isolated = false;
+        if (ev.isolated_reason !== undefined) item.isolated_reason = ev.isolated_reason;
+      }
+      item.name = ev.name;
+      item.value = ev.value;
+      return item as unknown as CheckpointEvent;
+    }),
     id: currentId,
   };
   const line = `${canonicalJson(record)}\n`;

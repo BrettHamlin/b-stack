@@ -41,6 +41,7 @@ from common import (
     contract_sha,
     load_contract,
     load_jsonl,
+    meta_path,
     sha256_file,
     verify_stamp_path,
 )
@@ -137,6 +138,8 @@ def _evaluate_perturbed(
     clean1: list[dict[str, Any]],
     perturbed: list[dict[str, Any]],
     input_count: int,
+    *,
+    perturbation: str,
 ) -> dict[str, Any]:
     cp_name = cp['name']
     diff_count = 0
@@ -159,6 +162,7 @@ def _evaluate_perturbed(
             'name': cp_name,
             'target': cp['target'],
             'status': 'INVISIBLE',
+            'perturbation': perturbation,
             'detail': 'perturbation produced no difference on any input',
         }
     if mislocalized_stage is not None:
@@ -166,15 +170,18 @@ def _evaluate_perturbed(
             'name': cp_name,
             'target': cp['target'],
             'status': 'NOT LOCALIZED',
+            'perturbation': perturbation,
             'first_diff_stage': mislocalized_stage,
             'example_id': mislocalized_id,
             'detail': f'first difference appeared at {mislocalized_stage} (input {mislocalized_id})',
         }
+    mode_label = 'localized (live)' if perturbation == 'live' else 'visible & deterministic (recorded-only)'
     return {
         'name': cp_name,
         'target': cp['target'],
         'status': 'OK',
-        'detail': f'localized on {diff_count}/{input_count} input(s)',
+        'perturbation': perturbation,
+        'detail': f'{mode_label} on {diff_count}/{input_count} input(s)',
     }
 
 
@@ -185,8 +192,8 @@ def _run_external_capture(
     *,
     perturb: str | None = None,
     cwd: Path | None = None,
-) -> tuple[list[dict[str, Any]], str]:
-    """Run an external old-side recorder command into a temp file and return (records, output_sha)."""
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Run an external old-side recorder command into a temp file and return (records, output_sha, perturb_mode)."""
     tmp_dir = Path(tempfile.mkdtemp(prefix='cp-verify-cmd-'))
     try:
         out_path = tmp_dir / 'capture.jsonl'
@@ -210,7 +217,16 @@ def _run_external_capture(
             raise CheckpointsError(f'--cmd failed ({proc.returncode}): {err}')
         if not out_path.is_file():
             raise CheckpointsError(f'--cmd did not write capture output to {out_path}')
-        return load_jsonl(out_path), sha256_file(out_path)
+        p_mode = 'recorded'
+        m_path = meta_path(out_path)
+        if m_path.is_file():
+            try:
+                m_data = json.loads(m_path.read_text(encoding='utf-8'))
+                if isinstance(m_data, dict) and m_data.get('perturb_mode') in ('live', 'recorded'):
+                    p_mode = m_data['perturb_mode']
+            except (OSError, json.JSONDecodeError):
+                pass
+        return load_jsonl(out_path), sha256_file(out_path), p_mode
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -226,8 +242,8 @@ def verify_contract_cmd(
 ) -> dict[str, Any]:
     """Verify a contract against any language's old-side recorder via --cmd and CHECKPOINTS_PERTURB."""
     NONDET_FIELDS.clear()
-    clean1, clean1_sha = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
-    clean2, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
+    clean1, clean1_sha, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
+    clean2, _, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
     nondet = _find_nondeterministic(clean1, clean2)
 
     results: list[dict[str, Any]] = []
@@ -254,8 +270,8 @@ def verify_contract_cmd(
             })
             continue
 
-        perturbed, _ = _run_external_capture(cmd_template, contract_path, inputs_path, perturb=cp_name, cwd=cwd)
-        results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs)))
+        perturbed, _, p_mode = _run_external_capture(cmd_template, contract_path, inputs_path, perturb=cp_name, cwd=cwd)
+        results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs), perturbation=p_mode))
 
     ok = all(r['status'] == 'OK' for r in results) and not nondet
     return {
@@ -301,9 +317,11 @@ def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> d
         use_snapshot_perturb = capture_spec != 'return' or bool(cp.get('view')) or bool(cp.get('ignore'))
         if use_snapshot_perturb:
             perturbed = capture_records(contract, inputs, perturb_serialized={cp_name: perturb_value})
+            p_mode = 'recorded'
         else:
             perturbed = capture_records(contract, inputs, perturb={cp_name: perturb_value})
-        results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs)))
+            p_mode = 'live'
+        results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs), perturbation=p_mode))
 
     ok = all(r['status'] == 'OK' for r in results) and not nondet
     return {
@@ -320,8 +338,8 @@ def format_table(result: dict[str, Any]) -> str:
         f'Status: {"OK" if result["ok"] else "FAILED"}'
     ]
     if result['checkpoints']:
-        columns = ['checkpoint', 'status', 'detail']
-        rows = [[r['name'], r['status'], r['detail']] for r in result['checkpoints']]
+        columns = ['checkpoint', 'status', 'perturbation', 'detail']
+        rows = [[r['name'], r['status'], r.get('perturbation') or '-', r['detail']] for r in result['checkpoints']]
         widths = [max(len(col), *(len(row[i]) for row in rows)) for i, col in enumerate(columns)]
         lines.append('  '.join(col.ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
         lines.append('  '.join('-' * widths[i] for i in range(len(columns))).rstrip())
@@ -366,7 +384,10 @@ def main(argv: list[str] | None = None) -> int:
                 'cmd_cwd': str(Path.cwd().resolve()),
                 'paths': [],
                 'result': 'pass' if result['ok'] else 'fail',
-                'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
+                'checkpoints': [
+                    {'name': c['name'], 'status': c['status'], 'perturbation': c.get('perturbation')}
+                    for c in result['checkpoints']
+                ],
                 'tool_version': TOOL_VERSION,
             }
         else:
@@ -379,7 +400,10 @@ def main(argv: list[str] | None = None) -> int:
                 'inputs_count': len(inputs),
                 'paths': [str(Path(p).resolve()) for p in args.path],
                 'result': 'pass' if result['ok'] else 'fail',
-                'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
+                'checkpoints': [
+                    {'name': c['name'], 'status': c['status'], 'perturbation': c.get('perturbation')}
+                    for c in result['checkpoints']
+                ],
                 'tool_version': TOOL_VERSION,
             }
         if not args.no_write:

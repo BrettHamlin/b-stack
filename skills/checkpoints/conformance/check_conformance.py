@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 CHECKPOINTS_DIR = HERE.parent
 REPO_ROOT = CHECKPOINTS_DIR.parent.parent
 sys.path.insert(0, str(CHECKPOINTS_DIR))
-import common  # noqa: E402
+common = importlib.import_module('common')
 
 
 def _cache_dir(subdir: str) -> Path:

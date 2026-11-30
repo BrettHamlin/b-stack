@@ -5696,6 +5696,227 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
         self.assertTrue(all(c['status'] == 'OK' for c in json.loads(v_ok.stdout)['checkpoints']))
 
+    def test_audit_requires_coverage_on_path_verify_even_when_tool_edited(self) -> None:
+        # R1 regression: a Python --path capture without coverage must fail audit even if its
+        # sidecar's "tool" field is removed or changed to "record.ts".
+        src = 'def s1(x):\n    return x + 1\ndef run(x):\n    return s1(x)\n'
+        pkg = self.write_pkg('cov_pkg', {'cp/__init__.py': src})
+        run_dir = self.root / 'cov_run'
+        run_dir.mkdir()
+        inp = self.write_jsonl('cov_run/inputs.jsonl', [{'id': 'c1', 'x': 1}, {'id': 'c2', 'x': 2}])
+        contract = run_dir / 'checkpoints.json'
+        contract.write_text(json.dumps({
+            'entry': 'cp.run', 'input': 'x',
+            'checkpoints': [{'name': 's1', 'target': 'cp.s1', 'why': 'Adds one'}],
+        }), encoding='utf-8')
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inp), '--path', str(pkg)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inp), '--path', str(pkg), '--no-coverage', '-o', str(run_dir / 'old.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inp), '--path', str(pkg), '-o', str(run_dir / 'new.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(run_dir / 'old.jsonl'), str(run_dir / 'new.jsonl'),
+                                       '--contract', str(contract), '--inputs', str(inp), '-o', str(run_dir / 'sweep.jsonl')).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{run_dir}/sweep.jsonl.meta.json',
+                             str(run_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(fp.stdout), run_dir / 'groups.json')
+
+        for label, mutate in (
+            ('removed_tool', lambda m: m.pop('tool', None)),
+            ('spoofed_record_ts', lambda m: m.__setitem__('tool', 'record.ts')),
+        ):
+            copy_dir = self.root / f'cov_{label}'
+            shutil.copytree(run_dir, copy_dir)
+            meta_p = copy_dir / 'old.jsonl.meta.json'
+            meta = json.loads(meta_p.read_text(encoding='utf-8'))
+            mutate(meta)
+            meta_p.write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+            aud = self.run_tool('audit.py', str(copy_dir), '--json')
+            self.assertEqual(aud.returncode, 1, f'{label} unexpectedly passed:\n{aud.stdout}')
+            chk = next(c for c in json.loads(aud.stdout)['checks'] if c['name'] == 'old_capture')
+            self.assertEqual(chk['status'], 'FAIL', chk)
+            self.assertIn('coverage', chk['detail'])
+
+    def test_verify_reports_live_vs_recorded_perturbation_per_checkpoint(self) -> None:
+        node = pinned_node()
+        inputs = self.write_jsonl('pm_in.jsonl', [{'id': 'p1', 'x': 3}, {'id': 'p2', 'x': 5}])
+        contract_path = self.root / 'pm.json'
+        contract_path.write_text(json.dumps({
+            'entry': 'pm.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'plain', 'target': 'pm.plain', 'why': 'Plain JSON object (live)'},
+                {'name': 'boxed', 'target': 'pm.boxed', 'why': 'Class instance (recorded-only fallback)'},
+            ],
+        }), encoding='utf-8')
+
+        ts_drv = self.root / 'pm_drv.ts'
+        ts_drv.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            class Box {{ v: number; constructor(v: number) {{ this.v = v; }} }}
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              const a = checkpoint("plain", {{ n: row.x + 1 }});
+              checkpoint("boxed", new Box(a.n * 2));
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        v = self.run_tool('verify.py', str(contract_path), str(inputs),
+                          '--cmd', f'{node} {ts_drv} {{contract}} {{inputs}} {{out}}', '--json')
+        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        data = json.loads(v.stdout)
+        by_name = {c['name']: c for c in data['checkpoints']}
+        self.assertEqual(by_name['plain'].get('perturbation'), 'live', data)
+        self.assertEqual(by_name['boxed'].get('perturbation'), 'recorded', data)
+        self.assertIn('localized', by_name['plain']['detail'])
+        self.assertIn('recorded-only', by_name['boxed']['detail'])
+
+        stamp = json.loads(Path(f'{contract_path}.verified.json').read_text(encoding='utf-8'))
+        stamp_by_name = {c['name']: c for c in stamp['checkpoints']}
+        self.assertEqual(stamp_by_name['plain'].get('perturbation'), 'live', stamp)
+        self.assertEqual(stamp_by_name['boxed'].get('perturbation'), 'recorded', stamp)
+
+        # Same check for Swift: plain [String: Int] is live, custom struct Box falls back to recorded.
+        build_dir = self._swift_test_cache_dir()
+        mod_cache = build_dir / 'module-cache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        record_swift = CHECKPOINTS / 'record.swift'
+        swift_src = self.root / 'pm_swift.swift'
+        swift_src.write_text(textwrap.dedent('''
+            import Foundation
+            struct Box { let v: Int }
+            @main
+            struct PmSwift {
+                static func main() throws {
+                    let args = CommandLine.arguments
+                    let rec = CheckpointRecorder.shared
+                    _ = try rec.setContract(args[1])
+                    _ = try rec.setInputs(args[2])
+                    try rec.setOutput(args[3])
+                    let text = try String(contentsOfFile: args[2], encoding: .utf8)
+                    for line in text.split(separator: "\\n", omittingEmptySubsequences: true) {
+                        let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+                        let id = row["id"] as! String
+                        let x = row["x"] as! Int
+                        rec.begin(id)
+                        let a: [String: Int] = rec.checkpoint("plain", ["n": x + 1])
+                        rec.checkpoint("boxed", Box(v: (a["n"] ?? 0) * 2))
+                        rec.confirmEntry(true)
+                        _ = try rec.end()
+                    }
+                    try rec.finish()
+                }
+            }
+        '''), encoding='utf-8')
+        key = hashlib.sha256(record_swift.read_bytes() + swift_src.read_bytes()).hexdigest()[:16]
+        swift_bin = build_dir / f'pm-swift-{key}'
+        if not swift_bin.is_file():
+            comp = subprocess.run(
+                ['swiftc', '-module-cache-path', str(mod_cache), str(record_swift), str(swift_src), '-o', str(swift_bin)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+        vs = self.run_tool('verify.py', str(contract_path), str(inputs),
+                           '--cmd', f'{swift_bin} {{contract}} {{inputs}} {{out}}', '--json')
+        self.assertEqual(vs.returncode, 0, vs.stdout + vs.stderr)
+        s_by_name = {c['name']: c for c in json.loads(vs.stdout)['checkpoints']}
+        self.assertEqual(s_by_name['plain'].get('perturbation'), 'live')
+        self.assertEqual(s_by_name['boxed'].get('perturbation'), 'recorded')
+
+    def test_record_ts_and_swift_per_checkpoint_isolation_and_old_loader(self) -> None:
+        # In isolated/ with record.ts, s2 is fed from isolated/old.jsonl via loadOldCapture (isolated),
+        # while s1 differs on every input in run/ and directed/. Because s2 IS isolated, handback must PASS;
+        # when s2 is marked isolated: false, handback must FAIL naming s2.
+        node = pinned_node()
+        work = self.root / 'ts_iso_work'
+        old_pkg = self.write_pkg('iso_old_py', {
+            'm/__init__.py': 'def s1(x):\n    return {"v": x + 1}\ndef s2(d):\n    return {"out": d["v"] * 2}\ndef run(x):\n    return s2(s1(x))\n',
+        })
+        new_ts = self.root / 'iso_new.ts'
+        new_ts.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, loadOldCapture, setContract, setInputs, setIsolatedFrom, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [, , cPath, iPath, oPath, isoFlag, isoPath, forceUniso] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            const oldCap = isoFlag === "--isolated-from" && isoPath ? loadOldCapture(isoPath) : null;
+            if (isoFlag === "--isolated-from" && isoPath) setIsolatedFrom(isoPath);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              // s1 has a bug on every input (x + 100 instead of x + 1)
+              const a = checkpoint("s1", {{ v: row.x + 100 }}, null, oldCap ? {{ isolated: false, isolatedReason: "no earlier checkpoint" }} : undefined);
+              let s2In = a;
+              let s2Opts: {{ isolated?: boolean; isolatedReason?: string }} | undefined = undefined;
+              if (oldCap) {{
+                if (forceUniso === "1") {{
+                  s2Opts = {{ isolated: false, isolatedReason: "forced unisolated" }};
+                }} else {{
+                  const prev = oldCap.get(row.id, "s1");
+                  if (prev.ok) s2In = prev.value as {{ v: number }};
+                  else s2Opts = {{ isolated: false, isolatedReason: prev.reason }};
+                }}
+              }}
+              checkpoint("s2", {{ out: s2In.v * 2 }}, null, s2Opts);
+              if (!oldCap) confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+
+        def build(folder: Path, rows: list[dict], *, iso_from: Path | None = None, force_uniso: bool = False) -> None:
+            folder.mkdir(parents=True)
+            inp = self.write_jsonl(str(folder / 'inputs.jsonl'), rows)
+            contract = folder / 'checkpoints.json'
+            contract.write_text(json.dumps({
+                'entry': 'm.run', 'input': 'x',
+                'checkpoints': [
+                    {'name': 's1', 'target': 'm.s1', 'why': 'Adds one'},
+                    {'name': 's2', 'target': 'm.s2', 'why': 'Doubles'},
+                ],
+            }), encoding='utf-8')
+            self.assertEqual(self.run_tool('verify.py', str(contract), str(inp), '--path', str(old_pkg)).returncode, 0)
+            self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inp), '--path', str(old_pkg), '-o', str(folder / 'old.jsonl')).returncode, 0)
+            cmd = [node, str(new_ts), str(contract), str(inp), str(folder / 'new.jsonl')]
+            if iso_from is not None:
+                cmd += ['--isolated-from', str(iso_from), '1' if force_uniso else '0']
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            join_args = ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'),
+                         '--contract', str(contract), '--inputs', str(inp), '-o', str(folder / 'sweep.jsonl')]
+            if iso_from is not None:
+                join_args.append('--split-stages')
+            self.assertEqual(self.run_tool(*join_args).returncode, 0)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                                 str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self._write_groups_from_fp(json.loads(fp.stdout), folder / 'groups.json')
+
+        rows = [{'id': 'r1', 'x': 1}, {'id': 'r2', 'x': 2}]
+        build(work / 'run', rows)
+        build(work / 'isolated', rows, iso_from=work / 'run' / 'old.jsonl', force_uniso=False)
+        build(work / 'directed', [{'id': 'd1', 'x': 5}])
+
+        ok = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        notes = [(c['status'], c['detail']) for c in json.loads(ok.stdout)['checks'] if c['name'] == 'not_isolated']
+        self.assertEqual(notes, [('NOTE', 's1 (no earlier checkpoint)')])
+
+        # When s2 is marked isolated: false, handback must FAIL naming s2 (never compared on same input).
+        shutil.rmtree(work / 'isolated')
+        build(work / 'isolated', rows, iso_from=work / 'run' / 'old.jsonl', force_uniso=True)
+        bad = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(bad.returncode, 1, bad.stdout)
+        chk = next(c for c in json.loads(bad.stdout)['checks'] if c['name'] == 'not_isolated')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('s2', chk['detail'])
+
 
 if __name__ == '__main__':
     unittest.main()

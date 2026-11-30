@@ -14,7 +14,7 @@ When porting or migrating a system against an old answer key, record what each p
 | **Capture format & sidecars** | Shared | Canonical JSONL, serialization rules, `CHECKPOINTS_PERTURB` hook, and `.meta.json` sidecars ([FORMAT.md](FORMAT.md)). |
 | **Conformance suite** | Shared | `conformance/check_conformance.py` checks any recorder byte-for-byte against `conformance/fixtures.json`. |
 | **Verify, join, fingerprint, audit** | Shared | `verify.py`, `join.py`, `../fingerprint/fingerprint.py`, and `audit.py` operate on the contract and capture files regardless of language. |
-| **Proposing stages** | Per-language | Python has `propose.py` (`sys.setprofile`/`sys.settrace`). For other languages, list stage boundaries by hand in `checkpoints.json`; `verify.py --cmd` and `audit.py` check them mechanically. |
+| **Proposing stages** | Per-language | Python has `propose.py` (`sys.setprofile`/`sys.settrace`). For other languages, list stage boundaries by hand in `checkpoints.json`; `verify.py --cmd` and `audit.py` check determinism, visibility, and (for live-perturbed stages) localization, not stage completeness. |
 | **Recorders (adapters)** | Per-language | Built-in adapters: `capture_py.py` (Python), `record.ts` (TypeScript/Node/Bun), `record.swift` (Swift). For another language, implement [FORMAT.md](FORMAT.md) and pass `conformance/check_conformance.py --cmd`. |
 
 ## Workflow
@@ -56,7 +56,7 @@ Inputs are JSONL, one object per line with a string `id`, the field named by `in
 - `input`: JSONL field name holding each input's payload.
 - `checkpoints`: ordered list of `{name, target, why, capture?, view?, ignore?}`:
   - `name`: stage name both sides emit.
-  - `target`: function or method identifier on the old side (dotted Python path for `capture_py.py`).
+  - `target`: function or method identifier on the old side (dotted Python path for `capture_py.py`; informational symbol label for `--cmd`).
   - `why`: one-line explanation filled by the builder after reading the stage.
   - `capture` (optional, Python adapter, default `"return"`): `"return"`, `"arg:N"` (positional argument after return, `0` is `self` for methods), or `"arg:NAME"`.
   - `view` (optional): plain-data representation to compare instead of raw internal objects (`".method"` or dotted function path for `capture_py.py`; emitted directly by other recorders).
@@ -81,7 +81,13 @@ Options: `--depth N` (default `1`), `--package PKG`, `--json`, `--write FILE`. R
 
 ### Any other old-side language
 
-Read the old pipeline, identify its stage boundaries, and write `run/checkpoints.json` by hand with a one-line `why` for each stage. Instrument the old harness with that language's recorder (`record.ts`, `record.swift`, or a custom recorder passing `conformance/check_conformance.py`) and forward `checkpoint()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations.
+Read the old pipeline, identify its stage boundaries, and write `run/checkpoints.json` by hand with a one-line `why` for each stage. Because there is no automatic proposer outside Python, check yourself what `propose.py`'s `MONOLITH` and `TOO COARSE` flags check: the pipeline should have at least two stage boundaries, and no single stage should hide most of the logic.
+
+Write an **old harness** for `verify.py --cmd` and `run/old.jsonl`. There are two ways to build it:
+- **Inline instrumentation**: call `checkpoint(name, value)` directly inside the old code's real entry point (pass `confirmEntry(true)` because the real entry point is what ran).
+- **Stage-wrapper harness**: call the old code's internal stage functions in sequence and compare the final result (or error) against the real, uninstrumented entry point via `confirmEntry(matches)` so harness wiring cannot drift.
+
+In both cases, forward `checkpoint()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations.
 
 ## 2. Verify the contract (`verify.py`)
 
@@ -94,7 +100,9 @@ python3 <this skill's folder>/verify.py run/checkpoints.json run/inputs.jsonl \
   --cmd 'node old_harness.ts {contract} {inputs} {out}'
 ```
 
-`verify.py` substitutes `{contract}`, `{inputs}`, `{out}` (and sets `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS`, `CHECKPOINTS_OUT`, and `CHECKPOINTS_PERTURB` in the environment). It runs the command twice to check determinism, then once per checkpoint with `CHECKPOINTS_PERTURB=<name>` through the recorder's perturbation hook. The stamp records `cmd` and `cmd_cwd`, and `audit.py` reruns `verify.py --cmd` and checks that its clean capture matches `old.jsonl`.
+`verify.py` substitutes `{contract}`, `{inputs}`, `{out}` (and sets `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS`, `CHECKPOINTS_OUT`, and `CHECKPOINTS_PERTURB` in the environment). It runs the command twice to check determinism, then once per checkpoint with `CHECKPOINTS_PERTURB=<name>` through the recorder's perturbation hook. The stamp records `cmd`, `cmd_cwd`, and each checkpoint's `perturbation` (`live` or `recorded`).
+
+Capture `run/old.jsonl` by running that **exact same `--cmd`** with `{out}` = `run/old.jsonl` and `CHECKPOINTS_PERTURB` unset: `audit.py` reruns `verify.py --cmd` from `cmd_cwd` and fails if its clean capture's SHA-256 does not match `run/old.jsonl`. Keep any compiled old-harness binary (e.g. Swift) in place until `audit.py` finishes.
 
 ### Python old side (`--path`)
 
@@ -102,21 +110,21 @@ python3 <this skill's folder>/verify.py run/checkpoints.json run/inputs.jsonl \
 python3 <this skill's folder>/verify.py run/checkpoints.json run/inputs.jsonl --path src
 ```
 
-Runs the same three mechanical checks via Python monkeypatching (live perturbation for plain return checkpoints, snapshot perturbation for `capture: "arg:..."`, `view`, or `ignore`):
+Runs the same three mechanical checks via Python monkeypatching (live perturbation for plain return checkpoints, recorded-only perturbation for `capture: "arg:..."`, `view`, or `ignore`):
 
 1. **Non-empty `why`**: `MISSING WHY` if empty or missing.
 2. **Self-vs-self**: `NONDETERMINISTIC` (with the first differing field) if two runs differ.
 3. **Planted change**: `OK` (first diff is this checkpoint), `NOT LOCALIZED` (first diff appeared at another checkpoint, e.g. a later stage leaked into an earlier stage through shared state on a later input), or `INVISIBLE` (no difference on any input — also catches a recorder that ignores `CHECKPOINTS_PERTURB`).
 
-What `OK` means depends on whether perturbation ran live or on the recorded value (see [FORMAT.md](FORMAT.md)):
-- **Live perturbation** (a harness that forwards `checkpoint()`'s return value on JSON-like types, or Python `capture_py.py` plain `return` capture): `OK` means the checkpoint is deterministic, visible, and **localized** (the change appeared first at this stage and downstream stages saw it).
-- **Recorded-value perturbation** (fallback for non-JSON-like values such as class/struct instances, `ignore`-masked live changes, Python `capture: "arg:..."`/`view`/`ignore`, or a harness that ignores `checkpoint()`'s return value): `OK` means the checkpoint is **visible and deterministic only**, not that a change at that stage stays local downstream.
+`verify.py` prints and stamps `perturbation` (`live` or `recorded`) for each checkpoint (see [FORMAT.md](FORMAT.md)):
+- **`live`**: `OK` means `localized (live)` — the checkpoint is deterministic, visible, and the planted change appeared first at this stage while downstream stages saw it.
+- **`recorded`**: `OK` means `visible & deterministic (recorded-only)` — the recorder fell back to perturbing the serialized value (e.g. class/struct instances, `ignore`-masked live changes, or Python `capture: "arg:..."`/`view`/`ignore`), so `OK` does not prove downstream localization. (Note: a harness that ignores `checkpoint()`'s return value still reports `live` from the recorder even though downstream stages didn't see the change; always forward the return value.)
 
 `verify.py` always writes `<contract>.verified.json` and exits `0` only if every checkpoint is `OK`.
 
 ## 3. Capture both sides (language adapters)
 
-All recorders obey [FORMAT.md](FORMAT.md): compact canonical JSONL with code-point key sorting, repeated calls numbered `name#1`/`name#2`, errors formatted as `<Type>: <message>`, `CHECKPOINTS_PERTURB` support, and `<out>.meta.json` sidecars.
+All recorders obey [FORMAT.md](FORMAT.md): compact canonical JSONL with code-point key sorting, repeated calls numbered `name#1`/`name#2`, errors formatted as `<Type>: <message>`, `CHECKPOINTS_PERTURB` support, and `<out>.meta.json` sidecars. Capture **after** `verify.py` so `verify_stamp_sha` is populated automatically (`audit.py` accepts `verify_stamp_sha: null` when a recorder ran before a stamp existed, e.g. during `verify.py --cmd`, and always checks `verify_stamp` and reruns `verify.py` independently).
 
 ### Python (`capture_py.py`)
 
@@ -124,52 +132,101 @@ All recorders obey [FORMAT.md](FORMAT.md): compact canonical JSONL with code-poi
 python3 <this skill's folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
 ```
 
-Refuses to run without a passing `<contract>.verified.json` matching the contract hash (unless `--unverified`, which `audit.py` rejects). Records `entry_check` and line/branch `coverage` (`audit.py` requires `coverage` when the old side uses `capture_py`). Works for a Python new side as well by pointing `--path` at the new source. Monkeypatches module/class attributes and package-level imports (`from mod import fn`); closures and C extensions cannot be patched.
+Refuses to run without a passing `<contract>.verified.json` matching the contract hash (unless `--unverified`, which `audit.py` rejects). Records `entry_check` and line/branch `coverage` (`audit.py` requires `coverage` whenever the verify stamp used `--path`, regardless of the sidecar's `tool` field). Works for a Python new side as well by pointing `--path` at the new source. Monkeypatches module/class attributes and package-level imports (`from mod import fn`); closures and C extensions cannot be patched.
 
 ### TypeScript (`record.ts`)
 
-Works directly under Node (with type stripping) or Bun with no dependencies:
+Works directly under Node >= 22.6 (native type stripping; Node >= 21 for `JSON.rawJSON` exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
 
 ```ts
+import * as fs from "node:fs";
 import { begin, checkpoint, confirmEntry, end, errorText, finish, setContract, setInputs, setOutput } from "./record.ts";
 
-setContract(contractPath);
-setInputs(inputsPath);
-setOutput(outPath); // truncates file; writes <outPath>.meta.json
+const [, , contractPath, inputsPath, outPath] = process.argv;
+const contract = JSON.parse(fs.readFileSync(contractPath!, "utf8"));
+const inputField: string = contract.input;
+const inputs = fs.readFileSync(inputsPath!, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+
+setContract(contractPath!);
+setInputs(inputsPath!);
+setOutput(outPath!); // truncates file; writes <outPath>.meta.json
 for (const item of inputs) {
   begin(item.id);
-  const parsed = checkpoint("parse", parseRecord(item.record));
-  const totals = checkpoint("totals", computeTotals(parsed));
-  confirmEntry(JSON.stringify(totals) === JSON.stringify(runPayroll(item.record)));
+  const payload = item[inputField];
+  let staged: unknown = null;
+  let stagedErr: string | null = null;
+  let stage = "__entry__";
+  try {
+    stage = "parse";
+    const parsed = checkpoint("parse", parseRecord(payload));
+    stage = "totals";
+    staged = checkpoint("totals", computeTotals(parsed));
+  } catch (err) {
+    stagedErr = errorText(err);
+    checkpoint(stage, null, stagedErr); // record on failing stage (or "__entry__" outside stages)
+  }
+  // Always call confirmEntry() (on non-isolated runs) and end(), even after an error:
+  confirmEntry(matchesEntry(payload, staged, stagedErr));
   end();
 }
 finish();
 ```
 
-Call `confirmEntry(matches)` once per input (`audit.py` fails if `checked !== records` or any input disagrees). On error, call `checkpoint(stage, null, errorText(err))` and stop that input. `setContract` loads `serialize.max_depth` and `ignore` paths automatically; `checkpoint()` applies `CHECKPOINTS_PERTURB` live for JSON-like values (returning the perturbed value to forward downstream) and falls back to recorded-value perturbation for other types.
+Call `confirmEntry(matches)` once per input (`audit.py` fails if `checked !== records` or any input disagrees), and always call `end()` even when a stage throws. `setContract` loads `serialize.max_depth` and `ignore` paths automatically; `checkpoint()` applies `CHECKPOINTS_PERTURB` live for JSON-like values (returning the perturbed value to forward downstream) and falls back to recorded-value perturbation for other types, reporting `perturb_mode` in `.meta.json`.
 
 ### Swift (`record.swift`)
 
-Compile `record.swift` alongside your Swift harness (uses only `Foundation` and `CryptoKit`; put build output and `-module-cache-path` in your configured cache folder):
+Compile `record.swift` alongside your Swift harness (uses only `Foundation` and `CryptoKit`). Put build output and `-module-cache-path` under your configured `cache_dir` (never the internal drive), or build via a SwiftPM target with `.build` linked into `cache_dir`, and keep the binary in place until `audit.py` finishes:
+
+```sh
+swiftc -module-cache-path <cache>/module-cache record.swift old_harness.swift -o <cache>/old-harness
+```
 
 ```swift
+import Foundation
+
+let args = CommandLine.arguments
+let (contractPath, inputsPath, outPath) = (args[1], args[2], args[3])
+let contractObj = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: contractPath))) as! [String: Any]
+let inputField = contractObj["input"] as! String
+
 let rec = CheckpointRecorder.shared
 _ = try rec.setContract(contractPath)
 _ = try rec.setInputs(inputsPath)
 try rec.setOutput(outPath)
-for item in inputs {
-    rec.begin(item.id)
-    let parsed = rec.checkpoint("parse", try parseRecord(item.record))
-    let totals = rec.checkpoint("totals", computeTotals(parsed))
-    rec.confirmEntry(totals == (try runPayroll(item.record)))
+
+for line in try String(contentsOfFile: inputsPath, encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: true) {
+    let item = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+    let payload = item[inputField]!
+    rec.begin(item["id"] as! String)
+    var stage = "__entry__"
+    var staged: Any? = nil
+    var stagedErr: String? = nil
+    do {
+        stage = "parse"
+        let parsed = rec.checkpoint("parse", try parseRecord(payload))
+        stage = "totals"
+        staged = rec.checkpoint("totals", computeTotals(parsed))
+    } catch {
+        stagedErr = errorText(error)
+        rec.checkpoint(stage, nil, error: stagedErr) // or "__entry__" if outside any stage
+    }
+    // Always call confirmEntry() (on non-isolated runs) and end(), even after an error:
+    rec.confirmEntry(matchesEntry(payload, staged, stagedErr))
     _ = try rec.end()
 }
 try rec.finish()
 ```
 
+### Coverage on non-Python old sides
+
+`audit.py` requires `coverage` in `old.jsonl.meta.json` only for `--path` (Python) verifies; it does not check coverage for `--cmd` old sides. Still measure and report old-side coverage in your hand-back using the old language's toolchain:
+- **TypeScript / Node**: run with `NODE_V8_COVERAGE=<dir>` (or `c8`) and report line/branch coverage and uncovered `file:line` locations.
+- **Swift**: run `swift test --enable-code-coverage` (or compile with `-profile-generate -fcoverage-mapping`) and inspect with `xcrun llvm-cov report` / `llvm-cov show` to report line/branch coverage and uncovered locations.
+
 ### Adding another language
 
-Implement the format, serialization rules, `CHECKPOINTS_PERTURB` hook, and `.meta.json` sidecar in [FORMAT.md](FORMAT.md), then verify byte-for-byte conformance:
+Implement the format, serialization rules, `CHECKPOINTS_PERTURB` hook, and `.meta.json` sidecar in [FORMAT.md](FORMAT.md), then write a conformance driver matching section 6 of [FORMAT.md](FORMAT.md) and run:
 
 ```sh
 python3 <this skill's folder>/conformance/check_conformance.py --cmd '<your driver> {contract} {inputs} {out}'
@@ -179,17 +236,17 @@ python3 <this skill's folder>/conformance/check_conformance.py --cmd '<your driv
 
 ### Isolated-stage sweep (unmasking)
 
-Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/`. Feed each new-side stage the old side's previous-stage value (only when the previous stage had no `view`/`ignore`, did not error, and is plain data of the right shape; otherwise pass the new side's own previous value and count it as unisolated):
+Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/`. Feed each new-side stage the old side's previous-stage value (only when the previous stage had no `view`/`ignore`, did not error, and is plain JSON data of the right shape; otherwise pass the new side's own previous value and mark that checkpoint unisolated):
 
-- **Python (`capture_py.py`)**: pass `--isolated-from isolated/old.jsonl`. Records `isolated: true`, `isolated_from_sha`, and `not_isolated`.
-- **TypeScript (`record.ts`)**: call `setIsolatedFrom("isolated/old.jsonl")`.
-- **Swift (`record.swift`)**: call `try rec.setIsolatedFrom("isolated/old.jsonl")`.
+- **Python (`capture_py.py`)**: pass `--isolated-from isolated/old.jsonl`. Records `isolated: true`, `isolated_from_sha`, per-checkpoint `isolated: false`, and `not_isolated`.
+- **TypeScript (`record.ts`)**: call `setIsolatedFrom("isolated/old.jsonl")` and `const oldCap = loadOldCapture("isolated/old.jsonl")`. For each input `id`, call `oldCap.get(id, prevStageName)` — it returns `{ ok: true, value }` when the old value is error-free plain JSON (rejecting `{"__type__": ...}`, `<cycle:...>`, `<max_depth:...>`), or `{ ok: false, reason }` otherwise. Pass `{ isolated: false, isolatedReason }` as the 4th argument to `checkpoint()` whenever a stage cannot be fed from `oldCap` (including the first stage, `"no earlier checkpoint"`).
+- **Swift (`record.swift`)**: call `try rec.setIsolatedFrom("isolated/old.jsonl")` and `let oldCap = try loadOldCapture("isolated/old.jsonl")`. Call `let (val, reason) = oldCap.get(id, prevStageName)` and pass `isolated: false, isolatedReason: reason` to `rec.checkpoint(...)` when `reason != nil` (or for the first stage).
 
-Join `isolated/` with `join.py --split-stages` so each stage becomes its own record (`<id>@<stage>`) and early bugs cannot mask later ones. `audit.py isolated --main run` checks it against `run/`, verifies `isolated: true`, `isolated_from_sha` (every recorder must record which old capture fed it; `setIsolated(true)` alone does not, and fails the audit), and `--split-stages`. `audit.py --handback .` fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
+Join `isolated/` with `join.py --split-stages` so each stage becomes its own record (`<id>@<stage>`) and early bugs cannot mask later ones. `audit.py isolated --main run` checks it against `run/`, requires `isolated: true`, `isolated_from_sha` (every recorder must record which old capture fed it; `setIsolated(true)` alone fails the audit), and `--split-stages`. `audit.py --handback .` reads per-checkpoint `isolated: false` directly from the capture JSONL whenever the sidecar includes `not_isolated` (written by `capture_py`, `record.ts`, and `record.swift`; custom recorders without `not_isolated` have all later stages treated conservatively as unisolated) and fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
 
 ### Directed input-handling probes (`directed/`)
 
-Read the old code's input-handling rules (type conversions, missing keys, string normalization, numeric limits, error messages) and build a distinct `directed/inputs.jsonl` probing triggers, controls on each side, and representation limits (integers past `2^53`, characters above `U+FFFF`, empty and very long strings). Copy `run/checkpoints.json` into `directed/` and run the same chain (`verify.py`, capture, `join.py`, `fingerprint.py`, `groups.json`).
+Read the old code's input-handling rules (type conversions, missing keys, string normalization, numeric limits, error messages) and build a distinct `directed/inputs.jsonl` probing triggers, controls on each side, and representation limits (integers past `2^53`, characters above `U+FFFF`, empty and very long strings). Note: a TypeScript harness's `JSON.parse` rounds JSON integers past `2^53` to the nearest IEEE-754 double, so keep that in mind when probing big integers. Copy `run/checkpoints.json` into `directed/` and run the same chain (`verify.py`, capture, `join.py`, `fingerprint.py`, `groups.json`). `verify.py` on `directed/inputs.jsonl` requires every checkpoint in `checkpoints.json` to be reached (otherwise it reports `INVISIBLE`), so include controls that pass through every stage.
 
 ## 5. Join (`join.py`) and audit (`audit.py`)
 

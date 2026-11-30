@@ -97,9 +97,9 @@ def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
     return None
 
 
-def _check_coverage(m_data: dict[str, Any]) -> tuple[str | None, str]:
+def _check_coverage(m_data: dict[str, Any], *, is_cmd_verify: bool = False) -> tuple[str | None, str]:
     cov = m_data.get('coverage')
-    if cov is None and m_data.get('tool') != 'capture_py':
+    if cov is None and is_cmd_verify:
         return None, ''
     if not isinstance(cov, dict):
         return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', ''
@@ -191,8 +191,13 @@ def _recheck_verify(
         return res
 
     rerun_result = 'pass' if rerun.get('ok') else 'fail'
-    rerun_cps = [{'name': c['name'], 'status': c['status']} for c in rerun.get('checkpoints', [])]
-    if rerun_result != stamp_data.get('result') or rerun_cps != stamp_data.get('checkpoints'):
+    stamp_cps = stamp_data.get('checkpoints', [])
+    has_pert = any(isinstance(c, dict) and 'perturbation' in c for c in stamp_cps)
+    if has_pert:
+        rerun_cps = [{'name': c['name'], 'status': c['status'], 'perturbation': c.get('perturbation')} for c in rerun.get('checkpoints', [])]
+    else:
+        rerun_cps = [{'name': c['name'], 'status': c['status']} for c in rerun.get('checkpoints', [])]
+    if rerun_result != stamp_data.get('result') or rerun_cps != stamp_cps:
         res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})')
     elif rerun_result != 'pass':
         res = ('FAIL', 'verify.py rerun did not pass')
@@ -336,7 +341,8 @@ def audit_run(
         is_isolated = side == 'new' and m_data.get('isolated') is True
         saw_isolated = saw_isolated or is_isolated
         entry_err = None if is_isolated else _check_entry_check(m_data, side)
-        cov_err, cov_note = _check_coverage(m_data) if side == 'old' else (None, '')
+        is_cmd_verify = isinstance((stamp_data or {}).get('cmd'), str) and bool((stamp_data or {}).get('cmd', '').strip())
+        cov_err, cov_note = _check_coverage(m_data, is_cmd_verify=is_cmd_verify) if side == 'old' else (None, '')
         if m_data.get('unverified') is True:
             add(check_name, 'FAIL', f'{side} capture ran with --unverified')
         elif c_sha is not None and m_data.get('contract_sha') != c_sha:
@@ -590,18 +596,20 @@ def _first_failure(res: dict[str, Any]) -> str:
     return 'audit failed'
 
 
-def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
-    """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed: marked isolated: false by capture_py.py,
-    or every later stage for record.ts, which does not record it."""
+def _unisolated_later_stages(new_path: Path, iso_meta: dict[str, Any] | None) -> set[str]:
+    """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed:
+    read from per-checkpoint `isolated: false` in the capture JSONL when the recorder tracks isolation
+    (sidecar includes `not_isolated` list), or conservatively every later stage when a recorder does not."""
     out: set[str] = set()
     if not new_path.is_file():
         return out
+    tracks_isolation = isinstance((iso_meta or {}).get('not_isolated'), list)
     for line in new_path.read_text(encoding='utf-8').splitlines():
         if not line.strip():
             continue
         cps = json.loads(line).get('checkpoints') or []
         for cp in cps[1:]:
-            if tool != 'capture_py' or cp.get('isolated') is False:
+            if not tracks_isolation or cp.get('isolated') is False:
                 out.add(str(cp.get('name')))
     return out
 
@@ -677,7 +685,7 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
         # already agreed, so its own bug can hide behind an earlier one. Which stages ran unisolated comes
         # from the capture itself (hash-chained), and each must be compared on the same input somewhere audited.
         iso_meta, _ = _read_json(meta_path(iso_dir / 'new.jsonl'))
-        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl', (iso_meta or {}).get('tool'))
+        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl', iso_meta)
         compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
         missing = sorted(n for n in unisolated if n not in compared)
         skipped = (iso_meta or {}).get('not_isolated')
@@ -686,7 +694,7 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
                 f'{", ".join(missing)}; fix the earlier stage that differs, or add a directed probe where the earlier stages agree')
         elif isinstance(skipped, list) and skipped:
             add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
-        elif iso_meta is not None and iso_meta.get('tool') != 'capture_py':
+        elif iso_meta is not None and not isinstance(skipped, list):
             add('not_isolated', 'NOTE', f'the new side did not list unisolated stages ({iso_meta.get("tool")}); list them in the hand-back')
 
     # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)

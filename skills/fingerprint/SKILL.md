@@ -11,9 +11,9 @@ When a large batch of checks fails against an answer key (porting a library or s
 
 Before running the first sweep, derive the checkpoints and feature tags from the old code:
 
-- **Checkpoints:** use the [checkpoints](../checkpoints/SKILL.md) skill to derive and verify stage boundaries from the old code: propose candidates (`propose.py`), confirm them with a one-line `why`, verify determinism and localization (`verify.py`), capture both sides (`capture_py.py` and `record.ts`), join them (`join.py`), add the isolated-stage sweep and directed probes, and check the hand-back with `audit.py --handback`. If `propose.py` flags `MONOLITH`, add seams or refactor the old code into stages before porting it.
+- **Checkpoints:** use the [checkpoints](../checkpoints/SKILL.md) skill to derive and verify stage boundaries from the old code: propose candidates (`propose.py` for Python, or list stages by hand for other languages), confirm them with a one-line `why`, verify determinism and localization (`verify.py --path` or `verify.py --cmd`), capture both sides (`capture_py.py`, `record.ts`, `record.swift`, or another conformant recorder), join them (`join.py`), add the isolated-stage sweep and directed probes, and check the hand-back with `audit.py --handback`. If `propose.py` flags `MONOLITH` (or a non-Python pipeline has fewer than 2 stage boundaries), add seams or refactor the old code into stages before porting it.
 - **Tags:** list the old code's branch conditions (each `if` or `match` on input data, such as leap year, daylight-saving transition, or remote zip). Each condition becomes a feature tag the generator must attach to matching inputs and a feature the generator must be able to produce.
-- **Confirm with coverage:** check the line and branch coverage in `capture_py.py`'s `old.jsonl.meta.json` sidecar after a sweep. Any uncovered branch or line is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
+- **Confirm with coverage:** check the line and branch coverage in `capture_py.py`'s `old.jsonl.meta.json` sidecar (or your old language's coverage tool, such as `NODE_V8_COVERAGE`/`c8` for TypeScript or `llvm-cov` for Swift) after a sweep. Any uncovered branch or line is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
 - **What this cannot find:** differences introduced by the new language or its libraries (rounding, date libraries, regex engines) have no branch in the old code; they show up only as failure clusters in the AI-reads-the-groups step. Coverage and branch lists also cannot know which inputs matter most to the business; a person decides that.
 
 ## 1. The goal
@@ -101,9 +101,9 @@ Two cases no key can get right from one failure, so expect them and let the next
 End-to-end pipeline with [checkpoints](../checkpoints/SKILL.md), run from the work folder (`run/`, `isolated/`, `directed/`):
 
 ```sh
-# capture_py.py (old) + record.ts or capture_py.py (new) -> join.py -> fingerprint.py -> groups.json -> audit.py
-python3 <checkpoints skill folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
-# new side writes run/new.jsonl (and run/new.jsonl.meta.json) using <checkpoints skill folder>/record.ts or capture_py.py
+# old recorder + new recorder (capture_py.py, record.ts, record.swift, ...) -> join.py -> fingerprint.py -> groups.json -> audit.py
+# old side writes run/old.jsonl (and run/old.jsonl.meta.json), e.g. capture_py.py or the verified --cmd harness
+# new side writes run/new.jsonl (and run/new.jsonl.meta.json) using record.ts, record.swift, or capture_py.py
 python3 <checkpoints skill folder>/join.py run/old.jsonl run/new.jsonl --contract run/checkpoints.json --inputs run/inputs.jsonl -o run/sweep.jsonl
 python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --json --provenance run/sweep.jsonl.meta.json > run/fingerprint.json
 # write run/groups.json, repeat for isolated/ and directed/, then verify the full work folder before handing back:

@@ -491,10 +491,69 @@ public func errorText(_ error: Error) -> String {
     return errorText(type: typeName, message: error.localizedDescription)
 }
 
+public func isPlainJSONValue(_ value: Any?) -> Bool {
+    guard let val = value else { return true }
+    if val is NSNull || val is Bool || val is Int || val is Int64 || val is Double || val is Float || val is NSNumber {
+        return true
+    }
+    if let s = val as? String {
+        return !s.hasPrefix("<cycle:") && !s.hasPrefix("<max_depth:")
+    }
+    if let arr = val as? [Any] {
+        return arr.allSatisfy { isPlainJSONValue($0) }
+    }
+    if let dict = val as? [String: Any] {
+        if dict["__type__"] != nil { return false }
+        return dict.values.allSatisfy { isPlainJSONValue($0) }
+    }
+    return false
+}
+
+public struct OldCapture {
+    public let byId: [String: [[String: Any]]]
+
+    public func get(_ id: String, _ stageName: String) -> (value: Any?, reason: String?) {
+        guard let cps = byId[id] else {
+            return (nil, "input id not found in old capture")
+        }
+        guard let cp = cps.first(where: { ($0["name"] as? String) == stageName }) else {
+            return (nil, "stage \(stageName) not found in old capture")
+        }
+        if let err = cp["error"] as? String, !err.isEmpty {
+            return (nil, "previous checkpoint errored")
+        }
+        let val = cp["value"]
+        if !isPlainJSONValue(val) {
+            return (nil, "previous value is not plain JSON data")
+        }
+        if val is NSNull {
+            return (nil, nil)
+        }
+        return (val, nil)
+    }
+}
+
+public func loadOldCapture(_ path: String) throws -> OldCapture {
+    var byId: [String: [[String: Any]]] = [:]
+    let text = try String(contentsOfFile: path, encoding: .utf8)
+    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        if let obj = try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any],
+           let id = obj["id"] as? String,
+           let cps = obj["checkpoints"] as? [[String: Any]] {
+            byId[id] = cps
+        }
+    }
+    return OldCapture(byId: byId)
+}
+
 public struct CheckpointEvent {
     public let name: String
     public let value: JSONValue
     public let error: String?
+    public let isolated: Bool?
+    public let isolatedReason: String?
 }
 
 public final class CheckpointRecorder {
@@ -508,6 +567,8 @@ public final class CheckpointRecorder {
     private var isolatedMode: Bool = false
     private var isolatedFromHash: String?
     private var perturbOverride: String??
+    private var perturbMode: String?
+    private var notIsolatedByName: [String: String] = [:]
     private var ignoreByName: [String: [String]] = [:]
     private var recordCount: Int = 0
     private var entryChecked: Int = 0
@@ -532,6 +593,8 @@ public final class CheckpointRecorder {
         recordCount = 0
         entryChecked = 0
         entryDisagreements = []
+        perturbMode = nil
+        notIsolatedByName = [:]
         lastId = nil
     }
 
@@ -628,13 +691,31 @@ public final class CheckpointRecorder {
         return parsePerturbSpec(ProcessInfo.processInfo.environment["CHECKPOINTS_PERTURB"])
     }
 
-    private func _recordCheckpoint<T>(_ name: String, _ value: T, error: String?) -> T {
+    private func _recordCheckpoint<T>(
+        _ name: String,
+        _ value: T,
+        error: String?,
+        isolated: Bool?,
+        isolatedReason: String?
+    ) -> T {
         precondition(currentId != nil, "checkpoint() called before begin(id)")
         let occ = (currentCallCounts[name] ?? 0) + 1
         currentCallCounts[name] = occ
 
+        let unisolated = (isolated == false)
+        let isoReason = isolatedReason ?? "not isolated"
+        if unisolated && notIsolatedByName[name] == nil {
+            notIsolatedByName[name] = isoReason
+        }
+
         if let err = error {
-            currentEvents.append(CheckpointEvent(name: name, value: .null, error: err))
+            currentEvents.append(CheckpointEvent(
+                name: name,
+                value: .null,
+                error: err,
+                isolated: unisolated ? false : nil,
+                isolatedReason: unisolated ? isoReason : nil
+            ))
             return value
         }
 
@@ -655,25 +736,48 @@ public final class CheckpointRecorder {
                 if canonicalJSON(liveSerialized) != canonicalJSON(cleanSerialized) {
                     recorded = liveSerialized
                     returned = live
+                    if perturbMode != "recorded" {
+                        perturbMode = "live"
+                    }
                 } else {
                     recorded = perturbSerialized(cleanSerialized)
+                    perturbMode = "recorded"
                 }
             } else {
                 recorded = perturbSerialized(cleanSerialized)
+                perturbMode = "recorded"
             }
         }
-        currentEvents.append(CheckpointEvent(name: name, value: recorded, error: nil))
+        currentEvents.append(CheckpointEvent(
+            name: name,
+            value: recorded,
+            error: nil,
+            isolated: unisolated ? false : nil,
+            isolatedReason: unisolated ? isoReason : nil
+        ))
         return returned
     }
 
     @discardableResult
-    public func checkpoint<T>(_ name: String, _ value: T, error: String? = nil) -> T {
-        return _recordCheckpoint(name, value, error: error)
+    public func checkpoint<T>(
+        _ name: String,
+        _ value: T,
+        error: String? = nil,
+        isolated: Bool? = nil,
+        isolatedReason: String? = nil
+    ) -> T {
+        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason)
     }
 
     @discardableResult
-    public func checkpoint(_ name: String, _ value: Any?, error: String? = nil) -> Any? {
-        return _recordCheckpoint(name, value, error: error)
+    public func checkpoint(
+        _ name: String,
+        _ value: Any?,
+        error: String? = nil,
+        isolated: Bool? = nil,
+        isolatedReason: String? = nil
+    ) -> Any? {
+        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason)
     }
 
     private func numberCheckpoints(_ events: [CheckpointEvent]) -> [CheckpointEvent] {
@@ -683,12 +787,21 @@ public final class CheckpointRecorder {
         }
         var seen: [String: Int] = [:]
         return events.map { ev in
+            let finalName: String
             if (totals[ev.name] ?? 0) > 1 {
                 let n = (seen[ev.name] ?? 0) + 1
                 seen[ev.name] = n
-                return CheckpointEvent(name: "\(ev.name)#\(n)", value: ev.value, error: ev.error)
+                finalName = "\(ev.name)#\(n)"
+            } else {
+                finalName = ev.name
             }
-            return ev
+            return CheckpointEvent(
+                name: finalName,
+                value: ev.value,
+                error: ev.error,
+                isolated: ev.isolated,
+                isolatedReason: ev.isolatedReason
+            )
         }
     }
 
@@ -714,6 +827,13 @@ public final class CheckpointRecorder {
             if let isoSha = isolatedFromHash {
                 meta["isolated_from_sha"] = .string(isoSha)
             }
+            let skipped = notIsolatedByName.keys.sorted(by: compareCodePoints).map { k in
+                JSONValue.object([
+                    "name": .string(k),
+                    "reason": .string(notIsolatedByName[k]!),
+                ])
+            }
+            meta["not_isolated"] = .array(skipped)
             if entryChecked > 0 {
                 meta["entry_check"] = .object([
                     "checked": .int(Int64(entryChecked)),
@@ -726,6 +846,9 @@ public final class CheckpointRecorder {
                 "disagreements": .array(entryDisagreements.map { .string($0) }),
             ])
         }
+        if let pm = perturbMode {
+            meta["perturb_mode"] = .string(pm)
+        }
         let text = prettyJSON(.object(meta)) + "\n"
         try Data(text.utf8).write(to: URL(fileURLWithPath: "\(target).meta.json"), options: .atomic)
     }
@@ -736,12 +859,19 @@ public final class CheckpointRecorder {
             fatalError("end() called before begin(id)")
         }
         let numbered = numberCheckpoints(currentEvents)
-        let cps = numbered.map { ev in
-            JSONValue.object([
+        let cps = numbered.map { ev -> JSONValue in
+            var obj: [String: JSONValue] = [
                 "error": ev.error.map { .string($0) } ?? .null,
                 "name": .string(ev.name),
                 "value": ev.value,
-            ])
+            ]
+            if ev.isolated == false {
+                obj["isolated"] = .bool(false)
+                if let r = ev.isolatedReason {
+                    obj["isolated_reason"] = .string(r)
+                }
+            }
+            return .object(obj)
         }
         let record = JSONValue.object([
             "checkpoints": .array(cps),
