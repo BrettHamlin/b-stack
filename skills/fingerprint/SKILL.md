@@ -50,7 +50,7 @@ AI never assigns the key itself, because its labels vary from run to run.
 - **One group can hide two bugs:** after the fix, the group shrinks instead of vanishing; the leftovers become their own group.
 - **Two groups can be one bug:** both vanish after one fix; some wasted work, nothing broken.
 
-The sweep reruns after every fix, so grouping mistakes correct themselves. Start coarse; split a group only when a fix leaves leftovers. When you read a key as holding more than one cause, check each input against each cause's trigger before handing it out, and give the worker the ids you couldn't place.
+The sweep reruns after every fix, so grouping mistakes correct themselves. Start coarse; split a group only when a fix leaves leftovers. When you read a key as holding more than one cause, check each input against each cause's trigger before handing it out, give each cause its own brief (one example with both outcomes, and its rule's location), and give the worker the ids you couldn't place.
 
 ## 5. Reading the next sweep
 
@@ -127,14 +127,14 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 
 - Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
 - Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
-- Every `decision: "accept"` must check every affected input by script and include `checked_inputs` (>= the total count of its keys in `fingerprint.json`) and `unexplained_ids` (list, may be empty). If `unexplained_ids` is non-empty, place those ids in their own group (`{"name": ..., "keys": [], "ids": [...], "brief": ...}`).
+- Every `decision: "accept"` must show by script, on every affected input, that the stated cause explains the whole difference: apply only the change the cause predicts to the old output and compare the full result with the new output, so a second difference in the same field can't hide behind the first. Include `checked_inputs` (>= the total count of its keys in `fingerprint.json`) and `unexplained_ids` (list, may be empty). If `unexplained_ids` is non-empty, place those ids in their own group (`{"name": ..., "keys": [], "ids": [...], "brief": ...}`).
 - Do not hand back until `audit.py` passes.
 
 ### The hand-back
 
-Take every number from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
+Take every number and every "matches" claim from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
 
-- **Masking & isolated sweep:** for each group, name the later groups it can hide, and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated).
+- **Masking & isolated sweep:** for each group, name the later groups it can hide, and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated, and any input whose old value couldn't reach the new side exactly, such as a number the new language rounds when it parses; leave those out of isolated counts). Say which inputs never reach the later stages (the old code rejects them first), so the later stages' clean results only cover the rest.
 - **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json`.
 - **Directed probes & not covered:** note which bugs came from directed input-handling batches, what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger found by reading examples rather than by a tag. A case probed by hand outside an audited sweep is listed as probed, not covered.
 

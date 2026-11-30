@@ -180,7 +180,7 @@ Reuse the verified `checkpoints.json` and `old.jsonl` from the normal sweep (no 
 
 ### Directed input-handling probes
 
-After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch: for each rule, include inputs that trigger it plus controls on each side of the trigger. Run it through the same chain (verify, capture, join, fingerprint, `groups.json`, `audit.py`) in its own run folder. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
+After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Run it through the same chain (verify, capture, join, fingerprint, `groups.json`, `audit.py`) in its own run folder. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
 
 ## 4. Join and inner-loop check (`join.py`)
 
