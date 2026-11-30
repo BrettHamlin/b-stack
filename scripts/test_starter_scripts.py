@@ -3674,6 +3674,27 @@ class CheckpointsTests(unittest.TestCase):
         py_ser = cp_common.serialize({'obj': {'\U0001f600': 1, '\ufffd': 2}, 'set': {'\U0001f600', '\ufffd'}, 'map': {'\U0001f600': 1, '\ufffd': 2}})
         self.assertEqual(cp_common.canonical_json(u_val), cp_common.canonical_json(py_ser))
 
+    def test_record_ts_replaces_an_old_capture_instead_of_appending(self) -> None:
+        bun = pinned_node()
+        out_path = self.root / 'ts_rerun.jsonl'
+        out_path.write_text('{"id": "stale", "checkpoints": []}\n', encoding='utf-8')
+        driver = self.root / 'rerun_driver.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+
+            setOutput({json.dumps(str(out_path))});
+            for (const id of ["a", "b"]) {{
+              begin(id);
+              checkpoint("s", 1);
+              end();
+            }}
+        '''), encoding='utf-8')
+        for _ in range(2):
+            proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        ids = [json.loads(l)['id'] for l in out_path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(ids, ['a', 'b'])
+
     def test_record_ts_applies_the_contract_ignore_like_python(self) -> None:
         bun = pinned_node()
         contract = self.root / 'c.json'

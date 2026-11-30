@@ -41,7 +41,7 @@ AI then works on the few dozen groups:
 - names the pattern,
 - merges groups the key split wrongly (for example, 1 hour early and 1 hour late on daylight-saving dates are probably one bug),
 - spots triggers the tags missed, and
-- writes each worker's brief: the stage and field, the shortest example's id with both values, the trigger (checked against that example), and the file and function in the old code where the rule lives (for a bad-input failure, both where the input is decoded and where it's rejected). Say what differs, not how to fix it; the worker reads the rule and verifies the fix.
+- writes each worker's brief: the stage and field, the shortest example's id with the exact old and new values, the trigger (checked by a script against every member of the group, single-key groups included, and against passing inputs; report `checked=N, misses=M` per group and per sweep, normal, isolated and directed, loading each group's member ids from its fingerprint output rather than assigning members by the trigger itself), and the file and function in the old code where the rule lives (for a bad-input failure, both where the input is decoded and where it's rejected). Say what differs, not how to fix it; the worker reads the rule and verifies the fix.
 
 AI never assigns the key itself, because its labels vary from run to run.
 
@@ -134,9 +134,9 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 
 Take every number and every "matches" claim from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
 
-- **Masking & isolated sweep:** for each group, name the later groups it can hide, and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated, and any input whose old value couldn't reach the new side exactly, such as a number the new language rounds when it parses; leave those out of isolated counts). Say which inputs never reach the later stages (the old code rejects them first), so the later stages' clean results only cover the rest.
+- **Masking & isolated sweep:** for each group, name the later groups it can hide, with a count per pair from the isolated sweep (of the inputs that first fail on A, how many also fail on B), and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated, and any input whose old value couldn't reach the new side exactly, such as a number the new language rounds when it parses; leave those out of isolated counts). Say which inputs never reach the later stages (the old code rejects them first), so the later stages' clean results only cover the rest.
 - **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json` (for Python old sides) or from the old language's coverage tool (for non-Python old sides; see [checkpoints](../checkpoints/SKILL.md)).
-- **Directed probes & not covered:** note which bugs came from directed input-handling batches, what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger found by reading examples rather than by a tag. A case probed by hand outside an audited sweep is listed as probed, not covered.
+- **Directed probes & not covered:** note which bugs came from directed input-handling batches, what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger found by reading examples rather than by a tag. A case probed by hand outside an audited sweep is listed as probed, not covered. Don't set a difference aside as out of scope unless the task or contract says so; quote where it does, and say whether the difference reaches the program's output. When a crash stops a batch, give how many inputs the original run answered out of the total.
 
 Later runs, with history:
 
