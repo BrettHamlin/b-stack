@@ -7,6 +7,15 @@ description: Group large batches of differential-test, port, replay, or migratio
 
 When a large batch of checks fails against an answer key (porting a library or system to a new language, differential tests, production traffic replay, or migration checks), sort the failures into bugs before anyone fixes them. A fingerprint is a short key describing what went wrong without the details of one input, so one bug produces the same key wherever it hits. Group failures by key and send one worker per group, not per failure.
 
+## Before the first sweep: derive the signal from the old code
+
+Before running the first sweep, derive the checkpoints and feature tags from the old code:
+
+- **Checkpoints:** take the stage boundaries and each stage's returned fields from the old code's structure.
+- **Tags:** list the old code's branch conditions (each `if` or `match` on input data, such as leap year, daylight-saving transition, or remote zip). Each condition becomes a feature tag the generator must attach to matching inputs and a feature the generator must be able to produce.
+- **Confirm with coverage:** run coverage on the old code during a sweep. Any branch never reached is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
+- **What this cannot find:** differences introduced by the new language or its libraries (rounding, date libraries, regex engines) have no branch in the old code; they show up only as failure clusters in the AI-reads-the-groups step. Coverage and branch lists also cannot know which inputs matter most to the business; a person decides that.
+
 ## 1. The goal
 
 One bug should give one fingerprint, even though every input and output differs.
@@ -67,12 +76,23 @@ AI reads the four groups and merges the two daylight-saving keys (`-3000` on `ds
 2. **Leap-day 1-day shift** (`+80000`, 64 failures, shortest `dt-108`).
 3. **UTC suffix formatting** (`+00:00` vs `Z`, 51 failures, shortest `dt-003`).
 
+## 7. Grouping-health warnings
+
+When run with previous sweeps, `fingerprint.py` reports warnings when the grouping itself needs adjustment:
+
+- **STUCK** (key present in N consecutive runs, default 3): the key is probably too coarse or the attempted fix is wrong. Inspect the failing examples; either split the key on a finer field or revisit the fix.
+- **SPLIT** (key count dropped since the previous run without reaching 0): the leftovers are probably a second bug hidden under the same key. Split the key or inspect the remaining shortest example as a new bug.
+- **MERGE** (two or more keys went to 0 in the same run): they were probably one bug that the key split apart. Merge them in the grouping rules if the pattern recurs. Judging whether a proposed merge is right stays with a reviewer from another model family or a person.
+- **TOO FINE** (more than 50 keys each with count 1 or 2): the key probably still holds input-specific detail (an unbucketed number, raw text, or id). Coarsen or bucket the leaking field.
+
 ## Running the script
 
 ```sh
 python3 <this skill's folder>/fingerprint.py sweep.jsonl
 python3 <this skill's folder>/fingerprint.py sweep.jsonl --json > run1.json
 python3 <this skill's folder>/fingerprint.py sweep2.jsonl --since run1.json
+python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since run1.json --since run2.json
+python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since history.json
 ```
 
 Input is JSONL on stdin or from a file path. Each line has:
@@ -89,4 +109,4 @@ Key format: `stage | field | kind | detail`.
 - `format-only` fires when raw values differ but match after simple normalisation: ISO UTC suffix (`+00:00` or `-00:00` to `Z`), whitespace normalisation (CRLF to LF, trim, collapse spaces and tabs), or numeric format equivalence (`"1.50"` vs `"1.5"`, `"42"` vs `42`).
 - Number `detail` uses an exact power-of-10 ratio (`x10`, `x100`, `x0.01`, ...) or sign flip (`x-1`) when exact, otherwise the signed gap bucketed to its leading digit (`+0.01`, `-3000`).
 - String `detail` uses the first-differing offset bucket (`0-15`, `16-63`, `64-255`, `256+`) and the bucketed length gap (`len=0`, `len+1`, `len-10`).
-- `--since previous.json` marks each group `SEEN` or `NEW` and counts how many of a `NEW` group's ids came from a failing group last run (`masking`) versus passing last run (`regression`).
+- `--since FILE` may be passed one or more times in chronological order. Each file is either a single `--json` run object (`{...}`) or a history file containing a JSON array of previous `--json` run objects in chronological order (`[run1, run2, ...]`). `NEW`/`SEEN` and masking/regression compare against the most recent previous run; `STUCK`, `SPLIT`, `MERGE`, and `TOO FINE` use the full history (`--stuck-runs N`, default 3; `--too-fine N`, default 50).

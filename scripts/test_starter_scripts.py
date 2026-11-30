@@ -2709,6 +2709,104 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn('fingerprint.py:', bad.stderr)
 
+    def test_stuck_warning_after_three_consecutive_runs(self) -> None:
+        fail_a = {'id': 'a1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 2, 'error': None}]}
+        fail_b = {'id': 'b1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 100, 'error': None}]}
+        pass_b = {'id': 'b1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]}
+
+        r1 = self.run_json([fail_a, fail_b])
+        r1_path = self.root / 'r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # Run 2: fail_a has streak 2 (< 3, not stuck); fail_b vanishes.
+        r2 = self.run_json([fail_a, pass_b], '--since', str(r1_path))
+        self.assertEqual([w['type'] for w in r2['warnings']], [])
+        r2_path = self.root / 'r2.json'
+        r2_path.write_text(json.dumps(r2), encoding='utf-8')
+
+        # Run 3: fail_a has streak 3 (STUCK); fail_b reappears (streak 1, not stuck).
+        r3_multi = self.run_json([fail_a, fail_b], '--since', str(r1_path), '--since', str(r2_path))
+        stuck = [w for w in r3_multi['warnings'] if w['type'] == 'STUCK']
+        self.assertEqual(len(stuck), 1)
+        self.assertEqual(stuck[0]['key'], 's | - | changed | +1')
+        self.assertEqual(stuck[0]['runs'], 3)
+
+        # Same history passed as a single JSON array file gives identical warnings and text line.
+        hist_path = self.root / 'history.json'
+        hist_path.write_text(json.dumps([r1, r2]), encoding='utf-8')
+        r3_hist = self.run_json([fail_a, fail_b], '--since', str(hist_path))
+        self.assertEqual(r3_hist['warnings'], r3_multi['warnings'])
+        table = self.run_fp([fail_a, fail_b], '--since', str(hist_path))
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('WARNING STUCK: s | - | changed | +1 present in 3 consecutive runs', table.stdout)
+
+    def test_split_warning_when_count_drops_above_zero(self) -> None:
+        make_fail = lambda idx: {'id': f'f{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': 11, 'error': None}]}
+        make_same = lambda idx: {'id': f'g{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 5, 'actual': 500, 'error': None}]}
+        r1 = self.run_json([make_fail(1), make_fail(2), make_fail(3), make_same(1), make_same(2)])
+        r1_path = self.root / 'split_r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # +1 drops from 3 to 1 (SPLIT); x100 stays at 2 (no SPLIT).
+        r2 = self.run_json([make_fail(1), make_same(1), make_same(2)], '--since', str(r1_path))
+        splits = [w for w in r2['warnings'] if w['type'] == 'SPLIT']
+        self.assertEqual(len(splits), 1)
+        self.assertEqual(splits[0]['key'], 's | - | changed | +1')
+        self.assertEqual((splits[0]['previous_count'], splits[0]['current_count']), (3, 1))
+        table = self.run_fp([make_fail(1), make_same(1), make_same(2)], '--since', str(r1_path))
+        self.assertIn('WARNING SPLIT: s | - | changed | +1 dropped from 3 to 1', table.stdout)
+
+    def test_merge_warning_when_two_keys_vanish_together(self) -> None:
+        f_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 6400, 'error': None}]}
+        f_late = {'id': 'd2', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 13600, 'error': None}]}
+        p_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 10000, 'error': None}]}
+        p_late = {'id': 'd2', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 10000, 'error': None}]}
+
+        r1 = self.run_json([f_early, f_late])
+        r1_path = self.root / 'merge_r1.json'
+        r1_path.write_text(json.dumps(r1), encoding='utf-8')
+
+        # Only 1 key vanishes -> no MERGE warning.
+        one_gone = self.run_json([p_early, f_late], '--since', str(r1_path))
+        self.assertEqual([w for w in one_gone['warnings'] if w['type'] == 'MERGE'], [])
+
+        # Both keys vanish together (0 groups left) -> MERGE warning in JSON and text output.
+        both_gone = self.run_json([p_early, p_late], '--since', str(r1_path))
+        merges = [w for w in both_gone['warnings'] if w['type'] == 'MERGE']
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(merges[0]['keys'], ['convert | - | changed | +3000', 'convert | - | changed | -3000'])
+        table = self.run_fp([p_early, p_late], '--since', str(r1_path))
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn('WARNING MERGE: 2 keys went to 0 together', table.stdout)
+
+    def test_too_fine_warning_above_fifty_small_groups(self) -> None:
+        def make_distinct(n: int, per_key: int = 1) -> list[dict]:
+            rows = []
+            for i in range(n):
+                for j in range(per_key):
+                    rows.append({
+                        'id': f'k{i}-{j}',
+                        'tags': [],
+                        'stages': [{'name': 's', 'expected': {f'f{i}': 1}, 'actual': {f'f{i}': 2}, 'error': None}],
+                    })
+            return rows
+
+        # Exactly 50 keys with count 1 -> no TOO FINE warning.
+        at_limit = self.run_json(make_distinct(50, per_key=1))
+        self.assertEqual([w for w in at_limit['warnings'] if w['type'] == 'TOO FINE'], [])
+
+        # 51 keys each with count 3 -> no TOO FINE warning (only count 1 or 2 counts).
+        large_groups = self.run_json(make_distinct(51, per_key=3))
+        self.assertEqual([w for w in large_groups['warnings'] if w['type'] == 'TOO FINE'], [])
+
+        # 51 keys with count 1 or 2 -> TOO FINE warning fires in JSON and text output.
+        over_limit = self.run_json(make_distinct(51, per_key=1))
+        too_fine = [w for w in over_limit['warnings'] if w['type'] == 'TOO FINE']
+        self.assertEqual(len(too_fine), 1)
+        self.assertEqual((too_fine[0]['count'], too_fine[0]['threshold']), (51, 50))
+        table = self.run_fp(make_distinct(51, per_key=1))
+        self.assertIn('WARNING TOO FINE: 51 keys have count 1 or 2 (limit 50)', table.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -28,6 +28,16 @@ Details:
   error        error type before ':' or normalised first line
   other        JSON type name or transition (e.g. string->number, true->false)
 
+History and grouping-health checks:
+  Pass --since FILE one or more times in chronological order. Each FILE is
+  either a single --json run output ({...}) or a history file containing a JSON
+  array of previous --json run outputs in chronological order ([run1, run2, ...]).
+  Warnings emitted:
+    STUCK      key present in N consecutive runs (default 3, --stuck-runs)
+    SPLIT      key count dropped since the previous run without reaching 0
+    MERGE      two or more keys went to 0 in the same run
+    TOO FINE   more than N keys (default 50, --too-fine) have count 1 or 2
+
 Exit 0 on success, 2 on usage or input error.
 """
 from __future__ import annotations
@@ -48,6 +58,8 @@ SPACE_RE = re.compile(r'[ \t]+')
 RATIO_EXPONENTS = (-6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6)
 MAX_TAGS_PER_GROUP = 3
 MIN_TAG_DELTA = 0.05
+DEFAULT_STUCK_RUNS = 3
+DEFAULT_TOO_FINE_LIMIT = 50
 
 
 class FingerprintError(Exception):
@@ -283,7 +295,113 @@ def parse_jsonl(lines: list[str]) -> list[dict[str, Any]]:
     return records
 
 
-def summarize(records: list[dict[str, Any]], since: dict[str, Any] | None = None) -> dict[str, Any]:
+def validate_run(run: Any, source: str) -> dict[str, Any]:
+    if not isinstance(run, dict) or not isinstance(run.get('groups'), list):
+        raise FingerprintError(f'--since {source}: must be JSON produced by fingerprint.py --json (or a JSON array of runs)')
+    return run
+
+
+def load_history(paths: list[str]) -> list[dict[str, Any]]:
+    history: list[dict[str, Any]] = []
+    for raw_path in paths:
+        try:
+            data = json.loads(Path(raw_path).read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise FingerprintError(f'cannot read --since {raw_path}: {exc}') from exc
+        if isinstance(data, list):
+            for idx, item in enumerate(data):
+                history.append(validate_run(item, f'{raw_path}[{idx}]'))
+        else:
+            history.append(validate_run(data, raw_path))
+    return history
+
+
+def run_key_counts(run: dict[str, Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for group in run.get('groups', []):
+        if isinstance(group, dict) and isinstance(group.get('key'), str):
+            count = group.get('count')
+            if not isinstance(count, int):
+                count = len(group.get('ids', []))
+            counts[group['key']] = count
+    return counts
+
+
+def compute_warnings(
+    groups_out: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    stuck_runs: int = DEFAULT_STUCK_RUNS,
+    too_fine_limit: int = DEFAULT_TOO_FINE_LIMIT,
+) -> list[dict[str, Any]]:
+    warnings: list[dict[str, Any]] = []
+    current_counts = {g['key']: g['count'] for g in groups_out}
+    history_counts = [run_key_counts(run) for run in history]
+
+    if history_counts:
+        all_counts = [*history_counts, current_counts]
+        for key in sorted(current_counts):
+            streak = 0
+            for counts in reversed(all_counts):
+                if counts.get(key, 0) > 0:
+                    streak += 1
+                else:
+                    break
+            if streak >= stuck_runs:
+                warnings.append({
+                    'type': 'STUCK',
+                    'key': key,
+                    'runs': streak,
+                    'message': f'STUCK: {key} present in {streak} consecutive runs (key may be too coarse or fix is wrong)',
+                })
+
+        prev_counts = history_counts[-1]
+        for key in sorted(current_counts):
+            prev_count = prev_counts.get(key, 0)
+            cur_count = current_counts[key]
+            if 0 < cur_count < prev_count:
+                warnings.append({
+                    'type': 'SPLIT',
+                    'key': key,
+                    'previous_count': prev_count,
+                    'current_count': cur_count,
+                    'message': (
+                        f'SPLIT: {key} dropped from {prev_count} to {cur_count} '
+                        '(leftovers may be a second bug; consider splitting)'
+                    ),
+                })
+
+        vanished = sorted(k for k, cnt in prev_counts.items() if cnt > 0 and current_counts.get(k, 0) == 0)
+        if len(vanished) >= 2:
+            warnings.append({
+                'type': 'MERGE',
+                'keys': vanished,
+                'message': (
+                    f'MERGE: {len(vanished)} keys went to 0 together ({", ".join(vanished)}); '
+                    'they were probably one bug'
+                ),
+            })
+
+    small_count = sum(1 for g in groups_out if g['count'] <= 2)
+    if small_count > too_fine_limit:
+        warnings.append({
+            'type': 'TOO FINE',
+            'count': small_count,
+            'threshold': too_fine_limit,
+            'message': (
+                f'TOO FINE: {small_count} keys have count 1 or 2 (limit {too_fine_limit}); '
+                'key likely still holds input-specific detail'
+            ),
+        })
+
+    return warnings
+
+
+def summarize(
+    records: list[dict[str, Any]],
+    history: list[dict[str, Any]] | None = None,
+    stuck_runs: int = DEFAULT_STUCK_RUNS,
+    too_fine_limit: int = DEFAULT_TOO_FINE_LIMIT,
+) -> dict[str, Any]:
     pass_ids: list[str] = []
     pass_tag_counts: Counter[str] = Counter()
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -300,19 +418,20 @@ def summarize(records: list[dict[str, Any]], since: dict[str, Any] | None = None
     pass_ids.sort()
     total_passes = len(pass_ids)
 
+    runs = history or []
+    prev_run = runs[-1] if runs else None
     prev_keys: set[str] = set()
     prev_fail_ids: set[str] = set()
     prev_pass_ids: set[str] = set()
-    if since is not None:
-        if not isinstance(since, dict) or not isinstance(since.get('groups'), list):
-            raise FingerprintError('--since file must be JSON produced by fingerprint.py --json')
-        for prev_group in since['groups']:
+    if prev_run is not None:
+        validate_run(prev_run, 'previous')
+        for prev_group in prev_run['groups']:
             if isinstance(prev_group, dict) and isinstance(prev_group.get('key'), str):
                 prev_keys.add(prev_group['key'])
                 for pid in prev_group.get('ids', []):
                     if isinstance(pid, str):
                         prev_fail_ids.add(pid)
-        for pid in since.get('pass_ids', []):
+        for pid in prev_run.get('pass_ids', []):
             if isinstance(pid, str):
                 prev_pass_ids.add(pid)
 
@@ -347,7 +466,7 @@ def summarize(records: list[dict[str, Any]], since: dict[str, Any] | None = None
             'ids': ids,
             'tags': top_tags,
         }
-        if since is not None:
+        if prev_run is not None:
             if key in prev_keys:
                 entry['status'] = 'SEEN'
             else:
@@ -362,12 +481,15 @@ def summarize(records: list[dict[str, Any]], since: dict[str, Any] | None = None
                 }
         groups_out.append(entry)
 
+    warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit)
+
     return {
         'total': len(records),
         'passes': total_passes,
         'failures': len(records) - total_passes,
         'pass_ids': pass_ids,
         'groups': groups_out,
+        'warnings': warnings,
     }
 
 
@@ -380,40 +502,40 @@ def format_table(result: dict[str, Any], has_since: bool) -> str:
         f'Total: {result["total"]}  Passes: {result["passes"]}  '
         f'Failures: {result["failures"]}  Groups: {len(result["groups"])}'
     )
-    if not result['groups']:
-        return header_line + '\n'
-
-    columns = ['count', 'key', 'shortest', 'tags']
-    if has_since:
-        columns.insert(0, 'status')
-
-    rows: list[list[str]] = []
-    for group in result['groups']:
-        tags_text = ', '.join(
-            f'{t["tag"]} ({format_pct(t["fail_rate"])} vs {format_pct(t["pass_rate"])})'
-            for t in group['tags']
-        ) or '-'
-        row = [str(group['count']), group['key'], group['shortest_id'], tags_text]
+    lines = [header_line]
+    if result['groups']:
+        columns = ['count', 'key', 'shortest', 'tags']
         if has_since:
-            if group['status'] == 'SEEN':
-                status_text = 'SEEN'
-            else:
-                info = group['since']
-                parts = [f'masking: {info["from_failing"]}', f'regression: {info["from_passing"]}']
-                if info['unknown']:
-                    parts.append(f'new: {info["unknown"]}')
-                status_text = f'NEW ({", ".join(parts)})'
-            row.insert(0, status_text)
-        rows.append(row)
+            columns.insert(0, 'status')
 
-    widths = [max(len(col), *(len(row[i]) for row in rows)) for i, col in enumerate(columns)]
-    lines = [
-        header_line,
-        '  '.join(col.ljust(widths[i]) for i, col in enumerate(columns)).rstrip(),
-        '  '.join('-' * widths[i] for i in range(len(columns))).rstrip(),
-    ]
-    for row in rows:
-        lines.append('  '.join(row[i].ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+        rows: list[list[str]] = []
+        for group in result['groups']:
+            tags_text = ', '.join(
+                f'{t["tag"]} ({format_pct(t["fail_rate"])} vs {format_pct(t["pass_rate"])})'
+                for t in group['tags']
+            ) or '-'
+            row = [str(group['count']), group['key'], group['shortest_id'], tags_text]
+            if has_since:
+                if group['status'] == 'SEEN':
+                    status_text = 'SEEN'
+                else:
+                    info = group['since']
+                    parts = [f'masking: {info["from_failing"]}', f'regression: {info["from_passing"]}']
+                    if info['unknown']:
+                        parts.append(f'new: {info["unknown"]}')
+                    status_text = f'NEW ({", ".join(parts)})'
+                row.insert(0, status_text)
+            rows.append(row)
+
+        widths = [max(len(col), *(len(row[i]) for row in rows)) for i, col in enumerate(columns)]
+        lines.append('  '.join(col.ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+        lines.append('  '.join('-' * widths[i] for i in range(len(columns))).rstrip())
+        for row in rows:
+            lines.append('  '.join(row[i].ljust(widths[i]) for i, col in enumerate(columns)).rstrip())
+
+    for warning in result.get('warnings', []):
+        lines.append(f'WARNING {warning["message"]}')
+
     return '\n'.join(lines) + '\n'
 
 
@@ -422,10 +544,34 @@ def main(argv: list[str] | None = None) -> int:
         description='Group differential-test failures into deterministic bug fingerprints.')
     parser.add_argument('input', nargs='?', help='JSONL file path (default: stdin)')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of a table')
-    parser.add_argument('--since', metavar='FILE', help='Previous --json output to classify NEW vs SEEN groups')
+    parser.add_argument(
+        '--since',
+        action='append',
+        metavar='FILE',
+        help='Previous --json run output or JSON array history file (repeatable in chronological order)',
+    )
+    parser.add_argument(
+        '--stuck-runs',
+        type=int,
+        default=DEFAULT_STUCK_RUNS,
+        metavar='N',
+        help=f'Consecutive runs before a key triggers STUCK (default: {DEFAULT_STUCK_RUNS})',
+    )
+    parser.add_argument(
+        '--too-fine',
+        type=int,
+        default=DEFAULT_TOO_FINE_LIMIT,
+        metavar='N',
+        help=f'Max count-1/2 keys before TOO FINE warning (default: {DEFAULT_TOO_FINE_LIMIT})',
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.stuck_runs < 2:
+            raise FingerprintError('--stuck-runs must be at least 2')
+        if args.too_fine < 1:
+            raise FingerprintError('--too-fine must be at least 1')
+
         if args.input and args.input != '-':
             try:
                 raw_lines = Path(args.input).read_text(encoding='utf-8').splitlines()
@@ -434,15 +580,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raw_lines = sys.stdin.read().splitlines()
 
-        since_data = None
-        if args.since:
-            try:
-                since_data = json.loads(Path(args.since).read_text(encoding='utf-8'))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise FingerprintError(f'cannot read --since {args.since}: {exc}') from exc
-
+        history = load_history(args.since) if args.since else []
         records = parse_jsonl(raw_lines)
-        result = summarize(records, since=since_data)
+        result = summarize(
+            records,
+            history=history,
+            stuck_runs=args.stuck_runs,
+            too_fine_limit=args.too_fine,
+        )
     except FingerprintError as exc:
         print(f'fingerprint.py: {exc}', file=sys.stderr)
         return 2
@@ -450,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.as_json:
         print(json.dumps(result, indent=2))
     else:
-        print(format_table(result, has_since=args.since is not None), end='')
+        print(format_table(result, has_since=bool(history)), end='')
     return 0
 
 
