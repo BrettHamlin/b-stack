@@ -16,12 +16,18 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
+import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
+VERIFY_SCRIPT = HERE / 'verify.py'
+sys.path.insert(0, str(HERE))
 from common import (  # noqa: E402
     CheckpointsError,
     contract_sha,
@@ -32,6 +38,19 @@ from common import (  # noqa: E402
 )
 
 AUDITED_WARNING_TYPES = frozenset({'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'})
+_FP_MOD: Any = None
+
+
+def _load_fingerprint_module() -> Any:
+    global _FP_MOD
+    if _FP_MOD is None:
+        spec = importlib.util.spec_from_file_location('_audit_fingerprint', str(FP_SCRIPT))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f'cannot load {FP_SCRIPT}')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _FP_MOD = mod
+    return _FP_MOD
 
 
 def _read_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -89,6 +108,118 @@ def _check_coverage(m_data: dict[str, Any]) -> tuple[str | None, str]:
     return None, f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
 
 
+def _recheck_verify(
+    contract_path: Path,
+    stamp_data: dict[str, Any] | None,
+    stamp_sha: str | None,
+    *,
+    no_recheck: bool,
+    cache: dict[tuple[str, str], tuple[str, str]],
+) -> tuple[str, str]:
+    if no_recheck:
+        return 'FAIL', 'SKIPPED (--no-recheck passed; a full PASS requires rerunning verify.py)'
+    if stamp_data is None or stamp_sha is None:
+        return 'FAIL', 'cannot rerun verify.py without a valid verify stamp'
+    cache_key = (str(contract_path.resolve()), stamp_sha)
+    if cache_key in cache:
+        return cache[cache_key]
+
+    inputs_raw = stamp_data.get('inputs_path')
+    paths_raw = stamp_data.get('paths')
+    if not isinstance(inputs_raw, str) or not inputs_raw.strip():
+        res = ('FAIL', 'verify stamp missing "inputs_path"; rerun verify.py')
+        cache[cache_key] = res
+        return res
+    inputs_p = Path(inputs_raw)
+    if not inputs_p.is_file():
+        res = ('FAIL', f'cannot rerun verify.py: inputs file missing ({inputs_p})')
+        cache[cache_key] = res
+        return res
+    if sha256_file(inputs_p) != stamp_data.get('inputs_sha'):
+        res = ('FAIL', f'cannot rerun verify.py: inputs file {inputs_p} changed since stamp was written')
+        cache[cache_key] = res
+        return res
+    if not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
+        res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py')
+        cache[cache_key] = res
+        return res
+    for p in paths_raw:
+        if not Path(p).exists():
+            res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})')
+            cache[cache_key] = res
+            return res
+
+    cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path), str(inputs_p), '--json', '--no-write']
+    for p in paths_raw:
+        cmd.extend(['--path', p])
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode == 2:
+        err = proc.stderr.strip() or proc.stdout.strip() or 'exit 2'
+        res = ('FAIL', f'verify.py rerun failed: {err}')
+        cache[cache_key] = res
+        return res
+    try:
+        rerun = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        res = ('FAIL', f'verify.py rerun returned invalid JSON: {exc}')
+        cache[cache_key] = res
+        return res
+
+    rerun_result = 'pass' if rerun.get('ok') else 'fail'
+    rerun_cps = [{'name': c['name'], 'status': c['status']} for c in rerun.get('checkpoints', [])]
+    if rerun_result != stamp_data.get('result') or rerun_cps != stamp_data.get('checkpoints'):
+        res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})')
+    elif rerun_result != 'pass':
+        res = ('FAIL', 'verify.py rerun did not pass')
+    else:
+        res = ('PASS', f'verify.py rerun matched stamp ({len(rerun_cps)} checkpoint(s) OK)')
+    cache[cache_key] = res
+    return res
+
+
+def _recheck_fingerprint(joined_path: Path, join_meta_path: Path, fp_data: dict[str, Any]) -> str | None:
+    """Recompute fingerprint.py on joined_path with the recorded flags and compare against fp_data."""
+    prov = fp_data.get('provenance')
+    if not isinstance(prov, dict):
+        return 'fingerprint JSON missing "provenance" (run fingerprint.py with --provenance)'
+    since_raw = prov.get('since', [])
+    stuck_runs = prov.get('stuck_runs')
+    too_fine = prov.get('too_fine')
+    if not isinstance(since_raw, list) or not all(isinstance(p, str) for p in since_raw):
+        return 'fingerprint provenance has invalid "since" list'
+    fp_mod = _load_fingerprint_module()
+    if stuck_runs is None:
+        stuck_runs = fp_mod.DEFAULT_STUCK_RUNS
+    if too_fine is None:
+        too_fine = fp_mod.DEFAULT_TOO_FINE_LIMIT
+    if not _is_int(stuck_runs) or not _is_int(too_fine):
+        return 'fingerprint provenance has invalid stuck_runs or too_fine'
+    try:
+        raw_bytes = joined_path.read_bytes()
+        prov_bytes = join_meta_path.read_bytes()
+        history = fp_mod.load_history(since_raw) if since_raw else []
+        records = fp_mod.parse_jsonl(raw_bytes.decode('utf-8').split('\n'))
+        recomputed = fp_mod.summarize(
+            records,
+            history=history,
+            stuck_runs=stuck_runs,
+            too_fine_limit=too_fine,
+        )
+    except Exception as exc:
+        return f'cannot rerun fingerprint.py on {joined_path.name}: {exc}'
+
+    recomputed['provenance'] = {
+        'input_sha': hashlib.sha256(raw_bytes).hexdigest(),
+        'join_meta_sha': hashlib.sha256(prov_bytes).hexdigest(),
+        'since': [str(Path(p).resolve()) for p in since_raw],
+        'stuck_runs': stuck_runs,
+        'too_fine': too_fine,
+    }
+    if recomputed != fp_data:
+        return f'fingerprint.json does not match a fresh fingerprint.py run on {joined_path.name} (edited or stale)'
+    return None
+
+
 def audit_run(
     *,
     contract_path: Path,
@@ -99,9 +230,12 @@ def audit_run(
     fingerprint_path: Path,
     groups_path: Path,
     main_paths: dict[str, Path] | None = None,
+    no_recheck: bool = False,
+    _verify_cache: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
     saw_isolated = False
+    verify_cache = _verify_cache if _verify_cache is not None else {}
 
     def add(name: str, status: str, detail: str) -> None:
         checks.append({'name': name, 'status': status, 'detail': detail})
@@ -142,7 +276,13 @@ def audit_run(
         elif bad_cps:
             add('verify_stamp', 'FAIL', f'non-OK checkpoints in stamp: {", ".join(bad_cps)}')
         else:
-            add('verify_stamp', 'PASS', f'pass for contract {c_sha[:12] if c_sha else "?"} ({stamp_data.get("inputs_count", "?")} sample inputs)')
+            add('verify_stamp', 'PASS', f'pass for contract {c_sha[:12] if c_sha else "?"} ({stamp_data.get("inputs_count", "?")} inputs)')
+
+    # 2b. Rerun verify.py to prove the stamp was not hand-written
+    recheck_status, recheck_detail = _recheck_verify(
+        contract_path, stamp_data, stamp_sha, no_recheck=no_recheck, cache=verify_cache,
+    )
+    add('verify_recheck', recheck_status, recheck_detail)
 
     # 3 & 4. Old and new captures
     cap_metas: dict[str, dict[str, Any] | None] = {}
@@ -171,6 +311,8 @@ def audit_run(
             add(check_name, 'FAIL', f'{side} contract_sha {str(m_data.get("contract_sha"))[:12]} != contract {c_sha[:12]}')
         elif stamp_sha is not None and m_data.get('verify_stamp_sha') is not None and m_data.get('verify_stamp_sha') != stamp_sha:
             add(check_name, 'FAIL', f'{side} verify_stamp_sha does not match current verify stamp')
+        elif not isinstance(m_data.get('output_sha'), str) or m_data.get('output_sha') != cap_shas[side]:
+            add(check_name, 'FAIL', f'{side} capture bytes do not match sidecar output_sha (file swapped or edited)')
         elif entry_err is not None:
             add(check_name, 'FAIL', entry_err)
         elif cov_err is not None:
@@ -190,7 +332,7 @@ def audit_run(
         if main_paths is None:
             add('isolated', 'FAIL', 'isolated-stage sweep: pass --main DIR, the normal sweep of the same inputs, so its entry check is audited')
         else:
-            main_result = audit_run(**main_paths)
+            main_result = audit_run(**main_paths, no_recheck=no_recheck, _verify_cache=verify_cache)
             main_new, _ = _read_json(meta_path(main_paths['new_path']))
             new_meta = cap_metas.get('new') or {}
             if not main_result['ok']:
@@ -253,8 +395,14 @@ def audit_run(
             add('fingerprint', 'FAIL', f'fingerprint input_sha {str(prov.get("input_sha"))[:12]} != {joined_path.name} {joined_sha[:12]}')
         elif join_meta_sha is not None and prov.get('join_meta_sha') != join_meta_sha:
             add('fingerprint', 'FAIL', f'fingerprint join_meta_sha {str(prov.get("join_meta_sha"))[:12]} != {join_meta_path.name} {join_meta_sha[:12]}')
+        elif joined_sha is not None and join_meta_sha is not None:
+            recheck_err = _recheck_fingerprint(joined_path, join_meta_path, fp_data)
+            if recheck_err is not None:
+                add('fingerprint', 'FAIL', recheck_err)
+            else:
+                add('fingerprint', 'PASS', f'provenance and rerun match {joined_path.name} ({joined_sha[:12]})')
         else:
-            add('fingerprint', 'PASS', f'provenance matches {joined_path.name} ({joined_sha[:12] if joined_sha else "?"})')
+            add('fingerprint', 'FAIL', f'cannot verify fingerprint.json without {joined_path.name} and {join_meta_path.name}')
 
     # 8 & 9. groups.json coverage and warning decisions
     grp_data, grp_err = _read_json(groups_path)
@@ -401,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--fingerprint', help='Path to fingerprint --json output')
     parser.add_argument('--groups', help='Path to groups.json')
     parser.add_argument('--main', metavar='DIR', help='For an isolated-stage sweep: the normal sweep run dir of the same inputs')
+    parser.add_argument('--no-recheck', action='store_true', dest='no_recheck',
+                        help='Skip rerunning verify.py (marks verify_recheck as FAIL/SKIPPED)')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of lines')
     args = parser.parse_args(argv)
 
@@ -444,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
             'fingerprint_path': Path(args.main) / 'fingerprint.json',
             'groups_path': Path(args.main) / 'groups.json',
         },
+        no_recheck=args.no_recheck,
     )
 
     if args.as_json:

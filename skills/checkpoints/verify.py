@@ -234,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--path', action='append', default=[], metavar='DIR',
                         help='Directory to prepend to sys.path (repeatable)')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of a table')
+    parser.add_argument('--no-write', action='store_true', dest='no_write',
+                        help='Do not write or overwrite the .verified.json stamp file')
     args = parser.parse_args(argv)
 
     try:
@@ -245,14 +247,17 @@ def main(argv: list[str] | None = None) -> int:
         result = verify_contract(contract, inputs)
         stamp = {
             'contract_sha': c_sha,
+            'inputs_path': str(Path(args.inputs).resolve()),
             'inputs_sha': in_sha,
             'inputs_count': len(inputs),
+            'paths': [str(Path(p).resolve()) for p in args.path],
             'result': 'pass' if result['ok'] else 'fail',
             'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
             'tool_version': TOOL_VERSION,
         }
-        stamp_file = verify_stamp_path(args.contract)
-        stamp_file.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        if not args.no_write:
+            stamp_file = verify_stamp_path(args.contract)
+            stamp_file.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     except (CheckpointsError, OSError) as exc:
         print(f'verify.py: {exc}', file=sys.stderr)
         return 2

@@ -128,7 +128,7 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 - Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
 - Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
 - Every `decision: "accept"` must show by script, on every affected input, that the stated cause explains the whole difference: apply only the change the cause predicts to the old output and compare the full result with the new output, so a second difference in the same field can't hide behind the first. Include `checked_inputs` (>= the total count of its keys in `fingerprint.json`) and `unexplained_ids` (list, may be empty). If `unexplained_ids` is non-empty, place those ids in their own group (`{"name": ..., "keys": [], "ids": [...], "brief": ...}`).
-- Do not hand back until `audit.py` passes.
+- Do not hand back until `audit.py` passes (`audit.py` reruns both `verify.py` and `fingerprint.py`, so an edited `fingerprint.json` or hand-written verify stamp cannot pass).
 
 ### The hand-back
 

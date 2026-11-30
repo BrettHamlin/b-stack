@@ -22,6 +22,7 @@ export interface CaptureMeta {
   entry_check?: EntryCheck;
   inputs_sha: string | null;
   isolated?: boolean;
+  output_sha: string | null;
   records: number;
   tool: "record.ts";
   verify_stamp_sha: string | null;
@@ -169,9 +170,11 @@ export function setInputs(path: string): string {
 
 function writeMeta(target: string): void {
   if (contractHash === null) return;
+  const outSha = fs.existsSync(target) ? sha256Bytes(fs.readFileSync(target)) : null;
   const meta: CaptureMeta = {
     contract_sha: contractHash,
     inputs_sha: inputsHash,
+    output_sha: outSha,
     records: recordCount,
     tool: "record.ts",
     verify_stamp_sha: verifyStampHash,

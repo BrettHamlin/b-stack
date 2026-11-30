@@ -40,6 +40,7 @@ from common import (  # noqa: E402
     number_checkpoints,
     resolve_dotted,
     serialize,
+    sha256_bytes,
     sha256_file,
     verify_stamp_path,
 )
@@ -447,12 +448,14 @@ def main(argv: list[str] | None = None) -> int:
     payload = ('\n'.join(lines) + '\n') if lines else ''
     if args.out:
         try:
-            Path(args.out).write_text(payload, encoding='utf-8')
+            out_bytes = payload.encode('utf-8')
+            Path(args.out).write_bytes(out_bytes)
             meta: dict[str, Any] = {
                 'tool': 'capture_py',
                 'contract_sha': c_sha,
                 'verify_stamp_sha': stamp_sha,
                 'inputs_sha': in_sha,
+                'output_sha': sha256_bytes(out_bytes),
                 'records': len(records),
                 'entry_check': {
                     'checked': len(records),

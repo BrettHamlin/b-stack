@@ -828,7 +828,7 @@ def main(argv: list[str] | None = None) -> int:
             raw_bytes = raw_text.encode('utf-8')
             raw_lines = raw_text.split('\n')
 
-        provenance: dict[str, str] | None = None
+        provenance: dict[str, Any] | None = None
         if args.provenance:
             try:
                 prov_bytes = Path(args.provenance).read_bytes()
@@ -838,6 +838,9 @@ def main(argv: list[str] | None = None) -> int:
             provenance = {
                 'input_sha': hashlib.sha256(raw_bytes).hexdigest(),
                 'join_meta_sha': hashlib.sha256(prov_bytes).hexdigest(),
+                'since': [str(Path(p).resolve()) for p in (args.since or [])],
+                'stuck_runs': args.stuck_runs,
+                'too_fine': args.too_fine,
             }
 
         history = load_history(args.since) if args.since else []

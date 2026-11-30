@@ -358,6 +358,15 @@ def _load_capture_meta(capture_path: str | Path, label: str) -> dict[str, Any]:
         raise CheckpointsError(f'invalid {label} capture sidecar {mpath}: {exc}') from exc
     if not isinstance(data, dict) or not isinstance(data.get('contract_sha'), str) or not data['contract_sha']:
         raise CheckpointsError(f'{label} capture sidecar {mpath}: missing string "contract_sha"')
+    expected_out_sha = data.get('output_sha')
+    if not isinstance(expected_out_sha, str) or not expected_out_sha:
+        raise CheckpointsError(f'{label} capture sidecar {mpath}: missing string "output_sha"')
+    actual_out_sha = sha256_file(capture_path)
+    if actual_out_sha != expected_out_sha:
+        raise CheckpointsError(
+            f'{label} capture {capture_path} ({actual_out_sha[:12]}) does not match sidecar '
+            f'output_sha ({expected_out_sha[:12]}); file was swapped or edited after capture'
+        )
     return data
 
 
