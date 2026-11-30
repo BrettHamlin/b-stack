@@ -3916,6 +3916,11 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(meta['contract_sha'], py_sha)
         self.assertEqual(meta['records'], 1)
 
+    def test_planted_bug_selftest_passes(self) -> None:
+        for seed in ('2', '3'):
+            proc = self.run_tool('selftest.py', seed)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
