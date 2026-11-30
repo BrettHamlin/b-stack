@@ -340,7 +340,11 @@ def generate_valid(
             return rng.randint(lo_i, hi_i)
         if lo > hi:
             lo, hi = hi, lo
-        return round(rng.uniform(float(lo), float(hi)), 4)
+        t = rng.random()
+        val = float(lo) * (1.0 - t) + float(hi) * t
+        if not math.isfinite(val):
+            return 0.0
+        return round(val, 4) if abs(val) < 1e12 else val
 
     if tag == 'str':
         st = shape.get('string', {'min_len': 1, 'max_len': 8, 'samples': [], 'is_enum': False})
@@ -387,3 +391,48 @@ def generate_valid(
         return out
 
     return None
+
+
+def matches_shape(value: Any, shape: dict[str, Any]) -> bool:
+    """Return True if `value` conforms to the inferred type/key/length structure of `shape`."""
+    types = shape.get('types', {})
+    if not types:
+        return True
+    tag = _type_tag(value)
+    if tag == 'int':
+        if 'int' not in types and 'float' not in types:
+            return False
+    elif tag == 'float':
+        if not math.isfinite(value):
+            return False
+        if 'float' not in types:
+            return False
+        if shape.get('number', {}).get('int_only'):
+            return False
+    elif tag not in types:
+        return False
+
+    if tag == 'list':
+        arr = shape.get('list', {})
+        if len(value) < int(arr.get('min_len', 0)):
+            return False
+        item_shape = arr.get('item')
+        if item_shape:
+            return all(matches_shape(el, item_shape) for el in value)
+        return True
+
+    if tag == 'dict':
+        keys_spec = shape.get('dict', {}).get('keys', {})
+        for k, entry in keys_spec.items():
+            if k not in value:
+                if not entry.get('optional', False):
+                    return False
+            else:
+                if not matches_shape(value[k], entry['shape']):
+                    return False
+        for k in value:
+            if k not in keys_spec:
+                return False
+        return True
+
+    return True

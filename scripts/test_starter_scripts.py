@@ -5572,6 +5572,275 @@ class TestCheckpointGenerator(unittest.TestCase):
             self.assertNotIn('Traceback', proc.stderr)
             self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
 
+    def test_s1_valid_tier_never_emits_non_finite_floats(self) -> None:
+        import math as _math
+        from checkpoints.generator.generate import generate_inputs
+        contract = {'entry': 'nonexistent.entry', 'input': 'req', 'checkpoints': []}
+        records, _ = generate_inputs(
+            contract, [{'n': 1.25}], count=3000, seed=1, tier='valid', no_coverage=True,
+        )
+        for rec in records:
+            n = rec['req']['n']
+            if isinstance(n, float):
+                self.assertTrue(_math.isfinite(n), f'non-finite float in valid tier: {rec}')
+
+    def test_s2_malformed_tier_fill_violates_inferred_shape(self) -> None:
+        from checkpoints.generator.generate import generate_inputs
+        from checkpoints.generator.shape import infer_shape, matches_shape
+        contract = {'entry': 'nonexistent.entry', 'input': 'req', 'checkpoints': []}
+        samples = [{'n': 3}]
+        shape = infer_shape(samples)
+        records, stats = generate_inputs(
+            contract, samples, count=1000, seed=1, tier='malformed', no_coverage=True,
+        )
+        control_ids = set(stats.get('control_ids', []))
+        self.assertTrue(control_ids, 'malformed tier must keep labeled controls')
+        non_controls = [r for r in records if r['id'] not in control_ids]
+        self.assertTrue(non_controls)
+        matching = [r for r in non_controls if matches_shape(r['req'], shape)]
+        self.assertEqual(matching, [], f'{len(matching)}/{len(non_controls)} malformed rows still matched shape')
+
+    def test_s3_coverage_cmd_rejects_bad_exit0_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry', 'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'n': 3}}) + '\n', encoding='utf-8')
+            cases = [
+                ('nothing', 'pass'),
+                ('invalid_json', 'open(sys.argv[2], "w").write("{not json")'),
+                ('wrong_shape', 'open(sys.argv[2], "w").write(\'{"a": 1}\')'),
+            ]
+            for label, body in cases:
+                script = tdp / f'cov_{label}.py'
+                script.write_text(f'import sys\n{body}\n', encoding='utf-8')
+                proc = subprocess.run(
+                    [sys.executable, str(self.gen_cli), str(contract_path),
+                     '--samples', str(samples_path), '--tier', 'valid',
+                     '--coverage-cmd', f'{sys.executable} {script} {{input}} {{out}}',
+                     '-n', '10'],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 2, f'{label}: {proc.stdout}\n{proc.stderr}')
+                self.assertNotIn('Traceback', proc.stderr, label)
+                self.assertEqual(len(proc.stderr.strip().splitlines()), 1, f'{label}: {proc.stderr}')
+
+    def test_s4_audit_handback_survives_u2028_echo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_dir = tdp / 'old_src'
+            new_dir = tdp / 'new_src'
+            old_dir.mkdir()
+            new_dir.mkdir()
+            code = (
+                'def stage_a(req):\n'
+                '    return {"echo": req["text"], "n": len(req["text"])}\n'
+                'def stage_b(doc):\n'
+                '    return doc["echo"] + "!"\n'
+                'def run(req):\n'
+                '    return stage_b(stage_a(req))\n'
+            )
+            (old_dir / 'echo_app.py').write_text(code, encoding='utf-8')
+            (new_dir / 'echo_app.py').write_text(code, encoding='utf-8')
+            contract = {
+                'entry': 'echo_app.run',
+                'input': 'req',
+                'checkpoints': [
+                    {'name': 'stage_a', 'target': 'echo_app.stage_a', 'why': 'echoes text'},
+                    {'name': 'stage_b', 'target': 'echo_app.stage_b', 'why': 'formats output'},
+                ],
+            }
+            work = tdp / 'work'
+            cap_py = self.cp_dir / 'capture_py.py'
+            ver_py = self.cp_dir / 'verify.py'
+            join_py = self.cp_dir / 'join.py'
+            audit_py = self.cp_dir / 'audit.py'
+            fp_py = self.skills_dir / 'fingerprint' / 'fingerprint.py'
+
+            def build_folder(sub: str, rows: list[dict], *, iso_from: Path | None = None) -> None:
+                d = work / sub
+                d.mkdir(parents=True, exist_ok=True)
+                cp = d / 'checkpoints.json'
+                cp.write_text(json.dumps(contract, indent=2), encoding='utf-8')
+                inp = d / 'inputs.jsonl'
+                inp.write_text(
+                    '\n'.join(
+                        json.dumps(r, ensure_ascii=False).replace('\u2028', '\\u2028')
+                        for r in rows
+                    ) + '\n',
+                    encoding='utf-8',
+                )
+                for cmd in (
+                    [sys.executable, str(ver_py), str(cp), str(inp), '--path', str(old_dir)],
+                    [sys.executable, str(cap_py), str(cp), str(inp), '--path', str(old_dir), '-o', str(d / 'old.jsonl')],
+                ):
+                    p = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                new_cmd = [sys.executable, str(cap_py), str(cp), str(inp), '--path', str(new_dir), '--no-coverage', '-o', str(d / 'new.jsonl')]
+                if iso_from is not None:
+                    new_cmd.extend(['--isolated-from', str(iso_from)])
+                p = subprocess.run(new_cmd, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                j_cmd = [sys.executable, str(join_py), str(d / 'old.jsonl'), str(d / 'new.jsonl'), '--contract', str(cp), '--inputs', str(inp), '-o', str(d / 'sweep.jsonl')]
+                if iso_from is not None:
+                    j_cmd.append('--split-stages')
+                p = subprocess.run(j_cmd, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                fp = subprocess.run(
+                    [sys.executable, str(fp_py), str(d / 'sweep.jsonl'), '--json', '--provenance', str(d / 'sweep.jsonl.meta.json')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(fp.returncode, 0, fp.stdout + fp.stderr)
+                (d / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+                (d / 'groups.json').write_text(json.dumps({'groups': [], 'warnings': []}), encoding='utf-8')
+
+            main_rows = [
+                {'id': 'r0', 'req': {'text': 'hello'}},
+                {'id': 'r1', 'req': {'text': 'a\u2028b'}},
+            ]
+            dir_rows = [
+                {'id': 'd0', 'req': {'text': 'ok'}},
+                {'id': 'd1', 'req': {'text': '\u2028edge\u2028'}},
+            ]
+            build_folder('run', main_rows)
+            build_folder('isolated', main_rows, iso_from=work / 'run' / 'old.jsonl')
+            build_folder('directed', dir_rows)
+            res = subprocess.run(
+                [sys.executable, str(audit_py), '--handback', str(work)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('AUDIT PASS', res.stdout)
+
+    def test_s5_python_tracer_distinguishes_match_arms(self) -> None:
+        import importlib
+        from checkpoints.generator.coverage_loop import OldTracer
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'match_mod.py').write_text(
+                'def classify(x):\n'
+                '    match x:\n'
+                '        case "a":\n'
+                '            return 1\n'
+                '        case "b":\n'
+                '            return 2\n'
+                '        case _:\n'
+                '            return 3\n',
+                encoding='utf-8',
+            )
+            sys.path.insert(0, td)
+            try:
+                mod = importlib.import_module('match_mod')
+                tracer = OldTracer(mod.classify, {'match_mod'})
+                t_a = tracer.run_one('a')
+                t_b = tracer.run_one('b')
+                t_c = tracer.run_one('c')
+                tags_a = {t for t in t_a.tags if t.startswith('br:classify:')}
+                tags_b = {t for t in t_b.tags if t.startswith('br:classify:')}
+                tags_c = {t for t in t_c.tags if t.startswith('br:classify:')}
+                self.assertEqual(len(tags_a | tags_b | tags_c), 3, (tags_a, tags_b, tags_c))
+                self.assertEqual(len({frozenset(tags_a), frozenset(tags_b), frozenset(tags_c)}), 3)
+                cov = tracer.summarize_coverage([t_a, t_b, t_c])
+                self.assertEqual((cov['branches_hit'], cov['branches_total']), (3, 3))
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop('match_mod', None)
+
+    def test_s6_python_tracer_err_tag_uses_raise_site_through_finally(self) -> None:
+        import importlib
+        from checkpoints.generator.coverage_loop import OldTracer
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'finally_mod.py').write_text(
+                'def run(x):\n'
+                '    cleaned = False\n'
+                '    try:\n'
+                '        if x < 0:\n'
+                '            raise ValueError("neg")\n'
+                '        return x\n'
+                '    finally:\n'
+                '        cleaned = True\n',
+                encoding='utf-8',
+            )
+            sys.path.insert(0, td)
+            try:
+                mod = importlib.import_module('finally_mod')
+                tracer = OldTracer(mod.run, {'finally_mod'})
+                tr = tracer.run_one(-1)
+                self.assertIn('err:ValueError@run:L5', tr.tags, tr.tags)
+                self.assertNotIn('err:ValueError@run:L8', tr.tags, tr.tags)
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop('finally_mod', None)
+
+    def test_s7_shrink_deletes_interior_char_beyond_32_chars(self) -> None:
+        from checkpoints.generator.shrink import shrink_input
+        prefix = 'a' * 18
+        suffix = 'b' * 17
+        failing = prefix + 'X' + suffix  # length 36, 'X' is irrelevant
+
+        def oracle(s: object) -> str | None:
+            if isinstance(s, str) and s.startswith(prefix) and s.endswith(suffix):
+                return 'k'
+            return None
+
+        res = shrink_input(failing, 'k', oracle, max_evals=150)
+        self.assertEqual(res.minimized, prefix + suffix)
+
+    def test_s8_shrink_persistent_worker_drains_large_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_dir = tdp / 'old_src'
+            old_dir.mkdir()
+            (old_dir / 'pkg.py').write_text(
+                'def step(req):\n'
+                '    return {"ok": 1 if req["n"] >= 10 else 0}\n'
+                'def run(req):\n'
+                '    return step(req)\n',
+                encoding='utf-8',
+            )
+            contract = tdp / 'checkpoints.json'
+            contract.write_text(json.dumps({
+                'entry': 'pkg.run', 'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'threshold'}],
+            }), encoding='utf-8')
+            worker = tdp / 'noisy_worker.py'
+            worker.write_text(
+                'import json, sys\n'
+                'for line in sys.stdin:\n'
+                '    row = json.loads(line)\n'
+                '    sys.stderr.write("E" * 131072 + "\\n")\n'
+                '    sys.stderr.flush()\n'
+                '    try:\n'
+                '        n = row["req"]["n"]\n'
+                '        cp = {"name": "step", "value": {"ok": 1 if n > 10 else 0}, "error": None}\n'
+                '    except Exception as exc:\n'
+                '        cp = {"name": "step", "value": None, "error": f"{type(exc).__name__}: {exc}"}\n'
+                '    out = {"id": row["id"], "checkpoints": [cp]}\n'
+                '    sys.stdout.write(json.dumps(out) + "\\n")\n'
+                '    sys.stdout.flush()\n',
+                encoding='utf-8',
+            )
+            failing_row = json.dumps({'id': 'w0', 'req': {'n': 10, 'extra': 'unused'}})
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', failing_row, '--contract', str(contract),
+                 '--path', str(old_dir),
+                 '--new-worker', f'{sys.executable} {worker}',
+                 '--max-evals', '30', '--json'],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res['minimized'], {'n': 10})
+
+    def test_s9_generate_edge_mutations_has_no_include_wrong_types_arg(self) -> None:
+        import inspect
+        from checkpoints.generator.mutate import generate_edge_mutations
+        self.assertNotIn('include_wrong_types', inspect.signature(generate_edge_mutations).parameters)
+
     def test_generate_cli_direct_invocation_and_package_import(self) -> None:
         # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.
         env_clean = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}

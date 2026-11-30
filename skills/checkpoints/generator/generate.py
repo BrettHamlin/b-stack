@@ -18,14 +18,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import random
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
+
+
+def _is_all_finite(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_is_all_finite(v) for v in value)
+    if isinstance(value, dict):
+        return all(_is_all_finite(v) for v in value.values())
+    return True
 
 
 def _ensure_import_paths() -> None:
@@ -126,7 +138,7 @@ def generate_inputs(
         grow_corpus,
     )
     from checkpoints.generator.mutate import generate_edge_mutations, mutate_random
-    from checkpoints.generator.shape import generate_valid, infer_shape
+    from checkpoints.generator.shape import generate_valid, infer_shape, matches_shape
 
     t_total = time.monotonic()
     rng = random.Random(seed)
@@ -192,6 +204,10 @@ def generate_inputs(
     def add_candidate(val: Any, tr: TraceResult | None, phase: str) -> bool:
         if len(chosen) >= count:
             return False
+        if tier == 'valid' and not _is_all_finite(val):
+            return False
+        if tier == 'malformed' and phase != 'control' and matches_shape(val, shape):
+            return False
         k = _dedupe_key(val)
         if k in seen_keys:
             return False
@@ -204,9 +220,9 @@ def generate_inputs(
     bases = _select_clean_bases(corpus, shape, rng, max_bases=max_bases)
 
     if tier == 'malformed':
-        # Keep clean bases as controls so verify.py can localize every checkpoint on this batch.
+        # Keep clean bases as explicit controls so verify.py can localize every checkpoint on this batch.
         for b in bases:
-            add_candidate(b, None, 'seed')
+            add_candidate(b, None, 'control')
     else:
         for entry in corpus:
             add_candidate(entry.value, entry.trace, entry.source)
@@ -276,7 +292,8 @@ def generate_inputs(
     t_tag = time.monotonic()
     records: list[dict[str, Any]] = []
     all_traces: list[TraceResult] = []
-    for idx, (val, tr, _phase) in enumerate(chosen):
+    control_ids: list[str] = []
+    for idx, (val, tr, phase) in enumerate(chosen):
         if tracer is not None:
             if tr is None:
                 tr = tracer.run_one(val)
@@ -284,8 +301,11 @@ def generate_inputs(
             tags = tr.tags
         else:
             tags = []
+        rec_id = f'{id_prefix}{idx:04d}'
+        if phase == 'control':
+            control_ids.append(rec_id)
         records.append({
-            'id': f'{id_prefix}{idx:04d}',
+            'id': rec_id,
             input_field: val,
             'tags': tags,
         })
@@ -298,6 +318,7 @@ def generate_inputs(
         'coverage_mode': coverage_mode,
         'coverage_fallback_reason': fallback_reason,
         'count': len(records),
+        'control_ids': control_ids,
         'seed': seed,
         'samples': len(samples),
         'phase_counts': phase_counts,
@@ -373,6 +394,7 @@ class _PersistentWorkerCapturer:
 
     def __init__(self, cmd: str, input_field: str) -> None:
         self.input_field = input_field
+        self._stderr_tail: list[str] = []
         self.proc = subprocess.Popen(
             shlex.split(cmd),
             stdin=subprocess.PIPE,
@@ -380,6 +402,23 @@ class _PersistentWorkerCapturer:
             stderr=subprocess.PIPE,
             text=True,
         )
+        # Drain stderr in a background daemon thread so verbose workers cannot deadlock on a full pipe.
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            while True:
+                chunk = self.proc.stderr.read(4096)
+                if not chunk:
+                    break
+                self._stderr_tail.append(chunk)
+                if len(self._stderr_tail) > 4:
+                    self._stderr_tail = self._stderr_tail[-4:]
+        except OSError:
+            pass
 
     def __call__(self, cand: Any) -> dict[str, Any]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -388,7 +427,8 @@ class _PersistentWorkerCapturer:
         self.proc.stdin.flush()
         resp = self.proc.stdout.readline()
         if not resp:
-            err = self.proc.stderr.read() if self.proc.stderr else ''
+            self._stderr_thread.join(timeout=1.0)
+            err = ''.join(self._stderr_tail)
             raise RuntimeError(f'worker exited unexpectedly: {err}')
         return json.loads(resp)
 
@@ -399,6 +439,7 @@ class _PersistentWorkerCapturer:
             except OSError:
                 pass
         self.proc.wait()
+        self._stderr_thread.join(timeout=1.0)
 
 
 def _main_shrink(argv: list[str]) -> int:
@@ -543,20 +584,24 @@ def _main_generate(argv: list[str]) -> int:
         print(f'generate.py: no records with field {input_field!r} in {args.samples}', file=sys.stderr)
         return 2
 
-    records, stats = generate_inputs(
-        contract,
-        samples,
-        count=args.count,
-        seed=args.seed,
-        tier=args.tier,
-        id_prefix=args.id_prefix,
-        hints=hints,
-        max_cov_evals=args.max_cov_evals,
-        max_stale=args.max_stale,
-        use_dictionary=not args.no_dictionary,
-        coverage_cmd=args.coverage_cmd,
-        no_coverage=args.no_coverage,
-    )
+    try:
+        records, stats = generate_inputs(
+            contract,
+            samples,
+            count=args.count,
+            seed=args.seed,
+            tier=args.tier,
+            id_prefix=args.id_prefix,
+            hints=hints,
+            max_cov_evals=args.max_cov_evals,
+            max_stale=args.max_stale,
+            use_dictionary=not args.no_dictionary,
+            coverage_cmd=args.coverage_cmd,
+            no_coverage=args.no_coverage,
+        )
+    except ValueError as exc:
+        print(f'generate.py: {exc}', file=sys.stderr)
+        return 2
 
     if stats['coverage_mode'] == 'none':
         reason = stats.get('coverage_fallback_reason') or 'no coverage adapter'

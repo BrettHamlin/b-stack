@@ -25,6 +25,10 @@ from ..common import resolve_dotted
 from .mutate import mutate_random
 
 
+class CoverageCommandError(ValueError):
+    """Raised when --coverage-cmd exits 0 but fails to write a valid JSON list of strings."""
+
+
 @dataclass
 class TraceResult:
     lines: frozenset[tuple[str, int]]
@@ -64,15 +68,16 @@ def _package_prefixes(contract: dict[str, Any]) -> set[str]:
 
 def _analyze_module_ast(
     path: Path,
-) -> tuple[set[int], dict[int, int], dict[int, str], list[str], list[int | float]]:
-    """Analyze a Python source file for executable lines, conditional lines, function names, and constants."""
+) -> tuple[set[int], dict[int, int], dict[int, set[int]], dict[int, str], list[str], list[int | float]]:
+    """Analyze a Python source file for executable lines, conditional lines, match cases, function names, and constants."""
     try:
         tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
     except (OSError, SyntaxError):
-        return set(), {}, {}, [], []
+        return set(), {}, {}, {}, [], []
 
     exec_lines: set[int] = set()
     cond_outcomes: dict[int, int] = {}
+    match_cases: dict[int, set[int]] = {}
     line_to_func: dict[int, str] = {}
 
     def walk_body(stmts: list[ast.stmt], fn_name: str, *, is_fn_body: bool = False) -> None:
@@ -92,6 +97,7 @@ def _analyze_module_ast(
                 walk_body(stmt.orelse, fn_name)
             elif hasattr(ast, 'Match') and isinstance(stmt, ast.Match):
                 cond_outcomes[stmt.lineno] = max(2, len(stmt.cases))
+                match_cases[stmt.lineno] = {case.body[0].lineno for case in stmt.cases if case.body}
                 for case in stmt.cases:
                     walk_body(case.body, fn_name)
             elif isinstance(stmt, ast.Try):
@@ -127,7 +133,7 @@ def _analyze_module_ast(
                 seen_n.add(v)
                 num_consts.append(v)
 
-    return exec_lines, cond_outcomes, line_to_func, str_consts, num_consts
+    return exec_lines, cond_outcomes, match_cases, line_to_func, str_consts, num_consts
 
 
 class OldTracer:
@@ -146,6 +152,7 @@ class OldTracer:
         self._pkg_files: dict[str, Path] = {}
         self._exec_lines: dict[str, set[int]] = {}
         self._cond_outcomes: dict[str, dict[int, int]] = {}
+        self._match_cases: dict[str, dict[int, set[int]]] = {}
         self._line_to_func: dict[str, dict[int, str]] = {}
         self.dictionary: dict[str, list[Any]] = {'strings': [], 'numbers': []}
         self._refresh_modules()
@@ -171,9 +178,10 @@ class OldTracer:
                 fkey = str(p)
                 if fkey not in self._pkg_files and p.is_file():
                     self._pkg_files[fkey] = p
-                    el, co, l2f, sc, nc = _analyze_module_ast(p)
+                    el, co, mc, l2f, sc, nc = _analyze_module_ast(p)
                     self._exec_lines[fkey] = el
                     self._cond_outcomes[fkey] = co
+                    self._match_cases[fkey] = mc
                     self._line_to_func[fkey] = l2f
                     for s in sc:
                         if s not in seen_s:
@@ -196,6 +204,7 @@ class OldTracer:
         hit_lines: set[tuple[str, int]] = set()
         hit_arcs: set[tuple[str, int, int]] = set()
         last_loc: list[tuple[str, int] | None] = [None]
+        exc_sites: dict[int, tuple[str, int]] = {}
 
         def trace_call(frame: Any, event: str, _arg: Any) -> Any:
             if event != 'call':
@@ -210,7 +219,7 @@ class OldTracer:
                 file_cache[raw_file] = fkey
             prev: list[int | None] = [None]
 
-            def trace_local(f: Any, ev: str, _a: Any) -> Any:
+            def trace_local(f: Any, ev: str, arg_ev: Any) -> Any:
                 if ev == 'line':
                     ln = f.f_lineno
                     hit_lines.add((fkey, ln))
@@ -218,6 +227,9 @@ class OldTracer:
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], ln))
                     prev[0] = ln
+                elif ev == 'exception':
+                    if isinstance(arg_ev, tuple) and len(arg_ev) >= 2 and arg_ev[1] is not None:
+                        exc_sites.setdefault(id(arg_ev[1]), (fkey, f.f_lineno))
                 elif ev == 'return':
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], -1))
@@ -227,13 +239,29 @@ class OldTracer:
 
         arg = copy.deepcopy(value)
         err: str | None = None
+        raised_exc_id: int | None = None
         sys.settrace(trace_call)
         try:
             self.entry_fn(arg)
         except Exception as exc:
             err = type(exc).__name__
+            raised_exc_id = id(exc)
         finally:
             sys.settrace(None)
+
+        # Normalize match-statement arcs to (match_line -> executed case body line) so each arm is distinct.
+        norm_arcs: set[tuple[str, int, int]] = set()
+        for fkey, src, dst in hit_arcs:
+            if src in self._match_cases.get(fkey, {}):
+                continue
+            norm_arcs.add((fkey, src, dst))
+        for fkey, m_map in self._match_cases.items():
+            for match_ln, case_lns in m_map.items():
+                if (fkey, match_ln) in hit_lines:
+                    for cln in case_lns:
+                        if (fkey, cln) in hit_lines:
+                            norm_arcs.add((fkey, match_ln, cln))
+        hit_arcs = norm_arcs
 
         cond_arcs: set[tuple[str, int, int]] = set()
         tags: set[str] = set()
@@ -242,8 +270,11 @@ class OldTracer:
                 cond_arcs.add((fkey, src, dst))
                 tags.add(self._format_branch_tag(fkey, src, dst))
         if err is not None:
-            if last_loc[0] is not None:
-                fkey, ln = last_loc[0]
+            site = exc_sites.get(raised_exc_id) if raised_exc_id is not None else None
+            if site is None:
+                site = last_loc[0]
+            if site is not None:
+                fkey, ln = site
                 fn = self._line_to_func.get(fkey, {}).get(ln, Path(fkey).stem)
                 tags.add(f'err:{err}@{fn}:L{ln}')
             else:
@@ -340,16 +371,29 @@ class CommandCoverageAdapter:
             proc = subprocess.run(parts, capture_output=True, text=True)
             err: str | None = None
             branches: list[str] = []
-            if out_path.is_file():
-                try:
-                    raw = json.loads(out_path.read_text(encoding='utf-8'))
-                    if isinstance(raw, list):
-                        branches = sorted({str(b) for b in raw if b})
-                except json.JSONDecodeError:
-                    err = 'CoverageJSONError'
             if proc.returncode != 0:
+                if out_path.is_file():
+                    try:
+                        raw = json.loads(out_path.read_text(encoding='utf-8'))
+                        if isinstance(raw, list) and all(isinstance(b, str) for b in raw):
+                            branches = sorted({b for b in raw if b})
+                    except json.JSONDecodeError:
+                        pass
                 err = f'Exit{proc.returncode}'
                 branches = sorted(set(branches) | {f'err:{err}'})
+            else:
+                if not out_path.is_file():
+                    raise CoverageCommandError(f'coverage-cmd exited 0 without writing {out_path.name}')
+                text = out_path.read_text(encoding='utf-8').strip()
+                if not text:
+                    raise CoverageCommandError('coverage-cmd exited 0 with empty output file')
+                try:
+                    raw = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise CoverageCommandError(f'coverage-cmd wrote invalid JSON: {exc}') from exc
+                if not isinstance(raw, list) or not all(isinstance(b, str) for b in raw):
+                    raise CoverageCommandError('coverage-cmd output must be a JSON list of strings')
+                branches = sorted({b for b in raw if b})
             return TraceResult(
                 lines=frozenset(),
                 arcs=frozenset(),

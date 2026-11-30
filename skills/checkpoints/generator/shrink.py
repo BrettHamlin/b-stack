@@ -1,7 +1,8 @@
-"""Fingerprint-key-preserving delta-debugging shrinker.
+"""Fingerprint-key-preserving delta-debugging shrinker (bounded reduction).
 
 Given a failing JSON input, its fingerprint key, and an oracle `fn(candidate) -> key | None`,
-reduces the input to a minimal input that still produces the exact same fingerprint key.
+performs a bounded reduction (up to `max_evals` oracle calls) to a smaller input that still
+produces the exact same fingerprint key.
 """
 from __future__ import annotations
 
@@ -142,9 +143,9 @@ def _string_shrink_candidates(val: str) -> list[str]:
             q = n // 4
             cands.append(val[:n - q])
             cands.append(val[q:])
-        if n <= 32:
-            for i in range(n):
-                cands.append(val[:i] + val[i + 1:])
+        # Try single-character interior/edge deletions for any length while eval budget remains.
+        for i in range(n):
+            cands.append(val[:i] + val[i + 1:])
         if n <= 16:
             for i, ch in enumerate(val):
                 rep = '0' if ch.isdigit() else 'a'

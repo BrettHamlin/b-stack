@@ -369,7 +369,6 @@ def generate_edge_mutations(
     shape: dict[str, Any] | None = None,
     *,
     tier: str = 'all',
-    include_wrong_types: bool | None = None,
 ) -> list[tuple[Any, str]]:
     """Generate systematic single-field edge mutations of `base` with boundary controls.
 
@@ -378,8 +377,6 @@ def generate_edge_mutations(
       - 'malformed': wrong types, missing required keys, extra keys, NaN/Infinity, non-dict roots.
       - 'all': both valid and malformed mutations.
     """
-    if include_wrong_types is not None:
-        tier = 'all' if include_wrong_types else 'valid'
     if tier not in ('valid', 'malformed', 'all'):
         raise ValueError(f'unknown tier {tier!r}; expected valid, malformed, or all')
 
@@ -521,6 +518,8 @@ def mutate_random(
                 val = current * 10
             else:
                 val = rng.randint(-10, 50)
+            if tier == 'valid' and isinstance(val, float) and not math.isfinite(val):
+                val = current
             return _set_at_path(base, path, val)
         if node_shape:
             return _set_at_path(base, path, generate_valid(node_shape, rng))
