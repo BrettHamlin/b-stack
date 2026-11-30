@@ -4590,6 +4590,48 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(set(reasons), {'s1', 's2'})
         self.assertIn('view or ignore', reasons['s2'])
 
+    def test_isolated_from_skips_an_argument_that_is_not_the_previous_output(self) -> None:
+        # A return capture swaps the first positional argument; for a method that is self, and for
+        # s2(cfg, d) it is cfg. Swapping either would break correct code on every input.
+        src = '''
+            def s1(x):
+                return {"v": x + 1}
+            def s2(cfg, d):
+                return {"out": d["v"] * cfg["k"]}
+            class P:
+                def s3(self, d):
+                    return {"z": d["out"] + 1}
+            def run(x):
+                return P().s3(s2({"k": 2}, s1(x)))
+        '''
+        pkg = self.write_pkg('iso_shape', {'sh/__init__.py': src})
+        inputs = self.write_jsonl('iso_shape_in.jsonl', [{'id': f'i{i}', 'x': i} for i in range(1, 4)])
+        contract = self.root / 'iso_shape.json'
+        contract.write_text(json.dumps({
+            'entry': 'sh.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'sh.s1', 'why': 'Adds one'},
+                {'name': 's2', 'target': 'sh.s2', 'why': 'Scales by config'},
+                {'name': 's3', 'target': 'sh.P.s3', 'why': 'Adds one more'},
+            ],
+        }), encoding='utf-8')
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(pkg)).returncode, 0)
+        old_cap = self.root / 'iso_shape_old.jsonl'
+        iso_cap = self.root / 'iso_shape_iso.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '-o', str(old_cap)).returncode, 0)
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg),
+                             '--isolated-from', str(old_cap), '-o', str(iso_cap))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        def stages(path: Path) -> list:
+            return [[(c['name'], c['value'], c['error']) for c in json.loads(l)['checkpoints']]
+                    for l in path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(stages(iso_cap), stages(old_cap))
+        reasons = {e['name']: e['reason'] for e in json.loads(Path(f'{iso_cap}.meta.json').read_text(encoding='utf-8'))['not_isolated']}
+        self.assertEqual(set(reasons), {'s1', 's2', 's3'})
+        self.assertIn('shape', reasons['s2'])
+        self.assertIn('shape', reasons['s3'])
+
     def test_join_refuses_duplicate_ids_and_record_ts_rerun_overwrites(self) -> None:
         rec = {'id': 'd1', 'checkpoints': [{'name': 's', 'value': 1, 'error': None}]}
         once = self.write_jsonl('dup_once.jsonl', [rec])

@@ -88,13 +88,13 @@ def _replace_input_arg(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     replacement: Any,
-) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+) -> tuple[tuple[Any, ...], dict[str, Any], Any] | None:
     if capture_spec == 'return':
         if args:
-            return (replacement, *args[1:]), kwargs
+            return (replacement, *args[1:]), kwargs, args[0]
         params = list(inspect.signature(fn).parameters.keys())
         if params and params[0] in kwargs:
-            return args, {**kwargs, params[0]: replacement}
+            return args, {**kwargs, params[0]: replacement}, kwargs[params[0]]
         return None
     arg_key = capture_spec[4:]
     if arg_key.isdigit():
@@ -102,21 +102,31 @@ def _replace_input_arg(
         if idx < len(args):
             new_args = list(args)
             new_args[idx] = replacement
-            return tuple(new_args), kwargs
+            return tuple(new_args), kwargs, args[idx]
         params = list(inspect.signature(fn).parameters.keys())
         if idx < len(params) and params[idx] in kwargs:
-            return args, {**kwargs, params[idx]: replacement}
+            return args, {**kwargs, params[idx]: replacement}, kwargs[params[idx]]
         return None
     if arg_key in kwargs:
-        return args, {**kwargs, arg_key: replacement}
+        return args, {**kwargs, arg_key: replacement}, kwargs[arg_key]
     params = list(inspect.signature(fn).parameters.keys())
     if arg_key in params:
         idx = params.index(arg_key)
         if idx < len(args):
             new_args = list(args)
             new_args[idx] = replacement
-            return tuple(new_args), kwargs
+            return tuple(new_args), kwargs, args[idx]
     return None
+
+
+def _same_shape(real: Any, recorded: Any) -> bool:
+    """True when the argument being replaced looks like the recorded value: same JSON type, same dict keys."""
+    if isinstance(real, dict) and isinstance(recorded, dict):
+        return set(real) == set(recorded)
+    if not isinstance(real, bool) and not isinstance(recorded, bool) and \
+            isinstance(real, (int, float)) and isinstance(recorded, (int, float)):
+        return True
+    return type(real) is type(recorded)
 
 
 def _find_old_checkpoint_pos(old_cps: list[dict[str, Any]], name: str, call_num: int) -> int | None:
@@ -348,8 +358,13 @@ def capture_records(
                             )
                             if replaced is None:
                                 iso_flag, iso_reason = False, 'target has no replaceable input argument'
+                            elif not _same_shape(serialize(replaced[2], max_depth=state.max_depth), prev_cp.get('value')):
+                                iso_flag, iso_reason = False, (
+                                    "the argument it would replace does not have the previous stage's shape "
+                                    '(self, or not the previous output: use capture "arg:NAME")'
+                                )
                             else:
-                                args, kwargs = replaced
+                                args, kwargs, _ = replaced
                                 iso_flag = True
                     if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
                         not_isolated_out.setdefault(name, iso_reason)
