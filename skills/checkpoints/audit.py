@@ -559,12 +559,8 @@ def _first_failure(res: dict[str, Any]) -> str:
     return 'audit failed'
 
 
-def _base_name(name: Any) -> str:
-    return str(name).split('#')[0]
-
-
 def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
-    """Stages after the first that an isolated capture did not feed: marked isolated: false by capture_py.py,
+    """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed: marked isolated: false by capture_py.py,
     or every later stage for record.ts, which does not record it."""
     out: set[str] = set()
     if not new_path.is_file():
@@ -575,7 +571,7 @@ def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
         cps = json.loads(line).get('checkpoints') or []
         for cp in cps[1:]:
             if tool != 'capture_py' or cp.get('isolated') is False:
-                out.add(_base_name(cp.get('name')))
+                out.add(str(cp.get('name')))
     return out
 
 
@@ -598,7 +594,7 @@ def _same_input_stages(run_dir: Path) -> set[str]:
         for i, (o, n) in enumerate(zip(old_cps, new_cps)):
             if o.get('name') != n.get('name'):
                 break
-            out.add(_base_name(o.get('name')))
+            out.add(str(o.get('name')))
             if canonical_json([o.get('value'), o.get('error')]) != canonical_json([n.get('value'), n.get('error')]):
                 break
     return out
