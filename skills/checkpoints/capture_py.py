@@ -16,6 +16,7 @@ Exit 0 on success, 2 on usage or input error.
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import functools
 import inspect
@@ -99,12 +100,121 @@ def _in_packages(mod_name: str, prefixes: set[str]) -> bool:
     return any(mod_name == p or mod_name.startswith(p + '.') for p in prefixes)
 
 
+def _analyze_source(path: Path) -> tuple[set[int], dict[int, int]]:
+    """Return (executable_lines_in_functions, {conditional_line: expected_branch_outcomes})."""
+    try:
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    except (OSError, SyntaxError):
+        return set(), {}
+
+    exec_lines: set[int] = set()
+    cond_outcomes: dict[int, int] = {}
+
+    def walk_body(stmts: list[ast.stmt], *, is_fn_body: bool = False) -> None:
+        for idx, stmt in enumerate(stmts):
+            if (is_fn_body and idx == 0 and isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
+                continue
+            exec_lines.add(stmt.lineno)
+            if isinstance(stmt, ast.If):
+                cond_outcomes[stmt.lineno] = 2
+                walk_body(stmt.body)
+                walk_body(stmt.orelse)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                cond_outcomes[stmt.lineno] = 2
+                walk_body(stmt.body)
+                walk_body(stmt.orelse)
+            elif hasattr(ast, 'Match') and isinstance(stmt, ast.Match):
+                cond_outcomes[stmt.lineno] = max(2, len(stmt.cases))
+                for case in stmt.cases:
+                    walk_body(case.body)
+            elif isinstance(stmt, ast.Try):
+                walk_body(stmt.body)
+                for handler in stmt.handlers:
+                    exec_lines.add(handler.lineno)
+                    walk_body(handler.body)
+                walk_body(stmt.orelse)
+                walk_body(stmt.finalbody)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                walk_body(stmt.body)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk_body(stmt.body, is_fn_body=True)
+            elif isinstance(stmt, ast.ClassDef):
+                walk_body(stmt.body)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            walk_body(node.body, is_fn_body=True)
+    return exec_lines, cond_outcomes
+
+
+def _format_cov_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(Path.cwd().resolve()))
+    except Exception:
+        return path.name
+
+
+def _summarize_coverage(
+    prefixes: set[str],
+    hit_lines: dict[str, set[int]],
+    branch_arcs: dict[str, set[tuple[int, int]]],
+) -> dict[str, Any]:
+    pkg_files: dict[str, Path] = {}
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not _in_packages(mod_name, prefixes):
+            continue
+        mod_file = getattr(mod, '__file__', None)
+        if isinstance(mod_file, str) and mod_file.endswith('.py'):
+            p = Path(mod_file).resolve()
+            if p.is_file():
+                pkg_files[str(p)] = p
+
+    lines_total = 0
+    lines_hit = 0
+    branches_total = 0
+    branches_hit = 0
+    uncovered: list[str] = []
+
+    for fkey in sorted(pkg_files):
+        fpath = pkg_files[fkey]
+        exec_lines, cond_outcomes = _analyze_source(fpath)
+        file_hits = hit_lines.get(fkey, set())
+        file_arcs = branch_arcs.get(fkey, set())
+
+        lines_total += len(exec_lines)
+        lines_hit += len(exec_lines & file_hits)
+
+        label = _format_cov_path(fpath)
+        uncov_set: set[int] = set(exec_lines - file_hits)
+
+        for cond_line, expected in sorted(cond_outcomes.items()):
+            branches_total += expected
+            targets = {dst for src, dst in file_arcs if src == cond_line and dst != cond_line}
+            observed = min(len(targets), expected)
+            branches_hit += observed
+            if observed < expected:
+                uncov_set.add(cond_line)
+
+        for lineno in sorted(uncov_set):
+            uncovered.append(f'{label}:{lineno}')
+
+    return {
+        'lines_hit': lines_hit,
+        'lines_total': lines_total,
+        'branches_hit': branches_hit,
+        'branches_total': branches_total,
+        'uncovered': uncovered,
+    }
+
+
 def capture_records(
     contract: dict[str, Any],
     inputs: list[dict[str, Any]],
     *,
     perturb: dict[str, Callable[[Any], Any]] | None = None,
     perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
+    coverage_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run contract['entry'] over inputs while recording all configured checkpoints."""
     entry_dotted = contract['entry']
@@ -201,6 +311,44 @@ def capture_records(
         # Re-fetch entry_fn in case entry itself was patched or is in a patched module.
         _, _, entry_fn = resolve_dotted(entry_dotted)
 
+        hit_lines: dict[str, set[int]] = {}
+        branch_arcs: dict[str, set[tuple[int, int]]] = {}
+        file_cache: dict[str, str] = {}
+
+        def _make_tracer() -> Callable[[Any, str, Any], Any]:
+            def trace_call(frame: Any, event: str, _arg: Any) -> Any:
+                if event != 'call':
+                    return None
+                mod_name = frame.f_globals.get('__name__', '')
+                if not isinstance(mod_name, str) or not _in_packages(mod_name, prefixes):
+                    return None
+                raw_file = frame.f_code.co_filename
+                fkey = file_cache.get(raw_file)
+                if fkey is None:
+                    fkey = str(Path(raw_file).resolve())
+                    file_cache[raw_file] = fkey
+                f_hits = hit_lines.setdefault(fkey, set())
+                f_arcs = branch_arcs.setdefault(fkey, set())
+                prev = [None]
+
+                def trace_local(f: Any, ev: str, _a: Any) -> Any:
+                    if ev == 'line':
+                        ln = f.f_lineno
+                        f_hits.add(ln)
+                        if prev[0] is not None:
+                            f_arcs.add((prev[0], ln))
+                        prev[0] = ln
+                    elif ev == 'return':
+                        if prev[0] is not None:
+                            f_arcs.add((prev[0], -1))
+                    return trace_local
+
+                return trace_local
+
+            return trace_call
+
+        tracer = _make_tracer() if coverage_out is not None else None
+
         results: list[dict[str, Any]] = []
         for idx, rec in enumerate(inputs, 1):
             if input_field not in rec:
@@ -208,6 +356,8 @@ def capture_records(
             state = _RunState(max_depth=max_depth, perturb=perturb, perturb_serialized=perturb_serialized)
             active_state[0] = state
             arg = copy.deepcopy(rec[input_field])
+            if tracer is not None:
+                sys.settrace(tracer)
             try:
                 entry_fn(arg)
             except Exception as exc:
@@ -215,12 +365,17 @@ def capture_records(
                     state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc)})
                     state.error_recorded = True
             finally:
+                if tracer is not None:
+                    sys.settrace(None)
                 active_state[0] = None
 
             results.append({
                 'id': rec['id'],
                 'checkpoints': number_checkpoints(state.events),
             })
+
+        if coverage_out is not None:
+            coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs))
         return results
     finally:
         for parent, attr_name, original in reversed(patches):
@@ -265,6 +420,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
     parser.add_argument('--unverified', action='store_true',
                         help='Allow capture without a passing verify stamp (for propose-time experiments only; fails audit.py)')
+    parser.add_argument('--no-coverage', action='store_true',
+                        help='Disable line/branch coverage tracing (fails audit.py for the old capture)')
     args = parser.parse_args(argv)
 
     try:
@@ -280,7 +437,8 @@ def main(argv: list[str] | None = None) -> int:
                 stamp_sha = sha256_file(stamp_file)
         in_sha = sha256_file(args.inputs)
         inputs = load_jsonl(args.inputs)
-        records = capture_records(contract, inputs)
+        cov_data: dict[str, Any] | None = None if args.no_coverage else {}
+        records = capture_records(contract, inputs, coverage_out=cov_data)
     except CheckpointsError as exc:
         print(f'capture_py.py: {exc}', file=sys.stderr)
         return 2
@@ -296,7 +454,13 @@ def main(argv: list[str] | None = None) -> int:
                 'verify_stamp_sha': stamp_sha,
                 'inputs_sha': in_sha,
                 'records': len(records),
+                'entry_check': {
+                    'checked': len(records),
+                    'disagreements': [],
+                },
             }
+            if cov_data is not None:
+                meta['coverage'] = cov_data
             if args.unverified:
                 meta['unverified'] = True
             meta_path(args.out).write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')

@@ -3948,7 +3948,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(cap_unv.returncode, 0, cap_unv.stderr)
         self.assertTrue(json.loads(Path(f'{old_cap}.meta.json').read_text(encoding='utf-8')).get('unverified'))
 
-        # 4. Fix why, verify on sample -> pass stamp, capture old & new on full inputs -> WARN (not FAIL) on capture_inputs.
+        # 4. Fix why, verify on sample first, then capture on full -> audit MUST FAIL capture_inputs.
         contract.write_text(json.dumps({
             'entry': 'p.run', 'input': 'x',
             'checkpoints': [
@@ -3956,8 +3956,8 @@ class CheckpointsTests(unittest.TestCase):
                 {'name': 's2', 'target': 'p.s2', 'why': 'Doubles'},
             ],
         }), encoding='utf-8')
-        v_ok = self.run_tool('verify.py', str(contract), str(sample), '--path', str(old_dir), '--json')
-        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        v_sample = self.run_tool('verify.py', str(contract), str(sample), '--path', str(old_dir), '--json')
+        self.assertEqual(v_sample.returncode, 0, v_sample.stdout + v_sample.stderr)
         self.assertEqual(json.loads(stamp_file.read_text(encoding='utf-8'))['result'], 'pass')
 
         new_cap = run_dir / 'new.jsonl'
@@ -3970,7 +3970,7 @@ class CheckpointsTests(unittest.TestCase):
         no_meta = self.write_jsonl('no_meta.jsonl', [])
         self.assertEqual(self.run_tool('join.py', str(old_cap), str(no_meta)).returncode, 2)
 
-        # 6. Full valid chain -> audit.py passes (with WARN for sample vs full capture inputs).
+        # 6. Join + fingerprint + groups.json, check sample-vs-full verify FAILS capture_inputs.
         sweep = run_dir / 'sweep.jsonl'
         self.assertEqual(self.run_tool('join.py', str(old_cap), str(new_cap), '--contract', str(contract), '-o', str(sweep)).returncode, 0)
         fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
@@ -3980,33 +3980,67 @@ class CheckpointsTests(unittest.TestCase):
         fp_path.write_text(fp.stdout, encoding='utf-8')
         fp_data = json.loads(fp.stdout)
         keys = [g['key'] for g in fp_data['groups']]
+        key_counts = {g['key']: g['count'] for g in fp_data['groups']}
         warnings_list = fp_data['warnings']
         groups_path = run_dir / 'groups.json'
         groups_obj = {
             'groups': [{'name': 'mult', 'keys': keys, 'brief': 's2 multiplies by 3 instead of 2'}],
             'warnings': [
-                {'warning_type': w['type'], 'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
-                 'decision': 'accept', 'reason': 'Confirmed ratio 1.5'}
+                {
+                    'warning_type': w['type'],
+                    'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                    'decision': 'accept',
+                    'reason': 'Confirmed ratio 1.5',
+                    'checked_inputs': sum(key_counts.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                    'unexplained_ids': [],
+                }
                 for w in warnings_list if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
             ],
         }
         groups_path.write_text(json.dumps(groups_obj), encoding='utf-8')
 
-        aud_ok = self.run_tool('audit.py', str(run_dir), '--json')
-        self.assertEqual(aud_ok.returncode, 0, aud_ok.stdout + aud_ok.stderr)
-        checks_ok = {c['name']: c['status'] for c in json.loads(aud_ok.stdout)['checks']}
-        self.assertEqual(checks_ok['capture_inputs'], 'WARN')
-        self.assertTrue(all(st in ('PASS', 'WARN') for st in checks_ok.values()))
-
-        # 7. Break each audit condition in turn and confirm audit.py fails that specific check.
         def audit_statuses() -> dict[str, str]:
             proc = self.run_tool('audit.py', str(run_dir), '--json')
             self.assertEqual(proc.returncode, 1, proc.stdout)
             return {c['name']: c['status'] for c in json.loads(proc.stdout)['checks']}
 
+        # Verifying on sample while capturing on full FAILS capture_inputs.
+        self.assertEqual(audit_statuses()['capture_inputs'], 'FAIL')
+
+        # Re-verify on full corpus and recapture -> full chain PASSES.
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(full), '--path', str(old_dir), '--json').returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(full), '--path', str(old_dir), '-o', str(old_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(full), '--path', str(new_dir), '-o', str(new_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(old_cap), str(new_cap), '--contract', str(contract), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                            capture_output=True, text=True)
+        fp_path.write_text(fp.stdout, encoding='utf-8')
+
+        aud_ok = self.run_tool('audit.py', str(run_dir), '--json')
+        self.assertEqual(aud_ok.returncode, 0, aud_ok.stdout + aud_ok.stderr)
+        checks_ok = {c['name']: c['status'] for c in json.loads(aud_ok.stdout)['checks']}
+        self.assertTrue(all(st == 'PASS' for st in checks_ok.values()), checks_ok)
+
+        # 7. Break each audit condition in turn and confirm audit.py fails that specific check.
         # 7a. Missing warning decision
         groups_path.write_text(json.dumps({**groups_obj, 'warnings': []}), encoding='utf-8')
         self.assertEqual(audit_statuses()['warnings'], 'FAIL')
+        # 7a2. Accepted merge with checked_inputs too low -> FAIL
+        low_checked = {**groups_obj, 'warnings': [{**groups_obj['warnings'][0], 'checked_inputs': 1}]}
+        groups_path.write_text(json.dumps(low_checked), encoding='utf-8')
+        self.assertEqual(audit_statuses()['warnings'], 'FAIL')
+        # 7a3. Accepted merge with unexplained_ids not in their own group -> FAIL; in own group -> PASS
+        unexp = {**groups_obj, 'warnings': [{**groups_obj['warnings'][0], 'unexplained_ids': ['f1']}]}
+        groups_path.write_text(json.dumps(unexp), encoding='utf-8')
+        self.assertEqual(audit_statuses()['warnings'], 'FAIL')
+        unexp_ok = {
+            **unexp,
+            'groups': [*groups_obj['groups'], {'name': 'unexplained', 'keys': [], 'ids': ['f1'], 'brief': 'Unexplained id f1'}],
+        }
+        groups_path.write_text(json.dumps(unexp_ok), encoding='utf-8')
+        self.assertEqual(self.run_tool('audit.py', str(run_dir), '--json').returncode, 0)
+        groups_path.write_text(json.dumps(groups_obj), encoding='utf-8')
+
         # 7b. Missing key in groups.json
         groups_path.write_text(json.dumps({**groups_obj, 'groups': [{'name': 'mult', 'keys': keys[:-1], 'brief': 'x'}]}), encoding='utf-8')
         self.assertEqual(audit_statuses()['groups'], 'FAIL')
@@ -4029,18 +4063,78 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(audit_statuses()['join'], 'FAIL')
         old_cap.write_bytes(orig_old)
 
-        # 7f. Mark old capture unverified -> old_capture fails
+        # 7f. Mark old capture unverified, missing coverage (--no-coverage), or bad entry_check -> old_capture / new_capture fails
         old_meta_p = Path(f'{old_cap}.meta.json')
         orig_old_meta = old_meta_p.read_text(encoding='utf-8')
         old_meta_p.write_text(json.dumps({**json.loads(orig_old_meta), 'unverified': True}), encoding='utf-8')
         self.assertEqual(audit_statuses()['old_capture'], 'FAIL')
+        no_cov = json.loads(orig_old_meta)
+        del no_cov['coverage']
+        old_meta_p.write_text(json.dumps(no_cov), encoding='utf-8')
+        self.assertEqual(audit_statuses()['old_capture'], 'FAIL')
         old_meta_p.write_text(orig_old_meta, encoding='utf-8')
+
+        # 7f2. new_capture entry_check missing, wrong count, or disagreement -> FAIL; isolated=True -> PASS
+        new_meta_p = Path(f'{new_cap}.meta.json')
+        orig_new_meta = new_meta_p.read_text(encoding='utf-8')
+        nm = json.loads(orig_new_meta)
+        new_meta_p.write_text(json.dumps({k: v for k, v in nm.items() if k != 'entry_check'}), encoding='utf-8')
+        self.assertEqual(audit_statuses()['new_capture'], 'FAIL')
+        new_meta_p.write_text(json.dumps({**nm, 'entry_check': {'checked': 3, 'disagreements': []}}), encoding='utf-8')
+        self.assertEqual(audit_statuses()['new_capture'], 'FAIL')
+        new_meta_p.write_text(json.dumps({**nm, 'entry_check': {'checked': nm['records'], 'disagreements': ['f1']}}), encoding='utf-8')
+        self.assertEqual(audit_statuses()['new_capture'], 'FAIL')
+        # Isolated-stage sweep without entry_check -> PASS
+        iso_meta = {k: v for k, v in nm.items() if k != 'entry_check'}
+        iso_meta['isolated'] = True
+        new_meta_p.write_text(json.dumps(iso_meta), encoding='utf-8')
+        self.assertEqual(self.run_tool('audit.py', str(run_dir), '--json').returncode, 0)
+        new_meta_p.write_text(orig_new_meta, encoding='utf-8')
 
         # 7g. Edit contract after verify -> verify_stamp fails
         orig_contract = contract.read_text(encoding='utf-8')
         contract.write_text(orig_contract.replace('Doubles', 'Triples'), encoding='utf-8')
         self.assertEqual(audit_statuses()['verify_stamp'], 'FAIL')
         contract.write_text(orig_contract, encoding='utf-8')
+
+        # 7h. capture_py.py --no-coverage omits coverage and causes audit to fail
+        self.assertEqual(
+            self.run_tool('capture_py.py', str(contract), str(full), '--path', str(old_dir), '-o', str(old_cap), '--no-coverage').returncode,
+            0,
+        )
+        self.assertNotIn('coverage', json.loads(old_meta_p.read_text(encoding='utf-8')))
+        self.assertEqual(audit_statuses()['old_capture'], 'FAIL')
+
+    def test_capture_py_branch_and_line_coverage(self) -> None:
+        self.write_pkg('cov_pkg', {
+            '__init__.py': '''
+                def check_val(x):
+                    if x > 10:
+                        return x * 2
+                    if x < 0:
+                        return -x
+                    return x + 1
+
+                def run(x):
+                    return check_val(x)
+            ''',
+        })
+        contract = self.root / 'cov.json'
+        contract.write_text(json.dumps({
+            'entry': 'cov_pkg.run', 'input': 'x',
+            'checkpoints': [{'name': 'check_val', 'target': 'cov_pkg.check_val', 'why': 'Branches on x'}],
+        }), encoding='utf-8')
+        # Only hit x=5 (false on both ifs) and x=20 (true on first if); never hit x < 0!
+        inputs = self.write_jsonl('cov_in.jsonl', [{'id': 'c1', 'x': 5}, {'id': 'c2', 'x': 20}])
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(self.root)).returncode, 0)
+        out = self.root / 'cov_out.jsonl'
+        cap = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root), '-o', str(out))
+        self.assertEqual(cap.returncode, 0, cap.stderr)
+        cov = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))['coverage']
+        self.assertEqual(cov['branches_total'], 4)
+        self.assertEqual(cov['branches_hit'], 3)  # first if: 2/2, second if: 1/2
+        self.assertLess(cov['lines_hit'], cov['lines_total'])
+        self.assertTrue(cov['uncovered'])
 
     def test_record_ts_contract_sha_matches_python_and_writes_sidecar(self) -> None:
         bun = shutil.which('bun')
@@ -4059,12 +4153,17 @@ class CheckpointsTests(unittest.TestCase):
         out_path = self.root / 'ts_cap.jsonl'
         driver = self.root / 'hash_driver.ts'
         driver.write_text(textwrap.dedent(f'''
-            import {{ begin, checkpoint, end, finish, setContract, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
 
             const sha = setContract({json.dumps(str(contract))});
             setOutput({json.dumps(str(out_path))});
             begin("x1");
             checkpoint("s1", 42);
+            confirmEntry(true);
+            end();
+            begin("x2");
+            checkpoint("s1", 99);
+            confirmEntry(false);
             end();
             finish();
             console.log(sha);
@@ -4076,7 +4175,8 @@ class CheckpointsTests(unittest.TestCase):
         meta = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
         self.assertEqual(meta['tool'], 'record.ts')
         self.assertEqual(meta['contract_sha'], py_sha)
-        self.assertEqual(meta['records'], 1)
+        self.assertEqual(meta['records'], 2)
+        self.assertEqual(meta['entry_check'], {'checked': 2, 'disagreements': ['x2']})
 
     def test_planted_bug_selftest_passes(self) -> None:
         for seed in ('2', '3'):

@@ -12,9 +12,16 @@ export interface CaptureRecord {
   checkpoints: CheckpointEvent[];
 }
 
+export interface EntryCheck {
+  checked: number;
+  disagreements: string[];
+}
+
 export interface CaptureMeta {
   contract_sha: string | null;
+  entry_check?: EntryCheck;
   inputs_sha: string | null;
+  isolated?: boolean;
   records: number;
   tool: "record.ts";
   verify_stamp_sha: string | null;
@@ -25,8 +32,12 @@ let defaultOutputPath: string | null = null;
 let contractHash: string | null = null;
 let verifyStampHash: string | null = null;
 let inputsHash: string | null = null;
+let isolatedMode = false;
 let recordCount = 0;
+let entryChecked = 0;
+let entryDisagreements: string[] = [];
 let currentId: string | null = null;
+let lastId: string | null = null;
 let currentEvents: CheckpointEvent[] = [];
 
 export function setMaxDepth(depth: number): void {
@@ -39,6 +50,27 @@ export function setMaxDepth(depth: number): void {
 export function setOutput(path: string | null): void {
   defaultOutputPath = path;
   recordCount = 0;
+  entryChecked = 0;
+  entryDisagreements = [];
+  lastId = null;
+}
+
+export function setIsolated(enabled: boolean = true): void {
+  isolatedMode = enabled;
+}
+
+export function confirmEntry(matches: boolean): void {
+  const id = currentId ?? lastId;
+  if (id === null) {
+    throw new Error("confirmEntry() called before begin(id)");
+  }
+  entryChecked += 1;
+  if (!matches) {
+    entryDisagreements.push(id);
+  }
+  if (currentId === null && defaultOutputPath) {
+    writeMeta(defaultOutputPath);
+  }
 }
 
 function sha256Bytes(data: string | Buffer): string {
@@ -144,6 +176,14 @@ function writeMeta(target: string): void {
     tool: "record.ts",
     verify_stamp_sha: verifyStampHash,
   };
+  if (isolatedMode) {
+    meta.isolated = true;
+    if (entryChecked > 0) {
+      meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
+    }
+  } else {
+    meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
+  }
   fs.writeFileSync(`${target}.meta.json`, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
 }
 
@@ -310,6 +350,7 @@ export function end(outputPath?: string): string {
   } else {
     process.stdout.write(line);
   }
+  lastId = currentId;
   currentId = null;
   currentEvents = [];
   return line;

@@ -173,15 +173,13 @@ def compare_versions(
         shutil.copy2(CONTRACT_TEMPLATE, contract_path)
 
         batches = _make_batches(old_fp, n_batches=n_batches, batch_size=batch_size, seed=seed)
-        sample_path = work / 'sample.jsonl'
         inputs_path = work / 'inputs.jsonl'
-        sample_path.write_text(''.join(json.dumps(b) + '\n' for b in batches[:4]), encoding='utf-8')
         inputs_path.write_text(''.join(json.dumps(b) + '\n' for b in batches), encoding='utf-8')
 
-        # 1. Verify contract on old side
+        # 1. Verify contract on old side on the exact corpus we capture
         ver = _run([
             sys.executable, str(CP_DIR / 'verify.py'),
-            str(contract_path), str(sample_path),
+            str(contract_path), str(inputs_path),
             '--path', str(entry_dir), '--path', str(old_pkg), '--json',
         ])
 
@@ -218,21 +216,26 @@ def compare_versions(
         fp_data = json.loads(fp_json_proc.stdout)
 
         # 5. Write groups.json and run audit.py
+        key_counts = {g['key']: g['count'] for g in fp_data['groups']}
+        warn_decisions = []
+        for w in fp_data['warnings']:
+            if w['type'] not in AUDITED_WARNINGS:
+                continue
+            wkeys = sorted(w['keys']) if 'keys' in w else [w['key']]
+            warn_decisions.append({
+                'warning_type': w['type'],
+                'keys': wkeys,
+                'decision': 'accept',
+                'reason': 'Recorded in version comparison',
+                'checked_inputs': sum(key_counts.get(k, 0) for k in wkeys),
+                'unexplained_ids': [],
+            })
         groups_obj = {
             'groups': [
                 {'name': f'diff-{i}', 'keys': [g['key']], 'brief': f'Version diff: {g["key"]}'}
                 for i, g in enumerate(fp_data['groups'])
             ],
-            'warnings': [
-                {
-                    'warning_type': w['type'],
-                    'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
-                    'decision': 'accept',
-                    'reason': 'Recorded in version comparison',
-                }
-                for w in fp_data['warnings']
-                if w['type'] in AUDITED_WARNINGS
-            ],
+            'warnings': warn_decisions,
         }
         (run_dir / 'groups.json').write_text(json.dumps(groups_obj, indent=2) + '\n', encoding='utf-8')
         aud = _run([sys.executable, str(CP_DIR / 'audit.py'), str(run_dir)])

@@ -88,7 +88,7 @@ When run with previous sweeps, `fingerprint.py` reports warnings when the groupi
 - **TOO FINE** (more than 50 keys each with count 1 or 2): the key probably still holds input-specific detail (an unbucketed number, raw text, or id). Coarsen or bucket the leaking field.
 - **INPUTS DIFFER** (the previous run's ids aren't the current run's ids): rerun the previous batch with the same seed to compare.
 - **PROPORTIONAL** (two or more keys on one stage and field where most of each key's inputs share one `actual / expected` ratio, within 1%): a gap that grows with the value, like "10% too high", lands in a different gap bucket for every size of value. They are probably one bug. A ratio of `0` (the new side gives 0, such as a discount it never applies) is the same pattern. This one needs no history.
-- **SHIFTED** (two or more `changed` string keys on one stage and field with the same length gap, differing only in offset bucket): a fixed-length insertion or deletion that lands at different positions in the string (such as a changed HTML tag around footnotes) splits across offset buckets. `len=0` counts too, because padded or fixed-width output (a right-aligned amount missing its comma) keeps the length while the difference moves. Same-length edits are weaker evidence of one bug, so read two of the inputs before accepting the merge.
+- **SHIFTED** (two or more `changed` string keys on one stage and field with the same length gap, differing only in offset bucket): a fixed-length insertion or deletion that lands at different positions in the string (such as a changed HTML tag around footnotes) splits across offset buckets. `len=0` counts too, because padded or fixed-width output (a right-aligned amount missing its comma) keeps the length while the difference moves. Same-length edits are weaker evidence of one bug, so check every affected input by script before accepting the merge.
 - **UNIVERSAL** (one key covering at least 95% of all inputs): every input fails the same way, which is usually a global difference (a setting, a header) or noise in the checkpoint. Check the checkpoint's `view` and `ignore` rules before assigning a worker.
 
 Two cases no key can get right from one failure, so expect them and let the next rerun sort them out:
@@ -120,21 +120,23 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
     {"name": "dst-offset", "keys": ["convert | epoch_s | changed | -3000", "convert | epoch_s | changed | +3000"], "brief": "DST transition shifts epoch by 1 hour"}
   ],
   "warnings": [
-    {"warning_type": "PROPORTIONAL", "keys": ["calc | total | changed | +100", "calc | total | changed | +2000"], "decision": "accept", "reason": "All inputs share x1.1 ratio"}
+    {"warning_type": "PROPORTIONAL", "keys": ["calc | total | changed | +100", "calc | total | changed | +2000"], "decision": "accept", "reason": "All inputs share x1.1 ratio", "checked_inputs": 140, "unexplained_ids": []}
   ]
 }
 ```
 
 - Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
 - Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
+- Every `decision: "accept"` must check every affected input by script and include `checked_inputs` (>= the total count of its keys in `fingerprint.json`) and `unexplained_ids` (list, may be empty). If `unexplained_ids` is non-empty, place those ids in their own group (`{"name": ..., "keys": [], "ids": [...], "brief": ...}`).
 - Do not hand back until `audit.py` passes.
 
 ### The hand-back
 
 Take every number from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
 
-- **Masking:** for each group, name the later groups it can hide. Its inputs are "can't tell" past its stage, so the counts move once it's fixed.
-- **Not covered:** what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger you found by reading examples rather than by a tag. A case you probed by hand but left out of the audited sweep is listed as probed, not covered.
+- **Masking & isolated sweep:** for each group, name the later groups it can hide, and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated).
+- **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json`.
+- **Directed probes & not covered:** note which bugs came from directed input-handling batches, what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger found by reading examples rather than by a tag. A case probed by hand outside an audited sweep is listed as probed, not covered.
 
 Later runs, with history:
 

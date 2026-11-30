@@ -275,7 +275,7 @@ def main() -> int:
                              'suggested_capture': cand.get('suggested_capture') if cand else None},
                             f'propose-inplace-{st["name"]}')
 
-        # 2. Fill placeholder why and run verify.py -> must catch NONDETERMINISTIC noise_id
+        # 2. Fill placeholder why and run verify.py on the full corpus -> must catch NONDETERMINISTIC noise_id
         contract = json.loads(contract_path.read_text(encoding='utf-8'))
         for idx, cp in enumerate(contract['checkpoints']):
             cp['why'] = f'generated stage {idx}'
@@ -283,24 +283,24 @@ def main() -> int:
 
         ver_noisy = run_cmd([
             sys.executable, str(HERE / 'verify.py'),
-            str(contract_path), str(sample_path), '--path', str(old_dir), '--json',
+            str(contract_path), str(inputs_path), '--path', str(old_dir), '--json',
         ])
         ver_noisy_data = json.loads(ver_noisy.stdout)
         noisy_statuses = [c['status'] for c in ver_noisy_data['checkpoints']]
         if ver_noisy.returncode == 0 or 'NONDETERMINISTIC' not in noisy_statuses:
             violate('verify_catches_noise', [], 'NONDETERMINISTIC', noisy_statuses, 'verify-noise')
 
-        # 3. Add top-level ignore for noise_id and rerun verify.py -> must pass
+        # 3. Add top-level ignore for noise_id and rerun verify.py on the full corpus -> must pass
         contract['ignore'] = ['noise_id']
         contract_path.write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
         ver_clean = run_cmd([
             sys.executable, str(HERE / 'verify.py'),
-            str(contract_path), str(sample_path), '--path', str(old_dir), '--json',
+            str(contract_path), str(inputs_path), '--path', str(old_dir), '--json',
         ])
         if ver_clean.returncode != 0:
             violate('verify_passes_after_ignore', [], 0, ver_clean.returncode, 'verify-clean')
 
-        # 4. Capture both sides, join, fingerprint --json --provenance
+        # 4. Capture both sides (old with default coverage + entry_check), join, fingerprint --json --provenance
         old_cap = run_dir / 'old.jsonl'
         new_cap = run_dir / 'new.jsonl'
         sweep = run_dir / 'sweep.jsonl'
@@ -311,6 +311,13 @@ def main() -> int:
                  '--path', str(old_dir), '-o', str(old_cap)], check=True)
         run_cmd([sys.executable, str(HERE / 'capture_py.py'), str(contract_path), str(inputs_path),
                  '--path', str(new_dir), '-o', str(new_cap)], check=True)
+        old_meta = json.loads(Path(f'{old_cap}.meta.json').read_text(encoding='utf-8'))
+        cov = old_meta.get('coverage', {})
+        if not cov.get('lines_hit') or not cov.get('branches_total'):
+            violate('coverage_recorded', [], True, cov, 'cov-missing')
+        if old_meta.get('entry_check') != {'checked': len(all_inputs), 'disagreements': []}:
+            violate('entry_check_recorded', [], len(all_inputs), old_meta.get('entry_check'), 'entry-check')
+
         run_cmd([sys.executable, str(HERE / 'join.py'), str(old_cap), str(new_cap),
                  '--contract', str(contract_path), '--inputs', str(inputs_path), '-o', str(sweep)], check=True)
         fp_proc = run_cmd([sys.executable, str(FP), '--json',
@@ -318,22 +325,27 @@ def main() -> int:
         fp_path.write_text(fp_proc.stdout, encoding='utf-8')
         fp_data = json.loads(fp_proc.stdout)
 
-        # 5. Write groups.json mechanically and run audit.py
+        # 5. Write groups.json mechanically (with checked_inputs and unexplained_ids on accepted warnings) and run audit.py
+        key_counts = {g['key']: g['count'] for g in fp_data['groups']}
+        warn_decisions = []
+        for w in fp_data['warnings']:
+            if w['type'] not in AUDITED_WARNINGS:
+                continue
+            wkeys = sorted(w['keys']) if 'keys' in w else [w['key']]
+            warn_decisions.append({
+                'warning_type': w['type'],
+                'keys': wkeys,
+                'decision': 'accept',
+                'reason': 'Accepted mechanically in selftest',
+                'checked_inputs': sum(key_counts.get(k, 0) for k in wkeys),
+                'unexplained_ids': [],
+            })
         groups_obj = {
             'groups': [
                 {'name': f'group-{i}', 'keys': [g['key']], 'brief': f'Auto group for {g["key"]}'}
                 for i, g in enumerate(fp_data['groups'])
             ],
-            'warnings': [
-                {
-                    'warning_type': w['type'],
-                    'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
-                    'decision': 'accept',
-                    'reason': 'Accepted mechanically in selftest',
-                }
-                for w in fp_data['warnings']
-                if w['type'] in AUDITED_WARNINGS
-            ],
+            'warnings': warn_decisions,
         }
         groups_path.write_text(json.dumps(groups_obj, indent=2) + '\n', encoding='utf-8')
         aud = run_cmd([sys.executable, str(HERE / 'audit.py'), str(run_dir)])

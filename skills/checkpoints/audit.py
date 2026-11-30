@@ -54,6 +54,41 @@ def _warning_keys(w: dict[str, Any]) -> list[str]:
     return []
 
 
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
+    ec = m_data.get('entry_check')
+    if not isinstance(ec, dict):
+        return f'{side} capture sidecar missing "entry_check"'
+    checked = ec.get('checked')
+    disagreements = ec.get('disagreements')
+    records = m_data.get('records')
+    if not _is_int(checked):
+        return f'{side} entry_check.checked must be an integer'
+    if not isinstance(disagreements, list):
+        return f'{side} entry_check.disagreements must be a list'
+    if _is_int(records) and checked != records:
+        return f'{side} entry_check.checked ({checked}) != records ({records})'
+    if disagreements:
+        sample = ', '.join(str(x) for x in disagreements[:5])
+        return f'{side} entry_check has {len(disagreements)} disagreement(s): {sample}'
+    return None
+
+
+def _check_coverage(m_data: dict[str, Any]) -> tuple[str | None, str]:
+    cov = m_data.get('coverage')
+    if not isinstance(cov, dict):
+        return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', ''
+    for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
+        if not _is_int(cov.get(field)):
+            return f'old capture coverage.{field} must be an integer', ''
+    if not isinstance(cov.get('uncovered'), list):
+        return 'old capture coverage.uncovered must be a list', ''
+    return None, f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
+
+
 def audit_run(
     *,
     contract_path: Path,
@@ -124,32 +159,41 @@ def audit_run(
             add(check_name, 'FAIL', m_err)
             continue
         assert m_data is not None
+        is_isolated = side == 'new' and m_data.get('isolated') is True
+        entry_err = None if is_isolated else _check_entry_check(m_data, side)
+        cov_err, cov_note = _check_coverage(m_data) if side == 'old' else (None, '')
         if m_data.get('unverified') is True:
             add(check_name, 'FAIL', f'{side} capture ran with --unverified')
         elif c_sha is not None and m_data.get('contract_sha') != c_sha:
             add(check_name, 'FAIL', f'{side} contract_sha {str(m_data.get("contract_sha"))[:12]} != contract {c_sha[:12]}')
         elif stamp_sha is not None and m_data.get('verify_stamp_sha') is not None and m_data.get('verify_stamp_sha') != stamp_sha:
             add(check_name, 'FAIL', f'{side} verify_stamp_sha does not match current verify stamp')
+        elif entry_err is not None:
+            add(check_name, 'FAIL', entry_err)
+        elif cov_err is not None:
+            add(check_name, 'FAIL', cov_err)
         else:
-            add(check_name, 'PASS', f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}')
+            iso_note = ' (isolated-stage sweep)' if is_isolated else ''
+            add(
+                check_name,
+                'PASS',
+                f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}{cov_note}{iso_note}',
+            )
 
-    # 5. Capture inputs vs verify sample inputs
+    # 5. Capture inputs must match each other AND the verify stamp's inputs_sha
     old_in = cap_metas['old'].get('inputs_sha') if cap_metas['old'] else None
     new_in = cap_metas['new'].get('inputs_sha') if cap_metas['new'] else None
     verify_in = stamp_data.get('inputs_sha') if stamp_data else None
-    if old_in and new_in and old_in != new_in:
+    if not old_in or not new_in:
+        add('capture_inputs', 'FAIL', 'both old and new capture sidecars must record inputs_sha')
+    elif old_in != new_in:
         add('capture_inputs', 'FAIL', f'old inputs_sha ({old_in[:12]}) != new inputs_sha ({new_in[:12]})')
+    elif not verify_in:
+        add('capture_inputs', 'FAIL', 'verify stamp missing inputs_sha')
+    elif old_in != verify_in:
+        add('capture_inputs', 'FAIL', f'capture inputs ({old_in[:12]}) differ from verify inputs ({verify_in[:12]}); run verify.py on the corpus you capture')
     else:
-        cap_in = old_in or new_in
-        if cap_in and verify_in:
-            if cap_in == verify_in:
-                add('capture_inputs', 'PASS', f'capture inputs match verify inputs ({cap_in[:12]})')
-            else:
-                add('capture_inputs', 'WARN', f'capture inputs ({cap_in[:12]}) differ from verify sample ({verify_in[:12]})')
-        elif cap_in:
-            add('capture_inputs', 'PASS', f'capture inputs {cap_in[:12]} (no verify inputs_sha to compare)')
-        else:
-            add('capture_inputs', 'WARN', 'capture sidecars did not record inputs_sha')
+        add('capture_inputs', 'PASS', f'capture inputs match verify inputs ({old_in[:12]})')
 
     # 6. Join sidecar
     join_meta_path = meta_path(joined_path)
@@ -200,8 +244,14 @@ def audit_run(
         add('warnings', 'FAIL', 'cannot check warning decisions without valid fingerprint JSON')
     else:
         assert grp_data is not None
-        fp_keys = {g['key'] for g in fp_data.get('groups', []) if isinstance(g, dict) and isinstance(g.get('key'), str)}
+        fp_group_counts = {
+            g['key']: g.get('count', len(g.get('ids', [])))
+            for g in fp_data.get('groups', [])
+            if isinstance(g, dict) and isinstance(g.get('key'), str)
+        }
+        fp_keys = set(fp_group_counts)
         groups_list = grp_data.get('groups')
+        standalone_group_ids: list[tuple[set[str], set[str]]] = []
         if not isinstance(groups_list, list):
             add('groups', 'FAIL', 'groups.json: "groups" must be a list')
         else:
@@ -215,12 +265,17 @@ def audit_run(
                     bad_entries.append(f'groups[{idx}] missing name')
                 if not isinstance(entry.get('brief'), str) or not entry['brief'].strip():
                     bad_entries.append(f'groups[{idx}] missing brief')
-                ekeys = entry.get('keys')
-                if not isinstance(ekeys, list) or not ekeys or not all(isinstance(k, str) for k in ekeys):
-                    bad_entries.append(f'groups[{idx}] keys must be a non-empty list of strings')
+                ekeys = entry.get('keys', [])
+                eids = entry.get('ids', [])
+                keys_ok = isinstance(ekeys, list) and all(isinstance(k, str) for k in ekeys)
+                ids_ok = isinstance(eids, list) and all(isinstance(i, str) for i in eids)
+                if not keys_ok or not ids_ok or (not ekeys and not eids):
+                    bad_entries.append(f'groups[{idx}] needs non-empty "keys" or "ids" list of strings')
                 else:
                     for k in ekeys:
                         seen_keys[k] += 1
+                    if eids:
+                        standalone_group_ids.append((set(ekeys), set(eids)))
             missing = sorted(fp_keys - set(seen_keys))
             extra = sorted(set(seen_keys) - fp_keys)
             dups = sorted(k for k, cnt in seen_keys.items() if cnt > 1)
@@ -262,6 +317,33 @@ def audit_run(
                 elif not isinstance(reason, str) or not reason.strip():
                     bad_decs.append(f'warnings[{idx}] missing reason')
                 else:
+                    if decision == 'accept':
+                        checked_inputs = dec.get('checked_inputs')
+                        unexplained = dec.get('unexplained_ids')
+                        expected_count = sum(fp_group_counts.get(k, 0) for k in dkeys)
+                        if not _is_int(checked_inputs):
+                            bad_decs.append(f'warnings[{idx}] accepted decision missing integer checked_inputs')
+                            continue
+                        if checked_inputs < expected_count:
+                            bad_decs.append(
+                                f'warnings[{idx}] checked_inputs ({checked_inputs}) < affected inputs ({expected_count})'
+                            )
+                            continue
+                        if not isinstance(unexplained, list) or not all(isinstance(u, str) for u in unexplained):
+                            bad_decs.append(f'warnings[{idx}] accepted decision needs unexplained_ids list of strings')
+                            continue
+                        if unexplained:
+                            merged_set = set(dkeys)
+                            covered_unexplained = set()
+                            for gkeys, gids in standalone_group_ids:
+                                if not (gkeys & merged_set):
+                                    covered_unexplained |= gids
+                            missing_u = sorted(set(unexplained) - covered_unexplained)
+                            if missing_u:
+                                bad_decs.append(
+                                    f'warnings[{idx}] unexplained_ids not in their own group: {", ".join(missing_u[:3])}'
+                                )
+                                continue
                     valid_decisions.add((wtype, tuple(sorted(dkeys))))
 
             missing_decs = [
