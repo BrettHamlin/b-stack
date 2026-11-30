@@ -113,11 +113,11 @@ Runs the same three mechanical checks via Python monkeypatching (live perturbati
 
 1. **Non-empty `why`**: `MISSING WHY` if empty or missing.
 2. **Self-vs-self**: `NONDETERMINISTIC` (with the first differing field) if two runs differ.
-3. **Planted change**: `OK` (first diff is this checkpoint), `NOT LOCALIZED` (first diff appeared at another checkpoint, e.g. a later stage leaked into an earlier stage through shared state on a later input), or `INVISIBLE` (no difference on any input — also catches a recorder that ignores `CHECKPOINTS_PERTURB`).
+3. **Planted change**: `OK` (first diff is this checkpoint), `NOT LOCALIZED` (first diff appeared at another checkpoint, e.g. a later stage leaked into an earlier stage through shared state on a later input), or `INVISIBLE` (no difference on any input: also catches a recorder that ignores `CHECKPOINTS_PERTURB`).
 
 `verify.py` prints and stamps `perturbation` (`live` or `recorded`) for each checkpoint (see [FORMAT.md](FORMAT.md)):
-- **`live`**: `OK` means `localized (live)` — the checkpoint is deterministic, visible, and the planted change appeared first at this stage while downstream stages saw it. (If a harness ignores `checkpoint()`'s return value, the recorder still reports `live`; always forward the return value and verify downstream values change when perturbed.)
-- **`recorded`**: `OK` means `visible & deterministic (recorded-only)` — the recorder fell back to perturbing the serialized value (e.g. class/struct instances, `view` callbacks, `ignore`-masked live changes, or Python `capture: "arg:..."`/`view`/`ignore`). A `recorded` `OK` is acceptable for hand-back, but list those recorded-only stages in the hand-back so the reviewer knows localization was not proved for them.
+- **`live`**: `OK` means `localized (live)`: the checkpoint is deterministic, visible, and the planted change appeared first at this stage while downstream stages saw it. (If a harness ignores `checkpoint()`'s return value, the recorder still reports `live`; always forward the return value and verify downstream values change when perturbed.)
+- **`recorded`**: `OK` means `visible & deterministic (recorded-only)`: the recorder fell back to perturbing the serialized value (e.g. class/struct instances, `view` callbacks, `ignore`-masked live changes, or Python `capture: "arg:..."`/`view`/`ignore`). A `recorded` `OK` is acceptable for hand-back, but list those recorded-only stages in the hand-back so the reviewer knows localization was not proved for them.
 
 `verify.py` always writes `<contract>.verified.json` and exits `0` only if every checkpoint is `OK`.
 
@@ -139,7 +139,7 @@ Refuses to run without a passing `<contract>.verified.json` matching the contrac
 
 ### TypeScript (`record.ts`)
 
-Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Works directly under Node >= 22.6 (native type stripping—note Node type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
+Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Works directly under Node >= 22.6 (native type stripping; note Node type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
 
 ```ts
 import * as fs from "node:fs";
