@@ -2890,6 +2890,48 @@ class FingerprintTests(unittest.TestCase):
         table = self.run_fp(make_distinct(51, per_key=1))
         self.assertIn('WARNING TOO FINE: 51 keys have count 1 or 2 (limit 50)', table.stdout)
 
+    def test_shifted_warning_on_same_nonzero_len_gap_and_not_on_len_zero(self) -> None:
+        # Fixed-length insertion (+6) at three different offset buckets -> SHIFTED fires.
+        ins = lambda i, pre: {'id': i, 'tags': [], 'stages': [
+            {'name': 'fmt', 'expected': pre + 'body', 'actual': pre + '[MARK]body', 'error': None}]}
+        rows = [ins('a', 'x' * 5), ins('b', 'x' * 30), ins('c', 'x' * 100)]
+        res = self.run_json(rows)
+        shifted = [w for w in res['warnings'] if w['type'] == 'SHIFTED']
+        self.assertEqual(len(shifted), 1)
+        self.assertEqual(shifted[0]['len_gap'], 'len+6')
+        self.assertEqual(shifted[0]['keys'], [
+            'fmt | - | changed | 0-15 len+6',
+            'fmt | - | changed | 16-63 len+6',
+            'fmt | - | changed | 64-255 len+6',
+        ])
+        table = self.run_fp(rows)
+        self.assertIn('WARNING SHIFTED: 3 keys on fmt | - share len+6', table.stdout)
+
+        # Same-length edits (len=0) at different offsets -> SHIFTED must NOT fire.
+        same_len = lambda i, pre: {'id': i, 'tags': [], 'stages': [
+            {'name': 'fmt', 'expected': pre + 'a', 'actual': pre + 'b', 'error': None}]}
+        res_zero = self.run_json([same_len('z1', 'x' * 5), same_len('z2', 'x' * 30)])
+        self.assertEqual([w for w in res_zero['warnings'] if w['type'] == 'SHIFTED'], [])
+
+    def test_universal_warning_at_95_percent_and_above(self) -> None:
+        make_fail = lambda i: {'id': f'f{i}', 'tags': [], 'stages': [
+            {'name': 'cfg', 'expected': {'flag': 1}, 'actual': {'flag': True}, 'error': None}]}
+        make_pass = lambda i: {'id': f'p{i}', 'tags': [], 'stages': [
+            {'name': 'cfg', 'expected': {'flag': 1}, 'actual': {'flag': 1}, 'error': None}]}
+        # 19/20 (95%) failing identically -> UNIVERSAL fires.
+        at_95 = [make_fail(i) for i in range(19)] + [make_pass(0)]
+        res = self.run_json(at_95)
+        univ = [w for w in res['warnings'] if w['type'] == 'UNIVERSAL']
+        self.assertEqual(len(univ), 1)
+        self.assertEqual((univ[0]['count'], univ[0]['total']), (19, 20))
+        table = self.run_fp(at_95)
+        self.assertIn('WARNING UNIVERSAL:', table.stdout)
+
+        # 18/20 (90%) -> UNIVERSAL does not fire.
+        below_95 = [make_fail(i) for i in range(18)] + [make_pass(0), make_pass(1)]
+        res_low = self.run_json(below_95)
+        self.assertEqual([w for w in res_low['warnings'] if w['type'] == 'UNIVERSAL'], [])
+
 
 class CheckpointsTests(unittest.TestCase):
     """skills/checkpoints/: propose.py, verify.py, capture_py.py, join.py, and record.ts."""
@@ -3264,24 +3306,48 @@ class CheckpointsTests(unittest.TestCase):
         self.assertFalse(d1['ok'])
         self.assertEqual(d1['checkpoints'][0]['status'], 'NONDETERMINISTIC')
 
-        # 2. NOT LOCALIZED (outer listed before inner, where outer calls inner) and INVISIBLE (unused)
+        # 2. NOT LOCALIZED (later stage leaks via shared state into earlier stage on the next input)
+        #    and INVISIBLE (unused).
+        self.write_pkg('leak_pkg', {
+            '__init__.py': '''
+                _shared = 0
+
+                def s1(x):
+                    return x + _shared
+
+                def s2(y):
+                    return y * 2
+
+                def unused(x):
+                    return x + 99
+
+                def run(x):
+                    global _shared
+                    if x == 3:
+                        _shared = 0
+                    a = s1(x)
+                    b = s2(a)
+                    _shared = b
+                    return b
+            ''',
+        })
         c_bad = self.root / 'bad.json'
         c_bad.write_text(json.dumps({
-            'entry': 'ver_pkg.run_nested',
+            'entry': 'leak_pkg.run',
             'input': 'x',
             'checkpoints': [
-                {'name': 'outer', 'target': 'ver_pkg.outer'},
-                {'name': 'inner', 'target': 'ver_pkg.inner'},
-                {'name': 'unused', 'target': 'ver_pkg.unused'},
+                {'name': 's1', 'target': 'leak_pkg.s1'},
+                {'name': 's2', 'target': 'leak_pkg.s2'},
+                {'name': 'unused', 'target': 'leak_pkg.unused'},
             ],
         }), encoding='utf-8')
         v2 = self.run_tool('verify.py', str(c_bad), str(inputs), '--path', str(self.root), '--json')
         self.assertEqual(v2.returncode, 1)
         d2 = json.loads(v2.stdout)
         by_name = {c['name']: c for c in d2['checkpoints']}
-        self.assertEqual(by_name['outer']['status'], 'OK')
-        self.assertEqual(by_name['inner']['status'], 'NOT LOCALIZED')
-        self.assertEqual(by_name['inner']['first_diff_stage'], 'outer')
+        self.assertEqual(by_name['s1']['status'], 'OK')
+        self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED')
+        self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
         self.assertEqual(by_name['unused']['status'], 'INVISIBLE')
 
     def test_propose_flags_monolith_too_coarse_and_serialization_warnings(self) -> None:
@@ -3372,6 +3438,228 @@ class CheckpointsTests(unittest.TestCase):
         chk = self.run_tool('join.py', 'check', str(old_p), str(out_path))
         self.assertEqual(chk.returncode, 0, chk.stderr)
         self.assertIsNone(json.loads(chk.stdout)['stage'])
+
+        # Unicode code-point sorting matches Python: U+FFFD < U+1F600 (UTF-16 would invert this).
+        uni_path = self.root / 'ts_uni.jsonl'
+        uni_driver = self.root / 'uni_driver.ts'
+        uni_driver.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+
+            setOutput({json.dumps(str(uni_path))});
+            begin("u1");
+            checkpoint("u", {{
+              obj: {{ "\\u{{1F600}}": 1, "\\uFFFD": 2 }},
+              set: new Set(["\\u{{1F600}}", "\\uFFFD"]),
+              map: new Map([["\\u{{1F600}}", 1], ["\\uFFFD", 2]]),
+            }});
+            end();
+        '''), encoding='utf-8')
+        uproc = subprocess.run([bun, 'run', str(uni_driver)], capture_output=True, text=True)
+        self.assertEqual(uproc.returncode, 0, uproc.stderr)
+        u_line = uni_path.read_text(encoding='utf-8').strip()
+        u_rec = json.loads(u_line)
+        u_val = u_rec['checkpoints'][0]['value']
+        self.assertEqual(u_val['set'], ['\ufffd', '\U0001f600'])
+        self.assertEqual(list(u_val['obj'].keys()), ['\ufffd', '\U0001f600'])
+        self.assertEqual(list(u_val['map'].keys()), ['\ufffd', '\U0001f600'])
+        # Confirm exact byte-for-byte match with Python's serializer.
+        sys.path.insert(0, str(CHECKPOINTS))
+        import common as cp_common
+        py_ser = cp_common.serialize({'obj': {'\U0001f600': 1, '\ufffd': 2}, 'set': {'\U0001f600', '\ufffd'}, 'map': {'\U0001f600': 1, '\ufffd': 2}})
+        self.assertEqual(cp_common.canonical_json(u_val), cp_common.canonical_json(py_ser))
+
+    def test_in_place_arg_capture_propose_returns_none_and_verify(self) -> None:
+        self.write_pkg('mut_pkg', {
+            '__init__.py': '''
+                class Processor:
+                    def mutate(self, doc, factor=2):
+                        doc["total"] = doc["val"] * factor
+                        return None
+
+                def finalize(doc):
+                    return {"done": doc["total"]}
+
+                def run(val):
+                    doc = {"val": val}
+                    Processor().mutate(doc, factor=3)
+                    return finalize(doc)
+            ''',
+        })
+        inputs = self.write_jsonl('mut_in.jsonl', [{'id': 'm1', 'val': 4}, {'id': 'm2', 'val': 7}])
+        contract_path = self.root / 'mut.json'
+
+        # propose.py flags returns-none and suggests capture: arg:1 (counting self as arg:0).
+        prop = self.run_tool(
+            'propose.py', '--entry', 'mut_pkg.run', str(inputs),
+            '--input-field', 'val', '--path', str(self.root), '--json', '--write', str(contract_path),
+        )
+        self.assertEqual(prop.returncode, 0, prop.stderr)
+        pdata = json.loads(prop.stdout)
+        mut_cand = next(c for c in pdata['candidates'] if c['target'] == 'mut_pkg.Processor.mutate')
+        self.assertTrue(mut_cand['returns_none'])
+        self.assertEqual(mut_cand['suggested_capture'], 'arg:1')
+        written_contract = json.loads(contract_path.read_text(encoding='utf-8'))
+        self.assertEqual(written_contract['checkpoints'][0]['capture'], 'arg:1')
+
+        # capture_py.py records the mutated arg after the call returns; arg:NAME also works.
+        cap = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
+        self.assertEqual(cap.returncode, 0, cap.stderr)
+        rows = [json.loads(line) for line in cap.stdout.splitlines()]
+        self.assertEqual(rows[0]['checkpoints'][0], {'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None})
+
+        written_contract['checkpoints'][0]['capture'] = 'arg:doc'
+        contract_path.write_text(json.dumps(written_contract), encoding='utf-8')
+        cap_named = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
+        self.assertEqual(cap_named.returncode, 0, cap_named.stderr)
+        self.assertEqual(cap_named.stdout, cap.stdout)
+
+        # verify.py perturbs the serialized snapshot for arg captures (doesn't break downstream finalize).
+        ver = self.run_tool('verify.py', str(contract_path), str(inputs), '--path', str(self.root), '--json')
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        self.assertEqual([c['status'] for c in json.loads(ver.stdout)['checkpoints']], ['OK', 'OK'])
+
+    def test_view_and_ignore_fields(self) -> None:
+        self.write_pkg('view_pkg', {
+            '__init__.py': '''
+                import xml.etree.ElementTree as ET
+
+                class Doc:
+                    def __init__(self, text):
+                        self.text = text
+                        self.reporter = {"stream": {"destination": "noisy"}}
+                    def pformat(self):
+                        return f"<doc>{self.text}</doc>"
+
+                def make_doc(text):
+                    return Doc(text)
+
+                def make_xml(text):
+                    el = ET.Element("p")
+                    el.text = text
+                    return el
+
+                def make_payload(text):
+                    return {
+                        "body": text,
+                        "meta": {"ts": 12345, "version": "1.0"},
+                        "items": [{"val": 1, "ts": 99}, {"val": 2, "ts": 100}],
+                        "zzz_whole": "ignored last key",
+                    }
+
+                def run(text):
+                    return make_doc(text), make_xml(text), make_payload(text)
+            ''',
+        })
+        contract = self.root / 'view.json'
+        contract.write_text(json.dumps({
+            'entry': 'view_pkg.run',
+            'input': 'text',
+            'checkpoints': [
+                {'name': 'doc', 'target': 'view_pkg.make_doc', 'view': '.pformat'},
+                {'name': 'xml', 'target': 'view_pkg.make_xml', 'view': 'xml.etree.ElementTree.tostring'},
+                {'name': 'payload', 'target': 'view_pkg.make_payload', 'ignore': ['meta.ts', 'items[].ts', 'zzz_whole']},
+            ],
+        }), encoding='utf-8')
+        inputs = self.write_jsonl('view_in.jsonl', [{'id': 'v1', 'text': 'hello'}])
+        cap = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root))
+        self.assertEqual(cap.returncode, 0, cap.stderr)
+        rec = json.loads(cap.stdout.strip())
+        by_name = {c['name']: c['value'] for c in rec['checkpoints']}
+        self.assertEqual(by_name['doc'], '<doc>hello</doc>')
+        self.assertEqual(by_name['xml'], {'__type__': 'bytes', 'hex': b'<p>hello</p>'.hex()})
+        self.assertEqual(by_name['payload'], {
+            'body': 'hello',
+            'items': [{'val': 1}, {'val': 2}],
+            'meta': {'version': '1.0'},
+        })
+        ver = self.run_tool('verify.py', str(contract), str(inputs), '--path', str(self.root), '--json')
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        self.assertEqual([c['status'] for c in json.loads(ver.stdout)['checkpoints']], ['OK', 'OK', 'OK'])
+
+    def test_join_four_error_cases_and_interleaved_call_order(self) -> None:
+        old_p = self.write_jsonl('e4_old.jsonl', [
+            {'id': 'both_same', 'checkpoints': [
+                {'name': 's1', 'value': None, 'error': 'ValueError: bad'},
+                {'name': 's2', 'value': 1, 'error': None},
+            ]},
+            {'id': 'only_new', 'checkpoints': [{'name': 's1', 'value': 1, 'error': None}]},
+            {'id': 'only_old', 'checkpoints': [{'name': 's1', 'value': None, 'error': 'ValueError: bad'}]},
+            {'id': 'both_diff', 'checkpoints': [{'name': 's1', 'value': None, 'error': 'ValueError: old'}]},
+        ])
+        new_p = self.write_jsonl('e4_new.jsonl', [
+            {'id': 'both_same', 'checkpoints': [
+                {'name': 's1', 'value': None, 'error': 'ValueError: bad'},
+                {'name': 's2', 'value': 999, 'error': None},
+            ]},
+            {'id': 'only_new', 'checkpoints': [{'name': 's1', 'value': None, 'error': 'RuntimeError: boom'}]},
+            {'id': 'only_old', 'checkpoints': [{'name': 's1', 'value': 42, 'error': None}]},
+            {'id': 'both_diff', 'checkpoints': [{'name': 's1', 'value': None, 'error': 'TypeError: new'}]},
+        ])
+        j = self.run_tool('join.py', str(old_p), str(new_p))
+        self.assertEqual(j.returncode, 0, j.stderr)
+        rows = {r['id']: r for r in (json.loads(line) for line in j.stdout.splitlines())}
+
+        # 1. Both error identically -> expected == actual == {"__error__": msg}, error null, stops line, passes.
+        self.assertEqual(rows['both_same']['stages'], [
+            {'name': 's1', 'expected': {'__error__': 'ValueError: bad'}, 'actual': {'__error__': 'ValueError: bad'}, 'error': None},
+        ])
+        # 2. Only new errors -> error = new message.
+        self.assertEqual(rows['only_new']['stages'][0]['error'], 'RuntimeError: boom')
+        # 3. Only old errors -> expected = {"__error__": old}, actual = new value, error null.
+        self.assertEqual(rows['only_old']['stages'], [
+            {'name': 's1', 'expected': {'__error__': 'ValueError: bad'}, 'actual': 42, 'error': None},
+        ])
+        # 4. Both error differently -> error = new message.
+        self.assertEqual(rows['both_diff']['stages'][0]['error'], 'TypeError: new')
+
+        # Feed into fingerprint.py: both_same passes, other 3 fail with expected kinds.
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json'], input=j.stdout, capture_output=True, text=True)
+        self.assertEqual(fp.returncode, 0, fp.stderr)
+        fp_data = json.loads(fp.stdout)
+        self.assertEqual(fp_data['pass_ids'], ['both_same'])
+        keys = {g['ids'][0]: g['key'] for g in fp_data['groups']}
+        self.assertEqual(keys['only_new'], 's1 | - | error | RuntimeError')
+        self.assertEqual(keys['only_old'], 's1 | - | changed | object->number')
+        self.assertEqual(keys['both_diff'], 's1 | - | error | TypeError')
+
+        # Same 4 rules in join.py check.
+        for cid, want_stage in [('both_same', None), ('only_new', 's1'), ('only_old', 's1'), ('both_diff', 's1')]:
+            chk = self.run_tool('join.py', 'check', str(old_p), str(new_p), '--id', cid)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            self.assertEqual(json.loads(chk.stdout)['stage'], want_stage, cid)
+
+        # Interleaved per-item stages: parse#1, calc#1, parse#2, calc#2.
+        # Item 1's calc#1 differs AND item 2's parse#2 differs -> first differing stage MUST be calc#1.
+        il_old = self.write_jsonl('il_old.jsonl', [{
+            'id': 'i1',
+            'checkpoints': [
+                {'name': 'parse#1', 'value': 1, 'error': None},
+                {'name': 'calc#1', 'value': 10, 'error': None},
+                {'name': 'parse#2', 'value': 2, 'error': None},
+                {'name': 'calc#2', 'value': 20, 'error': None},
+            ],
+        }])
+        il_new = self.write_jsonl('il_new.jsonl', [{
+            'id': 'i1',
+            'checkpoints': [
+                {'name': 'parse#1', 'value': 1, 'error': None},
+                {'name': 'calc#1', 'value': 11, 'error': None},
+                {'name': 'parse#2', 'value': 99, 'error': None},
+                {'name': 'calc#2', 'value': 20, 'error': None},
+            ],
+        }])
+        c_il = self.root / 'il.json'
+        c_il.write_text(json.dumps({
+            'entry': 'x.run', 'input': 'x',
+            'checkpoints': [{'name': 'parse', 'target': 'x.parse'}],
+        }), encoding='utf-8')
+        il_j = self.run_tool('join.py', str(il_old), str(il_new), '--contract', str(c_il))
+        self.assertEqual(il_j.returncode, 0)
+        self.assertIn('checkpoint(s) not in contract: calc', il_j.stderr)
+        il_rec = json.loads(il_j.stdout.strip())
+        self.assertEqual([s['name'] for s in il_rec['stages']], ['parse#1', 'calc#1', 'parse#2', 'calc#2'])
+        il_chk = self.run_tool('join.py', 'check', str(il_old), str(il_new))
+        self.assertEqual(json.loads(il_chk.stdout)['stage'], 'calc#1')
 
 
 if __name__ == '__main__':

@@ -119,46 +119,36 @@ def _validate_capture(records: list[dict[str, Any]], label: str) -> dict[str, di
 def _ordered_stage_names(
     old_cps: list[dict[str, Any]],
     new_cps: list[dict[str, Any]],
-    contract_order: list[str] | None,
 ) -> list[str]:
+    """Use the old capture's recorded sequence (return order), then append new-only names."""
     all_names: list[str] = []
     seen: set[str] = set()
-    for cp in old_cps + new_cps:
+    for cp in old_cps:
         name = cp['name']
         if name not in seen:
             seen.add(name)
             all_names.append(name)
+    for cp in new_cps:
+        name = cp['name']
+        if name not in seen:
+            seen.add(name)
+            all_names.append(name)
+    return all_names
 
-    if contract_order is not None:
-        base_rank = {base: idx for idx, base in enumerate(contract_order)}
-        fallback_rank: dict[str, int] = {}
-        next_rank = len(base_rank)
-        for name in all_names:
-            base, _ = _split_name(name)
-            if base not in base_rank and base not in fallback_rank:
-                fallback_rank[base] = next_rank
-                next_rank += 1
 
-        def sort_key(name: str) -> tuple[int, int]:
-            base, num = _split_name(name)
-            rank = base_rank[base] if base in base_rank else fallback_rank[base]
-            return (rank, num)
-
-        return sorted(all_names, key=sort_key)
-
-    base_order: dict[str, int] = {}
-    for name in all_names:
-        base, _ = _split_name(name)
-        if base not in base_order:
-            base_order[base] = len(base_order)
-    return sorted(all_names, key=lambda n: (base_order[_split_name(n)[0]], _split_name(n)[1]))
+def _norm_error(cp: dict[str, Any] | None) -> str | None:
+    if not cp:
+        return None
+    err = cp.get('error')
+    if err is None or err == '':
+        return None
+    return err if isinstance(err, str) else str(err)
 
 
 def join_pair(
     old_rec: dict[str, Any],
     new_rec: dict[str, Any],
     *,
-    contract_order: list[str] | None = None,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
     old_cps = old_rec['checkpoints']
@@ -167,20 +157,51 @@ def join_pair(
     new_map = {cp['name']: cp for cp in new_cps}
 
     stages: list[dict[str, Any]] = []
-    for name in _ordered_stage_names(old_cps, new_cps, contract_order):
+    for name in _ordered_stage_names(old_cps, new_cps):
         o = old_map.get(name)
         n = new_map.get(name)
-        o_err = o.get('error') if o else None
-        n_err = n.get('error') if n else None
-        err = n_err if (n_err is not None and n_err != '') else (o_err if (o_err is not None and o_err != '') else None)
+        o_err = _norm_error(o)
+        n_err = _norm_error(n)
+
+        if o_err is not None and n_err is not None:
+            if o_err == n_err:
+                stages.append({
+                    'name': name,
+                    'expected': {'__error__': o_err},
+                    'actual': {'__error__': n_err},
+                    'error': None,
+                })
+            else:
+                stages.append({
+                    'name': name,
+                    'expected': {'__error__': o_err},
+                    'actual': {'__error__': n_err},
+                    'error': n_err,
+                })
+            break
+        if n_err is not None:
+            stages.append({
+                'name': name,
+                'expected': o.get('value') if o else None,
+                'actual': None,
+                'error': n_err,
+            })
+            break
+        if o_err is not None:
+            stages.append({
+                'name': name,
+                'expected': {'__error__': o_err},
+                'actual': n.get('value') if n else None,
+                'error': None,
+            })
+            break
+
         stages.append({
             'name': name,
             'expected': o.get('value') if o else None,
             'actual': n.get('value') if n else None,
-            'error': err,
+            'error': None,
         })
-        if err is not None:
-            break
 
     return {
         'id': old_rec['id'],
@@ -198,7 +219,7 @@ def join_captures(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     old_map = _validate_capture(old_records, 'old')
     new_map = _validate_capture(new_records, 'new')
-    contract_order = [cp['name'] for cp in contract['checkpoints']] if contract else None
+    contract_names = {cp['name'] for cp in contract['checkpoints']} if contract else None
 
     warnings: list[str] = []
     missing_new = [rec['id'] for rec in old_records if rec['id'] not in new_map]
@@ -210,18 +231,28 @@ def join_captures(
         sample = ', '.join(missing_old[:5]) + (' ...' if len(missing_old) > 5 else '')
         warnings.append(f'WARNING: {len(missing_old)} id(s) missing on old side: {sample}')
 
+    unknown_names: set[str] = set()
     joined: list[dict[str, Any]] = []
     tags_lookup = tags_by_id or {}
     for old_rec in old_records:
         rec_id = old_rec['id']
         if rec_id not in new_map:
             continue
+        new_rec = new_map[rec_id]
+        if contract_names is not None:
+            for cp in old_rec['checkpoints'] + new_rec['checkpoints']:
+                base, _ = _split_name(cp['name'])
+                if base != '__entry__' and base not in contract_names:
+                    unknown_names.add(base)
         joined.append(join_pair(
             old_rec,
-            new_map[rec_id],
-            contract_order=contract_order,
+            new_rec,
             tags=tags_lookup.get(rec_id, []),
         ))
+
+    if unknown_names:
+        warnings.append(f'WARNING: checkpoint(s) not in contract: {", ".join(sorted(unknown_names))}')
+
     return joined, warnings
 
 
@@ -231,14 +262,13 @@ def check_pair(
     *,
     contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    contract_order = [cp['name'] for cp in contract['checkpoints']] if contract else None
-    joined = join_pair(old_rec, new_rec, contract_order=contract_order)
+    joined = join_pair(old_rec, new_rec)
     for stage in joined['stages']:
         if stage['error'] is not None:
             old_map = {cp['name']: cp for cp in old_rec['checkpoints']}
             new_map = {cp['name']: cp for cp in new_rec['checkpoints']}
-            o_err = (old_map.get(stage['name'], {}).get('error') or '').encode('utf-8')
-            n_err = (new_map.get(stage['name'], {}).get('error') or '').encode('utf-8')
+            o_err = (_norm_error(old_map.get(stage['name'])) or '').encode('utf-8')
+            n_err = (_norm_error(new_map.get(stage['name'])) or '').encode('utf-8')
             return {
                 'stage': stage['name'],
                 'field': '-',

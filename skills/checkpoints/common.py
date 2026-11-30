@@ -14,10 +14,94 @@ import xml.etree.ElementTree as ET
 DEFAULT_MAX_DEPTH = 6
 MEM_ADDR_RE = re.compile(r'0x[0-9a-fA-F]{6,16}\b')
 TIMESTAMP_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
+ARG_CAPTURE_RE = re.compile(r'^arg:(\d+|[A-Za-z_][A-Za-z0-9_]*)$')
 
 
 class CheckpointsError(Exception):
     pass
+
+
+def parse_ignore_path(pattern: str) -> list[str]:
+    """Parse a dot/[]/* ignore path (matching fingerprint.py's field syntax) into tokens."""
+    tokens: list[str] = []
+    for part in pattern.split('.'):
+        if not part:
+            continue
+        while part.endswith('[]'):
+            prefix = part[:-2]
+            if prefix:
+                tokens.append(prefix)
+                part = '[]'
+            break
+        if part == '[]':
+            tokens.append('[]')
+        elif '[]' in part:
+            # Handle chained arrays like items[][] or a[]b
+            idx = 0
+            while idx < len(part):
+                pos = part.find('[]', idx)
+                if pos == -1:
+                    if part[idx:]:
+                        tokens.append(part[idx:])
+                    break
+                if pos > idx:
+                    tokens.append(part[idx:pos])
+                tokens.append('[]')
+                idx = pos + 2
+        else:
+            tokens.append(part)
+    return tokens
+
+
+def _drop_path(value: Any, tokens: list[str]) -> Any:
+    if not tokens:
+        return value
+    head, rest = tokens[0], tokens[1:]
+    if head == '[]':
+        if isinstance(value, list):
+            if not rest:
+                return []
+            return [_drop_path(item, rest) for item in value]
+        return value
+    if isinstance(value, dict):
+        if not rest:
+            if head == '*':
+                return {}
+            return {k: v for k, v in value.items() if k != head}
+        if head == '*':
+            return {k: _drop_path(v, rest) for k, v in value.items()}
+        return {k: (_drop_path(v, rest) if k == head else v) for k, v in value.items()}
+    return value
+
+
+def apply_ignore(value: Any, patterns: list[str] | None) -> Any:
+    """Drop field paths from a serialized value."""
+    if not patterns:
+        return value
+    out = value
+    for pat in patterns:
+        tokens = parse_ignore_path(pat)
+        if tokens:
+            out = _drop_path(out, tokens)
+    return out
+
+
+def apply_view(value: Any, view_spec: str | None) -> Any:
+    """Transform a captured value using '.method' or a dotted function path before serialization."""
+    if not view_spec:
+        return value
+    if view_spec.startswith('.'):
+        method_name = view_spec[1:]
+        if not method_name or not hasattr(value, method_name):
+            raise CheckpointsError(f'view {view_spec!r}: {type(value).__name__} has no method {method_name!r}')
+        method = getattr(value, method_name)
+        if not callable(method):
+            raise CheckpointsError(f'view {view_spec!r}: attribute {method_name!r} is not callable')
+        return method()
+    _, _, fn = resolve_dotted(view_spec)
+    if not callable(fn):
+        raise CheckpointsError(f'view {view_spec!r} is not callable')
+    return fn(value)
 
 
 def canonical_json(value: Any) -> str:
@@ -214,6 +298,17 @@ def load_contract(path: str | Path) -> dict[str, Any]:
         if item['name'] in seen_names:
             raise CheckpointsError(f'contract {path}: duplicate checkpoint name {item["name"]!r}')
         seen_names.add(item['name'])
+        capture = item.get('capture', 'return')
+        if not isinstance(capture, str) or (capture != 'return' and not ARG_CAPTURE_RE.match(capture)):
+            raise CheckpointsError(
+                f'contract {path}: checkpoints[{idx}].capture must be "return", "arg:N", or "arg:NAME"'
+            )
+        ignore = item.get('ignore')
+        if ignore is not None and (not isinstance(ignore, list) or not all(isinstance(p, str) and p.strip() for p in ignore)):
+            raise CheckpointsError(f'contract {path}: checkpoints[{idx}].ignore must be a list of non-empty strings')
+        view = item.get('view')
+        if view is not None and (not isinstance(view, str) or not view.strip()):
+            raise CheckpointsError(f'contract {path}: checkpoints[{idx}].view must be a non-empty string')
     ser = data.get('serialize', {})
     if not isinstance(ser, dict):
         raise CheckpointsError(f'contract {path}: "serialize" must be an object')

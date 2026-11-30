@@ -41,6 +41,11 @@ History and grouping-health checks:
     PROPORTIONAL  two or more keys on one stage and field where most of each key's
                inputs (more than half) have the same actual/expected ratio (within 1%):
                one bug split across gap buckets
+    SHIFTED    two or more changed string keys on one stage and field with the same
+               nonzero length gap, differing only in offset bucket: one bug at
+               different positions
+    UNIVERSAL  one key covering at least 95% of all inputs: likely a global
+               difference (setting, header) or checkpoint noise
     INPUTS DIFFER  the previous run used a different set of input ids; SPLIT,
                MERGE and masking/regression need the same batch rerun, so
                SPLIT and MERGE are skipped and NEW groups count as unknown
@@ -69,6 +74,8 @@ DEFAULT_STUCK_RUNS = 3
 DEFAULT_TOO_FINE_LIMIT = 50
 PROPORTIONAL_TOL = 0.01
 PROPORTIONAL_SHARE = 0.5
+OFFSET_BUCKETS = frozenset({'0-15', '16-63', '64-255', '256+', 'end'})
+UNIVERSAL_SHARE = 0.95
 
 
 class FingerprintError(Exception):
@@ -345,6 +352,62 @@ def proportional_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict
     return warnings
 
 
+def shifted_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Two or more changed string keys on one stage and field sharing a nonzero length gap
+    and differing only in offset bucket: probably one bug at different positions."""
+    by_len: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for key in grouped:
+        stage, field, kind, detail = key.split(' | ', 3)
+        if kind != 'changed':
+            continue
+        parts = detail.split()
+        if len(parts) != 2:
+            continue
+        offset_bucket, len_part = parts
+        if offset_bucket not in OFFSET_BUCKETS or not len_part.startswith('len') or len_part == 'len=0':
+            continue
+        by_len[(stage, field, len_part)].append(key)
+
+    warnings: list[dict[str, Any]] = []
+    for (stage, field, len_part), keys in sorted(by_len.items()):
+        if len(keys) >= 2:
+            sorted_keys = sorted(keys)
+            warnings.append({
+                'type': 'SHIFTED',
+                'keys': sorted_keys,
+                'stage': stage,
+                'field': field,
+                'len_gap': len_part,
+                'message': (
+                    f'SHIFTED: {len(sorted_keys)} keys on {stage} | {field} share {len_part} '
+                    'and differ only in offset bucket; probably one bug at different positions'
+                ),
+            })
+    return warnings
+
+
+def universal_warnings(groups_out: list[dict[str, Any]], total: int) -> list[dict[str, Any]]:
+    """One key covering at least 95% of all inputs: likely a global difference or checkpoint noise."""
+    if total < 2:
+        return []
+    warnings: list[dict[str, Any]] = []
+    for group in groups_out:
+        count = group['count']
+        if count >= 2 and (count / total) >= UNIVERSAL_SHARE:
+            warnings.append({
+                'type': 'UNIVERSAL',
+                'key': group['key'],
+                'count': count,
+                'total': total,
+                'message': (
+                    f'UNIVERSAL: {group["key"]} covers {count}/{total} ({format_pct(count / total)}) inputs: '
+                    'every input fails the same way; probably a global difference (a setting, a header) '
+                    "or noise in the checkpoint; check the checkpoint's view/ignore before assigning a worker"
+                ),
+            })
+    return warnings
+
+
 def fingerprint_record(record: dict[str, Any]) -> str | None:
     """Return the fingerprint key for a failing record, or None if all stages pass."""
     stages = record.get('stages')
@@ -608,6 +671,8 @@ def summarize(
     warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit,
                                 same_inputs=same_inputs)
     warnings.extend(proportional_warnings(grouped))
+    warnings.extend(shifted_warnings(grouped))
+    warnings.extend(universal_warnings(groups_out, len(records)))
 
     return {
         'total': len(records),

@@ -31,6 +31,19 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
 function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -73,16 +86,12 @@ export function serialize(
   }
   if (obj instanceof Set) {
     const items = Array.from(obj, (item) => serialize(item, maxDepth, nextDepth, nextSeen));
-    items.sort((a, b) => {
-      const sa = canonicalJson(a);
-      const sb = canonicalJson(b);
-      return sa < sb ? -1 : sa > sb ? 1 : 0;
-    });
+    items.sort((a, b) => compareCodePoints(canonicalJson(a), canonicalJson(b)));
     return items;
   }
   if (obj instanceof Map) {
     const entries = Array.from(obj.entries()).map(([k, v]) => [String(k), v] as const);
-    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    entries.sort((a, b) => compareCodePoints(a[0], b[0]));
     const out: Record<string, unknown> = {};
     for (const [k, v] of entries) {
       out[k] = serialize(v, maxDepth, nextDepth, nextSeen);
@@ -97,7 +106,7 @@ export function serialize(
   if (!isPlain && !keys.includes("__type__")) {
     keys.push("__type__");
   }
-  keys.sort();
+  keys.sort(compareCodePoints);
 
   const out: Record<string, unknown> = {};
   for (const k of keys) {

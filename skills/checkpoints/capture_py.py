@@ -29,6 +29,8 @@ from common import (  # noqa: E402
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
     add_sys_paths,
+    apply_ignore,
+    apply_view,
     canonical_json,
     load_contract,
     load_jsonl,
@@ -39,11 +41,42 @@ from common import (  # noqa: E402
 
 
 class _RunState:
-    def __init__(self, max_depth: int, perturb: dict[str, Callable[[Any], Any]] | None = None) -> None:
+    def __init__(
+        self,
+        max_depth: int,
+        perturb: dict[str, Callable[[Any], Any]] | None = None,
+        perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
+    ) -> None:
         self.max_depth = max_depth
         self.perturb = perturb or {}
+        self.perturb_serialized = perturb_serialized or {}
         self.events: list[dict[str, Any]] = []
         self.error_recorded = False
+
+
+def _extract_captured(fn: Any, capture_spec: str, args: tuple[Any, ...], kwargs: dict[str, Any], result: Any) -> Any:
+    if capture_spec == 'return':
+        return result
+    arg_key = capture_spec[4:]
+    if arg_key.isdigit():
+        idx = int(arg_key)
+        if idx < len(args):
+            return args[idx]
+        sig = inspect.signature(fn)
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        param_names = list(sig.parameters.keys())
+        if idx >= len(param_names):
+            raise CheckpointsError(f'capture {capture_spec!r}: index {idx} out of range for {fn.__qualname__}')
+        return bound.arguments[param_names[idx]]
+    sig = inspect.signature(fn)
+    bound = sig.bind(*args, **kwargs)
+    bound.apply_defaults()
+    if arg_key in bound.arguments:
+        return bound.arguments[arg_key]
+    if arg_key in kwargs:
+        return kwargs[arg_key]
+    raise CheckpointsError(f'capture {capture_spec!r}: parameter {arg_key!r} not found in {fn.__qualname__}')
 
 
 def _format_error(exc: BaseException) -> str:
@@ -67,6 +100,7 @@ def capture_records(
     inputs: list[dict[str, Any]],
     *,
     perturb: dict[str, Callable[[Any], Any]] | None = None,
+    perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run contract['entry'] over inputs while recording all configured checkpoints."""
     entry_dotted = contract['entry']
@@ -84,45 +118,55 @@ def capture_records(
 
     try:
         # Resolve all targets first before patching.
-        resolved_targets: list[tuple[str, Any, str, Any]] = []
+        resolved_targets: list[tuple[dict[str, Any], Any, str, Any]] = []
         for spec in cp_specs:
             parent, attr_name, target_obj = resolve_dotted(spec['target'])
             if not callable(target_obj):
                 raise CheckpointsError(f'checkpoint target {spec["target"]!r} is not callable')
-            resolved_targets.append((spec['name'], parent, attr_name, target_obj))
+            resolved_targets.append((spec, parent, attr_name, target_obj))
 
-        for cp_name, parent, attr_name, target_obj in resolved_targets:
+        def _make_wrapper(fn: Any, spec: dict[str, Any]) -> Any:
+            name = spec['name']
+            capture_spec = spec.get('capture', 'return')
+            view_spec = spec.get('view')
+            ignore_paths = spec.get('ignore')
+
+            @functools.wraps(fn)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                state = active_state[0]
+                if state is None:
+                    return fn(*args, **kwargs)
+                try:
+                    result = fn(*args, **kwargs)
+                except Exception as exc:
+                    if not state.error_recorded:
+                        state.events.append({'name': name, 'value': None, 'error': _format_error(exc)})
+                        state.error_recorded = True
+                    raise
+                if capture_spec == 'return' and name in state.perturb:
+                    result = state.perturb[name](result)
+                if not state.error_recorded:
+                    captured = _extract_captured(fn, capture_spec, args, kwargs, result)
+                    viewed = apply_view(captured, view_spec)
+                    serialized = serialize(viewed, max_depth=state.max_depth)
+                    serialized = apply_ignore(serialized, ignore_paths)
+                    if name in state.perturb_serialized:
+                        serialized = state.perturb_serialized[name](serialized)
+                    state.events.append({
+                        'name': name,
+                        'value': serialized,
+                        'error': None,
+                    })
+                return result
+            return wrapper
+
+        for spec, parent, attr_name, target_obj in resolved_targets:
             raw_descriptor = parent.__dict__.get(attr_name) if isinstance(parent, type) else None
             is_static = isinstance(raw_descriptor, staticmethod)
             is_class = isinstance(raw_descriptor, classmethod)
             func_to_wrap = raw_descriptor.__func__ if (is_static or is_class) else target_obj
 
-            @functools.wraps(func_to_wrap)
-            def _make_wrapper(fn: Any, name: str) -> Any:
-                @functools.wraps(fn)
-                def wrapper(*args: Any, **kwargs: Any) -> Any:
-                    state = active_state[0]
-                    if state is None:
-                        return fn(*args, **kwargs)
-                    try:
-                        result = fn(*args, **kwargs)
-                    except Exception as exc:
-                        if not state.error_recorded:
-                            state.events.append({'name': name, 'value': None, 'error': _format_error(exc)})
-                            state.error_recorded = True
-                        raise
-                    if name in state.perturb:
-                        result = state.perturb[name](result)
-                    if not state.error_recorded:
-                        state.events.append({
-                            'name': name,
-                            'value': serialize(result, max_depth=state.max_depth),
-                            'error': None,
-                        })
-                    return result
-                return wrapper
-
-            wrapped_fn = _make_wrapper(func_to_wrap, cp_name)
+            wrapped_fn = _make_wrapper(func_to_wrap, spec)
             if is_static:
                 replacement: Any = staticmethod(wrapped_fn)
                 original_for_restore: Any = raw_descriptor
@@ -150,14 +194,14 @@ def capture_records(
                             patches.append((mod, k, v))
                             setattr(mod, k, replacement)
 
-            # Re-fetch entry_fn in case entry itself was patched or is in a patched module.
+        # Re-fetch entry_fn in case entry itself was patched or is in a patched module.
         _, _, entry_fn = resolve_dotted(entry_dotted)
 
         results: list[dict[str, Any]] = []
         for idx, rec in enumerate(inputs, 1):
             if input_field not in rec:
                 raise CheckpointsError(f'input record {rec["id"]!r} (row {idx}): missing field {input_field!r}')
-            state = _RunState(max_depth=max_depth, perturb=perturb)
+            state = _RunState(max_depth=max_depth, perturb=perturb, perturb_serialized=perturb_serialized)
             active_state[0] = state
             arg = copy.deepcopy(rec[input_field])
             try:

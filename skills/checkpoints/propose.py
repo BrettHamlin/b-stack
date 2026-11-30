@@ -130,10 +130,14 @@ def propose(
     direct_callees: dict[str, list[str]] = defaultdict(list)
     direct_callees_seen: dict[str, set[str]] = defaultdict(set)
     pass1_outputs: dict[str, list[list[str]]] = defaultdict(list)
+    none_returns: Counter[str] = Counter()
+    total_returns: Counter[str] = Counter()
+    mutated_args: dict[str, Counter[int]] = defaultdict(Counter)
+    arg_snap_depth = min(max_depth, 3)
 
     for rec in inputs:
         arg = copy.deepcopy(rec[input_field])
-        frame_stack: list[tuple[Any, str | None]] = []
+        frame_stack: list[tuple[Any, str | None, list[tuple[int, str, str]] | None]] = []
         in_entry = False
         entry_depth = 0
         input_counts: Counter[str] = Counter()
@@ -146,7 +150,7 @@ def propose(
                     if entry_code is None or frame.f_code is entry_code:
                         in_entry = True
                         entry_depth = 0
-                        frame_stack.append((frame, None))
+                        frame_stack.append((frame, None, None))
                     return
                 entry_depth += 1
                 info = _frame_dotted(frame, target_pkg)
@@ -164,13 +168,23 @@ def propose(
                         first_order.append(dotted)
                         locations[dotted] = (info[1], info[2])
                     input_counts[dotted] += 1
-                    frame_stack.append((frame, dotted))
+                    arg_snaps: list[tuple[int, str, str]] = []
+                    code = frame.f_code
+                    for idx_a in range(code.co_argcount):
+                        pname = code.co_varnames[idx_a]
+                        if pname in frame.f_locals:
+                            try:
+                                snap = canonical_json(serialize(frame.f_locals[pname], max_depth=arg_snap_depth))
+                                arg_snaps.append((idx_a, pname, snap))
+                            except Exception:
+                                pass
+                    frame_stack.append((frame, dotted, arg_snaps))
                 else:
-                    frame_stack.append((frame, None))
+                    frame_stack.append((frame, None, None))
             elif event == 'return':
                 if not in_entry or not frame_stack:
                     return
-                top_frame, dotted = frame_stack[-1]
+                top_frame, dotted, arg_snaps = frame_stack[-1]
                 if top_frame is not frame:
                     return
                 frame_stack.pop()
@@ -179,6 +193,18 @@ def propose(
                     return
                 entry_depth -= 1
                 if dotted is not None:
+                    total_returns[dotted] += 1
+                    if event_arg is None:
+                        none_returns[dotted] += 1
+                        if arg_snaps:
+                            for idx_a, pname, before_snap in arg_snaps:
+                                if pname in frame.f_locals:
+                                    try:
+                                        after_snap = canonical_json(serialize(frame.f_locals[pname], max_depth=arg_snap_depth))
+                                        if after_snap != before_snap:
+                                            mutated_args[dotted][idx_a] += 1
+                                    except Exception:
+                                        pass
                     ser = serialize(event_arg, max_depth=max_depth)
                     encoded = canonical_json(ser)
                     output_types[dotted][type(event_arg).__name__] += 1
@@ -301,12 +327,19 @@ def propose(
         code_share = (len(candidate_lines[dotted]) / total_lines_count) if total_lines_count > 0 else 0.0
         too_coarse = code_share > TOO_COARSE_THRESHOLD
         sub_checkpoints = direct_callees.get(dotted, []) if too_coarse else []
+        returns_none = total_returns[dotted] > 0 and (none_returns[dotted] / total_returns[dotted]) > 0.5
+        suggested_capture: str | None = None
+        if returns_none and mutated_args[dotted]:
+            best_idx = sorted(mutated_args[dotted].items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            suggested_capture = f'arg:{best_idx}'
 
         flags: list[str] = []
         if not deterministic:
             flags.append('NONDETERMINISTIC')
         if too_coarse:
             flags.append('TOO COARSE')
+        if returns_none:
+            flags.append(f'returns-none(capture:{suggested_capture})' if suggested_capture else 'returns-none')
         cand_ser_warnings = sorted(ser_warnings[dotted])
         if cand_ser_warnings:
             flags.append('ser:' + ','.join(cand_ser_warnings))
@@ -337,6 +370,8 @@ def propose(
             'deterministic': deterministic,
             'code_share': round(code_share, 4),
             'too_coarse': too_coarse,
+            'returns_none': returns_none,
+            'suggested_capture': suggested_capture,
             'sub_checkpoints': sub_checkpoints,
             'serialization_warnings': cand_ser_warnings,
             'flags': flags,
@@ -356,20 +391,23 @@ def propose(
 
 
 def build_contract(result: dict[str, Any], *, max_depth: int = DEFAULT_MAX_DEPTH) -> dict[str, Any]:
+    checkpoints = []
+    for c in result['candidates']:
+        entry: dict[str, Any] = {
+            'name': c['name'],
+            'target': c['target'],
+            'why': c['why'],
+        }
+        if c.get('suggested_capture'):
+            entry['capture'] = c['suggested_capture']
+        checkpoints.append(entry)
     return {
         'entry': result['entry'],
         'input': result['input'],
         'serialize': {
             'max_depth': max_depth,
         },
-        'checkpoints': [
-            {
-                'name': c['name'],
-                'target': c['target'],
-                'why': c['why'],
-            }
-            for c in result['candidates']
-        ],
+        'checkpoints': checkpoints,
     }
 
 

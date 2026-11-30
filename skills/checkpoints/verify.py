@@ -132,7 +132,12 @@ def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> d
             })
             continue
 
-        perturbed = capture_records(contract, inputs, perturb={cp_name: perturb_value})
+        capture_spec = cp.get('capture', 'return')
+        use_snapshot_perturb = capture_spec != 'return' or bool(cp.get('view')) or bool(cp.get('ignore'))
+        if use_snapshot_perturb:
+            perturbed = capture_records(contract, inputs, perturb_serialized={cp_name: perturb_value})
+        else:
+            perturbed = capture_records(contract, inputs, perturb={cp_name: perturb_value})
         diff_count = 0
         mislocalized_stage: str | None = None
         mislocalized_id: str | None = None

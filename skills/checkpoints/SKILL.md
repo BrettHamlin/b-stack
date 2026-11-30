@@ -10,7 +10,7 @@ When porting or migrating a system against an old answer key, record what each p
 ## Workflow
 
 1. **Propose** (`propose.py`): run the old entry point on a sample of inputs to measure its direct package callees, call counts, output sizes, determinism, and line coverage.
-2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, and trim or adjust `checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
+2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, choose `capture`/`view`/`ignore` where needed, and trim `checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
 3. **Verify** (`verify.py`): run the old side twice (self-vs-self) and once per checkpoint with a planted perturbation to confirm every checkpoint is deterministic, visible, and localized.
 4. **Capture**: run `capture_py.py` on the old side and call `record.ts` at the same stage boundaries on the new side.
 5. **Join**: run `join.py` to produce `fingerprint.py`'s JSONL, or `join.py check` for a sub-second single-input diff in the inner loop.
@@ -28,23 +28,40 @@ Both sides must emit the same checkpoint names in the same data shape.
   },
   "checkpoints": [
     {"name": "parse", "target": "payroll.parse_record", "why": "Turns raw input text into typed fields"},
-    {"name": "totals", "target": "payroll.compute_totals", "why": "Sums line items and tax before rules"}
+    {"name": "mutate", "target": "payroll.apply_in_place", "capture": "arg:0", "view": ".to_dict", "ignore": ["meta.timestamp"], "why": "Applies rules to the record in place"}
   ]
 }
 ```
 
 - `entry`: dotted path of the Python function that runs one input (e.g. `payroll.run_payroll`).
 - `input`: JSONL field name passed as the single argument to `entry`.
-- `checkpoints`: ordered list of `{name, target, why}`. `target` is a dotted function or class-method path on the old side; `name` is the stage name both sides emit; `why` is filled by the agent in one line after reading the function.
+- `checkpoints`: ordered list of `{name, target, why, capture?, view?, ignore?}`:
+  - `target`: dotted function or class-method path on the old side.
+  - `name`: stage name both sides emit.
+  - `why`: one-line explanation filled by the agent after reading the function.
+  - `capture` (optional, default `"return"`): what to record after the target returns:
+    - `"return"`: the return value.
+    - `"arg:N"`: positional argument `N` after the call returns (counting `self` as `0` for methods), for stages that mutate an argument in place and return `None`.
+    - `"arg:NAME"`: named parameter or keyword argument bound via `inspect.signature`, serialized after the call returns.
+  - `view` (optional): a representation to compare instead of the raw value. `".method"` calls that method with no arguments (e.g. `".pformat"`); a dotted function path calls that function with the captured value (e.g. `"xml.etree.ElementTree.tostring"`). The view's result is serialized.
+  - `ignore` (optional): list of field paths to drop after serialization, using the same path syntax `fingerprint.py` prints (dot-separated segments, `*` for any one dict key, `[]` for list items, e.g. `"reporter.stream.destination"`, `"items[].timestamp"`).
 - `serialize`: optional settings (`max_depth`, default `6`). Serialization rules (matched by `capture_py.py` and `record.ts`):
-  - dict/Map keys sorted by string key;
-  - sets sorted by canonical JSON;
+  - dict/Map keys sorted by Unicode code point;
+  - sets sorted by canonical JSON (Unicode code point order);
   - tuples serialized as arrays;
   - `xml.etree.ElementTree.Element` serialized as `{tag, attrib, text, tail, children}`;
   - bytes serialized as `{"__type__": "bytes", "hex": "..."}`;
   - other objects serialized as `{"__type__": "<ClassName>", ...}` up to `max_depth`, with `<cycle:ClassName>` and `<max_depth:ClassName>` sentinels;
   - finite floats kept as-is (non-finite floats stringified);
   - compact JSON with sorted keys for deterministic output.
+
+Cross-language limits to keep in mind:
+- Integers above `2^53` lose precision on the TypeScript side (`number` is IEEE-754 double); stringify large integers in a `view` if exact comparison matters.
+- Object serialization records `"__type__"` from the runtime class name, so either match class names on the new side or use a `view` that produces plain data (dicts, lists, strings, numbers).
+
+## Compare what matters
+
+Internal Python objects often drag in settings, caches, loggers, and reporter streams that differ on every input or have no equivalent on the new side. Prefer a public, plain-data representation (`view`, such as `".pformat"` for a doctree or a serialization function) or drop noisy internal fields with `ignore`. The new side must emit the same view and drop the same ignored fields so both sides compare only meaningful stage output.
 
 ## 1. Propose candidates (`propose.py`)
 
@@ -57,15 +74,16 @@ Options:
 - `--depth N` (default `1`): call depth from `entry` to include (`--depth 2` or higher when `entry` is a thin wrapper).
 - `--package PKG`: package prefix to trace (defaults to the top-level package of `--entry`).
 - `--json`: emit machine-readable JSON instead of the table.
-- `--write FILE`: write a starter `checkpoints.json` with empty `why` fields.
+- `--write FILE`: write a starter `checkpoints.json` with empty `why` fields (and `capture: "arg:N"` when a `returns-none` candidate mutates argument `N`).
 
 The table reports `order`, `target`, defining `location` (`file:line`), `calls` (`min/median/max` per input), `reach` (share of inputs reaching it), `type`, median `size`, `det` (determinism across two runs), `code%` (share of executed package lines running under it), `flags`, and an empty `why` column.
 
 - **TOO COARSE**: flagged when one candidate covers more than 50% of executed package lines; direct package callees are listed as suggested sub-checkpoints.
 - **MONOLITH**: flagged when `entry` calls fewer than 2 package functions at the chosen depth; add seams or refactor into stages first (or inspect deeper with `--depth`).
+- **`returns-none`**: flagged when a candidate returns `None` on most calls; if a positional argument's serialized snapshot changed during the call, `propose.py` suggests `capture:arg:N`.
 - **Serialization warnings** (`ser:...`): flags return values containing objects, sets, XML elements, memory addresses (`0x...`), or timestamps.
 
-After running `propose.py --write checkpoints.json`, read each candidate function, fill its `why` field in one line, and drop helper calls that are not real stage boundaries.
+After running `propose.py --write checkpoints.json`, read each candidate function, fill its `why` field in one line, add `view`/`ignore`/`capture` as needed, and drop helper calls that are not real stage boundaries.
 
 ## 2. Verify the contract (`verify.py`)
 
@@ -76,10 +94,12 @@ python3 <this skill's folder>/verify.py checkpoints.json sample.jsonl --path src
 Runs two mechanical checks:
 
 1. **Self-vs-self**: captures the old side twice and reports `NONDETERMINISTIC` for any checkpoint whose output differs between runs.
-2. **Planted change**: for each checkpoint in turn, perturbs its return value (number `+1`, string `+'x'`, list/tuple drops last item, dict drops one key, bool flips, set drops one item, object/Element adds a marker), joins against the clean capture, and checks that the first differing stage is that checkpoint:
+2. **Planted change**: for each checkpoint in turn, perturbs what is captured (number `+1`, string `+'x'`, list/tuple drops last item, dict drops one key, bool flips, set drops one item, object/Element adds a marker), joins against the clean capture, and checks that the first differing stage is that checkpoint:
    - `OK`: first difference is this checkpoint.
-   - `NOT LOCALIZED`: first difference appeared at another checkpoint (wrong order in `checkpoints.json`, or a nested helper listed after its caller).
+   - `NOT LOCALIZED`: first difference appeared at another checkpoint (for example, perturbing a later stage leaked through shared module state into an earlier stage on a subsequent input).
    - `INVISIBLE`: perturbation produced no difference on any input (never reached or lost in serialization).
+
+For `arg:*` captures (and checkpoints with a `view`), `verify.py` perturbs the serialized snapshot rather than the live object so downstream code is not affected; in that case `verify.py` checks visibility and serialization, not downstream effect.
 
 Exits `0` only if every checkpoint is `OK`.
 
@@ -97,7 +117,7 @@ Monkeypatching limit: `capture_py.py` patches the target attribute on its defini
 
 ### New side (TypeScript: `record.ts`)
 
-Import `record.ts` in the new implementation's harness (works in Bun or Node with no external dependencies) and call `checkpoint(name, value)` at each stage boundary with the same names as `checkpoints.json`:
+Import `record.ts` in the new implementation's harness (works in Bun or Node with no external dependencies) and call `checkpoint(name, value)` at each stage boundary with the same names, views, and ignored fields as `checkpoints.json`:
 
 ```ts
 import { begin, checkpoint, end, setOutput } from "./record.ts";
@@ -123,8 +143,13 @@ python3 <this skill's folder>/join.py old.jsonl new.jsonl \
 ```
 
 Joins old and new captures by `id` into `fingerprint.py`'s JSONL format:
-- stages ordered by `checkpoints.json` (`name#n` kept in call order);
-- `expected` from old, `actual` from new, `error` carried over, stopping each line after the first error;
+- stages keep the old capture's recorded return order (so per-item interleaved stages like `parse#1`, `calc#1`, `parse#2`, `calc#2` and inner-before-outer calls stay in causal order), followed by any names only the new side has;
+- `--contract` validates checkpoint names and warns on stderr if any name is not in the contract;
+- error matching rules (applied identically by `join.py` and `join.py check`, stopping the line at the first error on either side):
+  - both sides error with the same string: `expected = actual = {"__error__": msg}`, `error: null` (passes);
+  - only new side errors: `error` = new message (fingerprint kind `error`);
+  - only old side errors: `expected = {"__error__": old_msg}`, `actual` = new value, `error: null`;
+  - both sides error with different strings: `error` = new message;
 - `tags` copied from `--inputs` when provided;
 - ids missing on either side reported as a warning on stderr.
 
