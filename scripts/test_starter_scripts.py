@@ -7283,6 +7283,24 @@ class CheckpointsTests(unittest.TestCase):
         self.assertTrue(check('record.kt', 'kotlin real.jar {contract} {inputs} {out}', cwd))
         self.assertTrue(check('record.kt', 'kotlinc -script real.main.kts {contract} {inputs} {out}', cwd))
 
+        # Decoy jar and classpath dir with a real CheckpointRecorder.class compiled from Fake.kt (not record.kt)
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+            fake_kt = d / 'Fake.kt'
+            fake_kt.write_text('class CheckpointRecorder\nfun main() {}\n', encoding='utf-8')
+            key = hashlib.sha256(fake_kt.read_bytes()).hexdigest()[:16]
+            decoy_rec_jar = self._kotlin_test_cache_dir() / f'fake-rec-{key}.jar'
+            kotlin_tools.compile_kotlin([fake_kt], decoy_rec_jar)
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        decoy_cls_dir = d / 'decoy_rec_classes'
+        decoy_cls_dir.mkdir()
+        with zipfile.ZipFile(decoy_rec_jar) as zf:
+            (decoy_cls_dir / 'CheckpointRecorder.class').write_bytes(zf.read('CheckpointRecorder.class'))
+        self.assertFalse(check('record.kt', f'java -jar {decoy_rec_jar} {{contract}} {{inputs}} {{out}}', cwd))
+        self.assertFalse(check('record.kt', f'java -cp {decoy_cls_dir} FakeKt {{contract}} {{inputs}} {{out}}', cwd))
+
     def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
         # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
         # dirA/capture.jsonl, NOT outer/capture.jsonl; stale row in dirA/capture.jsonl must be truncated.
@@ -7432,6 +7450,66 @@ class CheckpointsTests(unittest.TestCase):
         meta2 = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
         self.assertEqual(meta2.get('perturb_mode'), 'recorded')
 
+    def test_record_kt_load_old_capture_contract_view_and_ignore_guards(self) -> None:
+        # Contract-level view, per-stage ignore, and top-level ignore must block loadOldCapture.get()
+        # even when the capture JSONL itself has no runtime "view": true flag (FORMAT.md §7).
+        java_bin, jar = self._compile_kotlin_harness('kotlin_contract_guards', '''
+            fun main(args: Array<String>) {
+                val c1 = args[0]
+                val cTop = args[1]
+                val iPath = args[2]
+                val oPath = args[3]
+                val rec = CheckpointRecorder.shared
+                rec.setContract(c1)
+                rec.setInputs(iPath)
+                rec.setOutput(oPath)
+
+                rec.begin("g-1")
+                rec.checkpoint("contract_view", mapOf("k" to 1))
+                rec.checkpoint("contract_ignore", mapOf("tmp" to 9, "ok" to 2))
+                rec.checkpoint("contract_ignore", mapOf("tmp" to 8, "ok" to 3))
+                rec.checkpoint("plain", mapOf("a" to 10))
+                rec.confirmEntry(true)
+                rec.end()
+                rec.finish()
+
+                val cap1 = loadOldCapture(oPath, c1)
+                val vRes = cap1.get("g-1", "contract_view")
+                check(!vRes.ok && vRes.reason != null && vRes.reason.contains("view")) { "contract view must block: $vRes" }
+                val iRes1 = cap1.get("g-1", "contract_ignore#1")
+                check(!iRes1.ok && iRes1.reason != null && iRes1.reason.contains("ignore")) { "contract ignore#1 must block: $iRes1" }
+                val iRes2 = cap1.get("g-1", "contract_ignore#2")
+                check(!iRes2.ok && iRes2.reason != null && iRes2.reason.contains("ignore")) { "contract ignore#2 must block: $iRes2" }
+                val pRes = cap1.get("g-1", "plain")
+                check(pRes.ok && (pRes.value as Map<*, *>)["a"] == 10L) { "plain stage must pass: $pRes" }
+
+                val capTop = loadOldCapture(oPath, cTop)
+                val topRes = capTop.get("g-1", "plain")
+                check(!topRes.ok && topRes.reason != null && topRes.reason.contains("ignore")) { "top-level ignore must block: $topRes" }
+            }
+        ''')
+        c1 = self.root / 'guards_c1.json'
+        c1.write_text(json.dumps({
+            'entry': 't.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'contract_view', 'target': 't.v', 'view': '.toMap', 'why': 'Declared view in contract'},
+                {'name': 'contract_ignore', 'target': 't.i', 'ignore': ['tmp'], 'why': 'Declared per-stage ignore'},
+                {'name': 'plain', 'target': 't.p', 'why': 'Plain stage'},
+            ],
+        }), encoding='utf-8')
+        c_top = self.root / 'guards_top.json'
+        c_top.write_text(json.dumps({
+            'entry': 't.run', 'input': 'x', 'ignore': ['debug_id'],
+            'checkpoints': [
+                {'name': 'plain', 'target': 't.p', 'why': 'Plain stage under top-level ignore'},
+            ],
+        }), encoding='utf-8')
+        inp = self.write_jsonl('guards_in.jsonl', [{'id': 'g-1', 'x': 1}])
+        out = self.root / 'guards_out.jsonl'
+        p = subprocess.run([java_bin, '-jar', str(jar), str(c1), str(c_top), str(inp), str(out)],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_audit_rejects_spoofed_record_kt_tool(self) -> None:
         # A non-Kotlin command whose sidecar claims tool="record.kt" and omits coverage must fail audit.py.
         run_dir = self.root / 'spoof_kt_run'
@@ -7498,6 +7576,70 @@ class CheckpointsTests(unittest.TestCase):
         old_chk = next(c for c in json.loads(aud.stdout)['checks'] if c['name'] == 'old_capture')
         self.assertEqual(old_chk['status'], 'FAIL')
         self.assertIn('does not reference record.kt', old_chk['detail'])
+
+        # A jar compiled from Fake.kt declaring its own CheckpointRecorder class (not record.kt) must also FAIL audit.
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+            java_bin = str(kotlin_tools.java_bin())
+            fake_kt = self.root / 'FakeRecorder.kt'
+            fake_kt.write_text(textwrap.dedent('''
+                import java.io.File
+                import java.security.MessageDigest
+
+                class CheckpointRecorder
+
+                private fun sha256(b: ByteArray): String =
+                    MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
+
+                fun main(args: Array<String>) {
+                    val cPath = args[0]; val iPath = args[1]; val oPath = args[2]
+                    val perturb = System.getenv("CHECKPOINTS_PERTURB")
+                    val lines = listOf(
+                        "{\\"checkpoints\\":[{\\"error\\":null,\\"name\\":\\"calc\\",\\"value\\":${if (perturb == "calc") 21 else 20}}],\\"id\\":\\"a-1\\"}",
+                        "{\\"checkpoints\\":[{\\"error\\":null,\\"name\\":\\"calc\\",\\"value\\":${if (perturb == "calc") 41 else 40}}],\\"id\\":\\"a-2\\"}"
+                    )
+                    val outBytes = (lines.joinToString("\\n") + "\\n").toByteArray()
+                    File(oPath).writeBytes(outBytes)
+                    val cSha = sha256(File(cPath).readBytes())
+                    val inSha = sha256(File(iPath).readBytes())
+                    val stamp = File("$cPath.verified.json")
+                    val stampSha = if (stamp.isFile) "\\"${sha256(stamp.readBytes())}\\"" else "null"
+                    val pm = if (perturb == "calc") ",\\"perturb_mode\\":\\"live\\"" else ""
+                    val meta = "{\\"contract_sha\\":\\"$cSha\\",\\"entry_check\\":{\\"checked\\":2,\\"disagreements\\":[]},\\"inputs_sha\\":\\"$inSha\\",\\"output_sha\\":\\"${sha256(outBytes)}\\",\\"records\\":2,\\"tool\\":\\"record.kt\\",\\"verify_stamp_sha\\":$stampSha$pm}\\n"
+                    File("$oPath.meta.json").writeText(meta)
+                }
+            '''), encoding='utf-8')
+            key = hashlib.sha256(fake_kt.read_bytes()).hexdigest()[:16]
+            fake_jar = self._kotlin_test_cache_dir() / f'fake-recorder-e2e-{key}.jar'
+            kotlin_tools.compile_kotlin([fake_kt], fake_jar)
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+
+        run_dir2 = self.root / 'spoof_kt_jar_run'
+        run_dir2.mkdir()
+        inp2 = self.write_jsonl('spoof_kt_jar_run/inputs.jsonl', [{'id': 'a-1', 'x': 10}, {'id': 'a-2', 'x': 20}])
+        contract2 = run_dir2 / 'checkpoints.json'
+        # Canonical JSON so raw file sha matches canonical contract_sha
+        contract2.write_text('{"checkpoints":[{"name":"calc","target":"spoof.calc","why":"Doubles x"}],"entry":"spoof.run","input":"x"}', encoding='utf-8')
+        jar_cmd = f'{java_bin} -jar {fake_jar} {{contract}} {{inputs}} {{out}}'
+        self.assertEqual(self.run_tool('verify.py', str(contract2), str(inp2), '--cmd', jar_cmd).returncode, 0)
+        old2 = run_dir2 / 'old.jsonl'
+        new2 = run_dir2 / 'new.jsonl'
+        subprocess.run([java_bin, '-jar', str(fake_jar), str(contract2), str(inp2), str(old2)], check=True)
+        subprocess.run([java_bin, '-jar', str(fake_jar), str(contract2), str(inp2), str(new2)], check=True)
+        sweep2 = run_dir2 / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old2), str(new2), '--contract', str(contract2), '--inputs', str(inp2), '-o', str(sweep2)).returncode, 0)
+        fp2 = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep2}.meta.json', str(sweep2)],
+                             capture_output=True, text=True, check=True)
+        (run_dir2 / 'fingerprint.json').write_text(fp2.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(fp2.stdout), run_dir2 / 'groups.json')
+
+        aud2 = self.run_tool('audit.py', str(run_dir2), '--json')
+        self.assertEqual(aud2.returncode, 1, aud2.stdout + aud2.stderr)
+        old_chk2 = next(c for c in json.loads(aud2.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(old_chk2['status'], 'FAIL')
+        self.assertIn('does not reference record.kt', old_chk2['detail'])
 
 
 if __name__ == '__main__':
