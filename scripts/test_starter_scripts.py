@@ -4147,10 +4147,38 @@ class CheckpointsTests(unittest.TestCase):
         iso_meta['isolated'] = True
         new_meta_p.write_text(json.dumps(iso_meta), encoding='utf-8')
         self.assertEqual(audit_statuses()['isolated'], 'FAIL')
+        # An isolated sweep must be joined with --split-stages: the unsplit join fails 'join' even with --main.
+        unsplit = self.run_tool('audit.py', str(run_dir), '--main', str(main_dir), '--json')
+        self.assertEqual(unsplit.returncode, 1, unsplit.stdout)
+        self.assertEqual({c['name']: c['status'] for c in json.loads(unsplit.stdout)['checks']}['join'], 'FAIL')
+        saved = {f: f.read_bytes() for f in (sweep, Path(f'{sweep}.meta.json'), fp_path, groups_path)}
+        self.assertEqual(self.run_tool('join.py', str(old_cap), str(new_cap), '--contract', str(contract),
+                                       '--split-stages', '-o', str(sweep)).returncode, 0)
+        fp_split = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                                  capture_output=True, text=True, check=True)
+        fp_path.write_text(fp_split.stdout, encoding='utf-8')
+        split_data = json.loads(fp_split.stdout)
+        split_counts = {g['key']: g['count'] for g in split_data['groups']}
+        groups_path.write_text(json.dumps({
+            'groups': [{'name': 'mult', 'keys': [g['key'] for g in split_data['groups']], 'brief': 's2 multiplies by 3 instead of 2'}],
+            'warnings': [
+                {
+                    'warning_type': w['type'],
+                    'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                    'decision': 'accept',
+                    'reason': 'Confirmed ratio 1.5',
+                    'checked_inputs': sum(split_counts.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                    'unexplained_ids': [],
+                }
+                for w in split_data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+            ],
+        }), encoding='utf-8')
         with_main = self.run_tool('audit.py', str(run_dir), '--main', str(main_dir), '--json')
         self.assertEqual(with_main.returncode, 0, with_main.stdout)
         Path(f'{main_dir / "new.jsonl"}.meta.json').write_text(json.dumps(iso_meta), encoding='utf-8')
         self.assertEqual(self.run_tool('audit.py', str(run_dir), '--main', str(main_dir), '--json').returncode, 1)
+        for f, data in saved.items():
+            f.write_bytes(data)
         new_meta_p.write_text(orig_new_meta, encoding='utf-8')
 
         # 7g. Edit contract after verify -> verify_stamp fails
@@ -4555,7 +4583,8 @@ class CheckpointsTests(unittest.TestCase):
                 ],
             }
 
-        def build_run(folder: Path, rows: list[dict], *, isolated_from: Path | None = None) -> None:
+        def build_run(folder: Path, rows: list[dict], *, isolated_from: Path | None = None,
+                      split_stages: bool | None = None) -> None:
             folder.mkdir(parents=True, exist_ok=True)
             inp = folder / 'inputs.jsonl'
             inp.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
@@ -4577,7 +4606,7 @@ class CheckpointsTests(unittest.TestCase):
                 new_args += ['--isolated-from', str(isolated_from)]
             self.assertEqual(self.run_tool(*new_args).returncode, 0)
             join_args = ['join.py', str(old_cap), str(new_cap), '--contract', str(contract), '--inputs', str(inp), '-o', str(sweep)]
-            if isolated_from is not None:
+            if (isolated_from is not None) if split_stages is None else split_stages:
                 join_args.append('--split-stages')
             self.assertEqual(self.run_tool(*join_args).returncode, 0)
             fp_proc = subprocess.run(
@@ -4637,6 +4666,17 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(res_ni.returncode, 1)
         chk_ni = next(c for c in json.loads(res_ni.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(chk_ni['status'], 'FAIL')
+
+        # isolated/ joined without --split-stages fails: later bugs would still hide behind earlier ones.
+        no_split = self.root / 'hb_no_split'
+        shutil.copytree(work, no_split)
+        shutil.rmtree(no_split / 'isolated')
+        build_run(no_split / 'isolated', main_rows, isolated_from=no_split / 'run' / 'old.jsonl', split_stages=False)
+        res_ns = self.run_tool('audit.py', '--handback', str(no_split), '--json')
+        self.assertEqual(res_ns.returncode, 1, res_ns.stdout)
+        chk_ns = next(c for c in json.loads(res_ns.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertEqual(chk_ns['status'], 'FAIL')
+        self.assertIn('--split-stages', chk_ns['detail'])
 
     def test_planted_bug_selftest_passes(self) -> None:
         for seed in ('2', '3'):

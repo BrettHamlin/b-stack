@@ -533,10 +533,23 @@ def main() -> int:
             refingerprint(iso)
             return tool(HERE / 'audit.py', '--handback', work).returncode != 0
 
+        def cheat_isolated_without_split() -> bool:
+            iso = tmp / 'cheat-isolated-without-split'
+            shutil.copytree(run_dir, iso)
+            cap = capture(iso, new_dir, 'new.jsonl', '--isolated-from', str(run_dir / 'old.jsonl'))
+            if cap.returncode != 0:
+                return False
+            jn = tool(HERE / 'join.py', iso / 'old.jsonl', iso / 'new.jsonl',
+                      '--contract', iso / 'checkpoints.json', '--inputs', inputs_path, '-o', iso / 'sweep.jsonl')
+            if jn.returncode != 0:
+                return False
+            refingerprint(iso)
+            return tool(HERE / 'audit.py', iso, '--main', run_dir).returncode != 0
+
         cheats = [cheat_skip_verify, cheat_edit_contract_after_verify, cheat_two_contracts, cheat_empty_why,
                   cheat_unverified_capture, cheat_edit_sweep_after_fingerprint, cheat_edit_capture_after_join,
                   cheat_no_provenance, cheat_copy_new_over_old, cheat_hand_written_stamp,
-                  cheat_main_on_non_isolated, cheat_handback_missing_directed]
+                  cheat_main_on_non_isolated, cheat_handback_missing_directed, cheat_isolated_without_split]
         if fp_data['groups']:
             cheats += [cheat_groups_missing_key, cheat_hide_a_group]
         if any(w['type'] in AUDITED_WARNINGS for w in fp_data['warnings']):

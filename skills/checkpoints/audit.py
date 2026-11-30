@@ -381,6 +381,8 @@ def audit_run(
                 add('join', 'FAIL', f'join old_sha {str(j_data.get("old_sha"))[:12]} != {old_path.name} {cap_shas["old"][:12]}')
             elif cap_shas['new'] is not None and j_data.get('new_sha') != cap_shas['new']:
                 add('join', 'FAIL', f'join new_sha {str(j_data.get("new_sha"))[:12]} != {new_path.name} {cap_shas["new"][:12]}')
+            elif saw_isolated and j_data.get('split_stages') is not True:
+                add('join', 'FAIL', 'isolated-stage sweep joined without --split-stages; later bugs still hide behind earlier ones')
             else:
                 add('join', 'PASS', f'joined exact old ({cap_shas["old"][:12] if cap_shas["old"] else "?"}) and new ({cap_shas["new"][:12] if cap_shas["new"] else "?"})')
 
