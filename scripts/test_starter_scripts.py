@@ -3689,6 +3689,23 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(got, want)
         self.assertEqual(got, {'items': [{'v': 2}], 'keep': 1, 'nested': {'ok': 2}})
 
+    def test_record_ts_writes_exact_digits_for_large_integers(self) -> None:
+        bun = shutil.which('bun')
+        if not bun:
+            self.skipTest('bun not on PATH')
+        driver = self.root / 'bigint.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            begin("b");
+            checkpoint("n", {{ exact: 2 ** 60, safe: 42, rounded: 9007199254740993 }});
+            end();
+        '''), encoding='utf-8')
+        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        value = json.loads(proc.stdout.strip().splitlines()[-1])['checkpoints'][0]['value']
+        # 2**60 is a double exactly; 9007199254740993 isn't, and the double nearest it is 2**53.
+        self.assertEqual(value, {'exact': 2 ** 60, 'rounded': 2 ** 53, 'safe': 42})
+
     def test_record_ts_error_text_matches_capture_py(self) -> None:
         bun = shutil.which('bun')
         if not bun:

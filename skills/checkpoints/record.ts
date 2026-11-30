@@ -228,7 +228,15 @@ export function serialize(
   if (value === null || value === undefined) return null;
   const t = typeof value;
   if (t === "boolean" || t === "string") return value;
-  if (t === "number") return Number.isFinite(value) ? value : String(value);
+  if (t === "number") {
+    const n = value as number;
+    if (!Number.isFinite(n)) return String(n);
+    // JSON.stringify writes integers past 2^53 in shortest form (2^60 becomes 1152921504606847000),
+    // which Python reads back as a different integer. Write the exact digits the double holds.
+    const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+    if (Number.isInteger(n) && !Number.isSafeInteger(n) && raw) return raw(BigInt(n).toString());
+    return n;
+  }
   if (t === "bigint") return { __type__: "bigint", value: (value as bigint).toString() };
   if (t !== "object") return String(value);
 

@@ -65,7 +65,7 @@ Inputs are JSONL, one object per line with a string `id`, the field the contract
   - compact JSON with sorted keys for deterministic output.
 
 Cross-language limits to keep in mind:
-- Integers above `2^53` lose precision on the TypeScript side (`number` is IEEE-754 double); stringify large integers in a `view` if exact comparison matters.
+- Integers above `2^53`: a TypeScript `number` holds only the nearest double, and `record.ts` writes that double's exact digits (`JSON.stringify` alone would print 2^60 as `1152921504606847000`, a different integer to Python). A difference there means the new code's value really changed, or the input was already rounded when it was parsed; check which before calling it a bug.
 - Object serialization records `"__type__"` from the runtime class name, so either match class names on the new side or use a `view` that produces plain data (dicts, lists, strings, numbers).
 
 ## Compare what matters
