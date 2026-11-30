@@ -61,7 +61,7 @@ let entryChecked = 0;
 let entryDisagreements: string[] = [];
 let currentId: string | null = null;
 let lastId: string | null = null;
-let rowEntryConfirmed = false;
+let rowEntryConfirmedValue: boolean | null = null;
 let currentEvents: CheckpointEvent[] = [];
 let currentCallCounts = new Map<string, number>();
 let currentHasError = false;
@@ -102,7 +102,7 @@ function targetKey(filePath: string): string {
       return joined;
     }
   }
-  return path.resolve(cur);
+  throw new Error(`symlink resolution exceeded 16 hops for ${filePath}`);
 }
 
 export function setOutput(outPath: string | null): void {
@@ -118,7 +118,7 @@ export function setOutput(outPath: string | null): void {
   perturbMode = null;
   notIsolatedByName = new Map();
   lastId = null;
-  rowEntryConfirmed = false;
+  rowEntryConfirmedValue = null;
 }
 
 export function setIsolated(enabled: boolean = true): void {
@@ -141,8 +141,13 @@ export function confirmEntry(matches: boolean): void {
   if (id === null) {
     throw new Error("confirmEntry() called before begin(id)");
   }
-  if (rowEntryConfirmed) return;
-  rowEntryConfirmed = true;
+  if (rowEntryConfirmedValue !== null) {
+    if (rowEntryConfirmedValue !== matches) {
+      throw new Error(`conflicting confirmEntry() for ${id}: already confirmed as ${rowEntryConfirmedValue}, got ${matches}`);
+    }
+    return;
+  }
+  rowEntryConfirmedValue = matches;
   entryChecked += 1;
   if (!matches) {
     entryDisagreements.push(id);
@@ -206,6 +211,8 @@ function dropPath(value: unknown, tokens: string[]): unknown {
     return rest.length ? value.map((item) => dropPath(item, rest)) : [];
   }
   if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const isRaw = (JSON as unknown as { isRawJSON?: (v: unknown) => boolean }).isRawJSON;
+  if (isRaw && isRaw(value)) return value;
   const rec = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(rec)) {
@@ -330,6 +337,43 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
+function formatJsNumber(n: number): unknown {
+  if (!Number.isFinite(n)) {
+    if (Number.isNaN(n)) return "nan";
+    return n < 0 ? "-inf" : "inf";
+  }
+  const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+  if (Object.is(n, -0)) return raw ? raw("-0.0") : -0;
+  const absN = Math.abs(n);
+  if (Number.isInteger(n) && !Number.isSafeInteger(n) && absN < 1e16 && raw) {
+    return raw(BigInt(n).toString());
+  }
+  // Match Python repr(float): shortest round-trip, scientific notation when exp < -4 or exp >= 16, 2-digit padded exponent.
+  if (raw && (absN >= 1e16 || (n !== 0 && absN < 1e-4))) {
+    const sign = n < 0 ? "-" : "";
+    const absS = String(absN);
+    const eMatch = /^(\d+(?:\.\d+)?)e([+-])(\d+)$/.exec(absS);
+    if (eMatch) {
+      const exp = eMatch[3]!.length < 2 ? eMatch[3]!.padStart(2, "0") : eMatch[3]!;
+      return raw(`${sign}${eMatch[1]}e${eMatch[2]}${exp}`);
+    }
+    const dotIdx = absS.indexOf(".");
+    const allDigits = dotIdx >= 0 ? absS.slice(0, dotIdx) + absS.slice(dotIdx + 1) : absS;
+    let exp = dotIdx >= 0 ? dotIdx - 1 : allDigits.length - 1;
+    let lead = 0;
+    while (lead < allDigits.length && allDigits[lead] === "0") {
+      lead += 1;
+      exp -= 1;
+    }
+    const digits = allDigits.slice(lead).replace(/0+$/, "") || "0";
+    const mant = digits.length === 1 ? digits : `${digits[0]}.${digits.slice(1)}`;
+    const expSign = exp >= 0 ? "+" : "-";
+    const padExp = String(Math.abs(exp)).padStart(2, "0");
+    return raw(`${sign}${mant}e${expSign}${padExp}`);
+  }
+  return n;
+}
+
 export function serialize(
   value: unknown,
   maxDepth: number = defaultMaxDepth,
@@ -339,28 +383,7 @@ export function serialize(
   if (value === null || value === undefined) return null;
   const t = typeof value;
   if (t === "boolean" || t === "string") return value;
-  if (t === "number") {
-    const n = value as number;
-    if (!Number.isFinite(n)) {
-      if (Number.isNaN(n)) return "nan";
-      return n < 0 ? "-inf" : "inf";
-    }
-    // JSON.stringify writes integers past 2^53 in shortest form (2^60 becomes 1152921504606847000),
-    // which Python reads back as a different integer. Write the exact digits the double holds for < 1e21.
-    const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
-    const absN = Math.abs(n);
-    if (Number.isInteger(n) && !Number.isSafeInteger(n) && absN < 1e21 && raw) return raw(BigInt(n).toString());
-    // Match Python/Swift scientific exponent padding (e.g. 1e-7 -> 1e-07).
-    if (raw && (absN >= 1e21 || (n !== 0 && absN < 1e-4))) {
-      const s = String(n);
-      const m = /^(-?\d+(?:\.\d+)?)e([+-])(\d+)$/.exec(s);
-      if (m) {
-        const exp = m[3]!.length < 2 ? m[3]!.padStart(2, "0") : m[3]!;
-        return raw(`${m[1]}e${m[2]}${exp}`);
-      }
-    }
-    return n;
-  }
+  if (t === "number") return formatJsNumber(value as number);
   if (t === "bigint") return { __type__: "bigint", value: (value as bigint).toString() };
   if (t !== "object") return String(value);
 
@@ -485,10 +508,7 @@ export function perturbSerialized(value: unknown): unknown {
   const t = typeof value;
   if (t === "boolean") return !(value as boolean);
   if (t === "number") {
-    const next = (value as number) + 1;
-    const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
-    if (Number.isInteger(next) && !Number.isSafeInteger(next) && raw) return raw(BigInt(next).toString());
-    return next;
+    return formatJsNumber((value as number) + 1);
   }
   if (t === "string") return `${value as string}x`;
   if (Array.isArray(value)) return value.length ? value.slice(0, -1) : ["__perturbed__"];
@@ -496,7 +516,11 @@ export function perturbSerialized(value: unknown): unknown {
     const isRaw = (JSON as unknown as { isRawJSON?: (v: unknown) => boolean }).isRawJSON;
     const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
     if (isRaw && raw && isRaw(value)) {
-      return raw((BigInt(JSON.stringify(value)) + 1n).toString());
+      const text = JSON.stringify(value);
+      if (/^-?\d+$/.test(text)) {
+        return raw((BigInt(text) + 1n).toString());
+      }
+      return formatJsNumber(Number(text) + 1);
     }
     const rec = value as Record<string, unknown>;
     const keys = Object.keys(rec).sort(compareCodePoints);
@@ -542,7 +566,7 @@ function perturbLive(value: unknown): { ok: true; value: unknown } | { ok: false
 
 export function begin(id: string): void {
   currentId = id;
-  rowEntryConfirmed = false;
+  rowEntryConfirmedValue = null;
   currentEvents = [];
   currentCallCounts = new Map();
   currentHasError = false;

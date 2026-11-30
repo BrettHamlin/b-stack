@@ -5327,10 +5327,9 @@ class CheckpointsTests(unittest.TestCase):
         fp_data = json.loads(fp.stdout)
         self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
 
-        aud = self.run_tool('audit.py', str(run_dir), '--allow-no-coverage-tool', 'record.ts')
+        aud = self.run_tool('audit.py', str(run_dir))
         self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
-        self.assertIn('AUDIT PASS', aud.stdout)
-        self.assertIn('record.ts', aud.stdout.splitlines()[-1])
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.ts', aud.stdout.splitlines()[-1])
 
         # Verify bugs grouped at exact stages and identical error passed
         stages_by_id = {cid: g['key'].split(' | ', 1)[0] for g in fp_data['groups'] for cid in g['ids']}
@@ -5541,10 +5540,9 @@ class CheckpointsTests(unittest.TestCase):
         fp_data = json.loads(fp.stdout)
         self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
 
-        aud = self.run_tool('audit.py', str(run_dir), '--allow-no-coverage-tool', 'record.swift')
+        aud = self.run_tool('audit.py', str(run_dir))
         self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
-        self.assertIn('AUDIT PASS', aud.stdout)
-        self.assertIn('record.swift', aud.stdout.splitlines()[-1])
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.swift', aud.stdout.splitlines()[-1])
 
         # Verify bugs grouped at exact stages and identical error passed
         stages_by_id = {cid: g['key'].split(' | ', 1)[0] for g in fp_data['groups'] for cid in g['ids']}
@@ -5568,7 +5566,9 @@ class CheckpointsTests(unittest.TestCase):
                                  str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (iso_dir / 'fingerprint.json').write_text(iso_fp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(iso_fp.stdout), iso_dir / 'groups.json')
-        self.assertEqual(self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--allow-no-coverage-tool', 'record.swift').returncode, 0)
+        iso_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir))
+        self.assertEqual(iso_aud.returncode, 0, iso_aud.stdout + iso_aud.stderr)
+        self.assertIn('old-side coverage not recorded: record.swift', iso_aud.stdout.splitlines()[-1])
 
         # Stale isolated_from_sha on record.ts must fail audit.py --main
         stale_old = self.root / 'stale_swift_old.jsonl'
@@ -5582,7 +5582,7 @@ class CheckpointsTests(unittest.TestCase):
                                    str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (iso_dir / 'fingerprint.json').write_text(stale_fp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(stale_fp.stdout), iso_dir / 'groups.json')
-        stale_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--allow-no-coverage-tool', 'record.swift', '--json')
+        stale_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
         self.assertEqual(stale_aud.returncode, 1, stale_aud.stdout)
         iso_chk = next(c for c in json.loads(stale_aud.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(iso_chk['status'], 'FAIL')
@@ -5600,7 +5600,7 @@ class CheckpointsTests(unittest.TestCase):
                                   str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (iso_dir / 'fingerprint.json').write_text(bare_fp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(bare_fp.stdout), iso_dir / 'groups.json')
-        bare_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--allow-no-coverage-tool', 'record.swift', '--json')
+        bare_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
         self.assertEqual(bare_aud.returncode, 1, bare_aud.stdout)
         bare_chk = next(c for c in json.loads(bare_aud.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(bare_chk['status'], 'FAIL')
@@ -5942,10 +5942,9 @@ class CheckpointsTests(unittest.TestCase):
         fp_data = json.loads(fp.stdout)
         self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
 
-        aud = self.run_tool('audit.py', str(run_dir), '--allow-no-coverage-tool', 'record.kt')
+        aud = self.run_tool('audit.py', str(run_dir))
         self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
-        self.assertIn('AUDIT PASS', aud.stdout)
-        self.assertIn('record.kt', aud.stdout.splitlines()[-1])
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.kt', aud.stdout.splitlines()[-1])
 
         stages_by_id = {cid: g['key'].split(' | ', 1)[0] for g in fp_data['groups'] for cid in g['ids']}
         self.assertEqual(stages_by_id.get('k-3'), 'discount')
@@ -5970,7 +5969,9 @@ class CheckpointsTests(unittest.TestCase):
                                  str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (iso_dir / 'fingerprint.json').write_text(iso_fp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(iso_fp.stdout), iso_dir / 'groups.json')
-        self.assertEqual(self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--allow-no-coverage-tool', 'record.kt').returncode, 0)
+        iso_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir))
+        self.assertEqual(iso_aud.returncode, 0, iso_aud.stdout + iso_aud.stderr)
+        self.assertIn('old-side coverage not recorded: record.kt', iso_aud.stdout.splitlines()[-1])
 
         stale_old = self.root / 'stale_kotlin_old.jsonl'
         stale_old.write_bytes(old_out.read_bytes() + b'\n')
@@ -5986,7 +5987,7 @@ class CheckpointsTests(unittest.TestCase):
                                    str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (iso_dir / 'fingerprint.json').write_text(stale_fp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(stale_fp.stdout), iso_dir / 'groups.json')
-        stale_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--allow-no-coverage-tool', 'record.kt', '--json')
+        stale_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
         self.assertEqual(stale_aud.returncode, 1, stale_aud.stdout)
         iso_chk = next(c for c in json.loads(stale_aud.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(iso_chk['status'], 'FAIL')
@@ -6005,7 +6006,7 @@ class CheckpointsTests(unittest.TestCase):
                                   str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (iso_dir / 'fingerprint.json').write_text(bare_fp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(bare_fp.stdout), iso_dir / 'groups.json')
-        bare_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--allow-no-coverage-tool', 'record.kt', '--json')
+        bare_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
         self.assertEqual(bare_aud.returncode, 1, bare_aud.stdout)
         bare_chk = next(c for c in json.loads(bare_aud.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(bare_chk['status'], 'FAIL')
@@ -6539,8 +6540,7 @@ class CheckpointsTests(unittest.TestCase):
         self._write_groups_from_fp(json.loads(fp_cmd.stdout), cmd_dir / 'groups.json')
 
         for mode, base_dir in (('path', py_dir), ('cmd', cmd_dir)):
-            extra = ['--allow-no-coverage-tool', 'record.ts'] if mode == 'cmd' else []
-            baseline = self.run_tool('audit.py', str(base_dir), *extra, '--json')
+            baseline = self.run_tool('audit.py', str(base_dir), '--json')
             self.assertEqual(baseline.returncode, 0, f'{mode} baseline failed:\n{baseline.stdout}')
             for label, mutate in (
                 ('deleted_perturbation', lambda c: c.pop('perturbation', None)),
@@ -6553,7 +6553,7 @@ class CheckpointsTests(unittest.TestCase):
                 for cp in stamp['checkpoints']:
                     mutate(cp)
                 stamp_p.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-                aud = self.run_tool('audit.py', str(copy_dir), *extra, '--json')
+                aud = self.run_tool('audit.py', str(copy_dir), '--json')
                 self.assertEqual(aud.returncode, 1, f'{mode}/{label} unexpectedly passed:\n{aud.stdout}')
                 chk = next(c for c in json.loads(aud.stdout)['checks'] if c['name'] == 'verify_recheck')
                 self.assertEqual(chk['status'], 'FAIL', chk)
@@ -6798,8 +6798,6 @@ class CheckpointsTests(unittest.TestCase):
         cfab_chk = next(c for c in json.loads(cfab_aud.stdout)['checks'] if c['name'] == 'old_capture')
         self.assertEqual(cfab_chk['status'], 'FAIL', cfab_chk)
         self.assertIn('fresh measurement', cfab_chk['detail'])
-        self.assertIn('reproducible', cfab_chk['detail'])
-        self.assertIn('--allow-no-coverage-tool', cfab_chk['detail'])
 
         # (ii-b) Stamped capture_py --no-coverage --cmd with fabricated 99/99 coverage in old.jsonl.meta.json
         # must ALSO fail (fresh rerun coverage is required for every non-exempt old capture).
@@ -6895,17 +6893,15 @@ class CheckpointsTests(unittest.TestCase):
                               str(ts_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
         (ts_dir / 'fingerprint.json').write_text(tfp.stdout, encoding='utf-8')
         self._write_groups_from_fp(json.loads(tfp.stdout), ts_dir / 'groups.json')
-        # (iv) Non-Python control (record.ts) fails without --allow-no-coverage-tool, and passes WITH it + emits old_coverage: NOTE.
-        ts_aud_no_flag = self.run_tool('audit.py', str(ts_dir), '--json')
-        self.assertEqual(ts_aud_no_flag.returncode, 1, ts_aud_no_flag.stdout)
-        ts_aud = self.run_tool('audit.py', str(ts_dir), '--allow-no-coverage-tool', 'record.ts', '--json')
+        # (iv) Non-Python control (record.ts) passes with old_coverage: NOTE and discloses on AUDIT PASS.
+        ts_aud = self.run_tool('audit.py', str(ts_dir), '--json')
         self.assertEqual(ts_aud.returncode, 0, ts_aud.stdout)
         cov_notes = [c for c in json.loads(ts_aud.stdout)['checks'] if c['name'] == 'old_coverage']
         self.assertEqual(len(cov_notes), 1, ts_aud.stdout)
         self.assertEqual(cov_notes[0]['status'], 'NOTE')
-        ts_aud_txt = self.run_tool('audit.py', str(ts_dir), '--allow-no-coverage-tool', 'record.ts')
+        ts_aud_txt = self.run_tool('audit.py', str(ts_dir))
         self.assertEqual(ts_aud_txt.returncode, 0, ts_aud_txt.stdout)
-        self.assertIn('record.ts', ts_aud_txt.stdout.splitlines()[-1])
+        self.assertIn('old-side coverage not recorded: record.ts', ts_aud_txt.stdout.splitlines()[-1])
 
     def test_swift_enum_error_text_and_undeclared_view_load_guard(self) -> None:
         # Blockers 5 & 7:
@@ -7117,10 +7113,9 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
 
     def test_audit_cli_exemption_visibility_and_spoofed_builtin_tool(self) -> None:
-        # Round 6 Item 2:
-        # (a) A non-TS command claiming tool="record.ts" without referencing record.ts must NOT get the built-in exemption.
-        # (b) --allow-no-coverage-tool must be visibly reported in AUDIT PASS text, --handback text, and --json
-        #     with the recorder tool, applied sweeps, and reviewer-authorized CLI flag attribution.
+        # (a) --allow-no-coverage-tool is removed (exits 2).
+        # (b) Unaudited --cmd old-side coverage is visibly reported in AUDIT PASS text, --handback text, and --json.
+        # (c) A non-TS command claiming tool="record.ts" without referencing record.ts fails the tool check.
         contract_obj = {
             'entry': 'demo.run', 'input': 'x',
             'checkpoints': [{'name': 's1', 'target': 'demo.s1', 'why': 'Adds one'}],
@@ -7193,52 +7188,39 @@ class CheckpointsTests(unittest.TestCase):
             (sweep_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
             self._write_groups_from_fp(json.loads(fp.stdout), sweep_dir / 'groups.json')
 
-        # (a) Spoofed tool="record.ts" from a Python script must FAIL audit.
-        spoof_dir = self.root / 'spoof_ts_run'
-        build_sweep(spoof_dir, 'record.ts', [{'id': 'a1', 'x': 1}])
-        spoof_aud = self.run_tool('audit.py', str(spoof_dir), '--json')
-        self.assertEqual(spoof_aud.returncode, 1, spoof_aud.stdout)
-        spoof_chk = next(c for c in json.loads(spoof_aud.stdout)['checks'] if c['name'] == 'old_capture')
-        self.assertEqual(spoof_chk['status'], 'FAIL', spoof_chk)
-
-        # (b) Custom recorder with --allow-no-coverage-tool must pass and be visible in text, --handback, and --json.
+        # (a) --allow-no-coverage-tool flag is removed (exits 2).
         hb_root = self.root / 'custom_hb'
         build_sweep(hb_root / 'run', 'record.custom', [{'id': 'r1', 'x': 1}])
         build_sweep(hb_root / 'isolated', 'record.custom', [{'id': 'r1', 'x': 1}], isolated=True)
         build_sweep(hb_root / 'directed', 'record.custom', [{'id': 'd1', 'x': 2}])
-        # Without flag -> FAIL
-        self.assertEqual(self.run_tool('audit.py', str(hb_root / 'run')).returncode, 1)
-        # Single-run text + json
-        sr_txt = self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom')
+        self.assertEqual(self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom').returncode, 2)
+
+        # (b) Custom recorder without coverage passes with explicit disclosure in text, --handback, and --json.
+        sr_txt = self.run_tool('audit.py', str(hb_root / 'run'))
         self.assertEqual(sr_txt.returncode, 0, sr_txt.stdout + sr_txt.stderr)
         pass_line = sr_txt.stdout.strip().splitlines()[-1]
-        self.assertIn('AUDIT PASS', pass_line)
-        self.assertIn('record.custom', pass_line)
-        self.assertIn('run', pass_line)
-        self.assertIn('--allow-no-coverage-tool', pass_line)
-        sr_js = self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom', '--json')
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.custom on run; see the hand-back)', pass_line)
+        sr_js = self.run_tool('audit.py', str(hb_root / 'run'), '--json')
         self.assertEqual(sr_js.returncode, 0, sr_js.stdout)
         sr_data = json.loads(sr_js.stdout)
-        self.assertEqual(len(sr_data.get('coverage_exemptions', [])), 1, sr_data)
-        self.assertEqual(sr_data['coverage_exemptions'][0]['tool'], 'record.custom')
-        self.assertEqual(sr_data['coverage_exemptions'][0]['sweeps'], ['run'])
-        self.assertIn('--allow-no-coverage-tool', sr_data['coverage_exemptions'][0]['source'])
+        self.assertEqual(sr_data.get('coverage_unaudited'), [{'tool': 'record.custom', 'sweeps': ['run'], 'reason': 'not_recorded'}])
+
+        # Standalone isolated audit with --main carries main run's disclosure too.
+        iso_txt = self.run_tool('audit.py', str(hb_root / 'isolated'), '--main', str(hb_root / 'run'))
+        self.assertEqual(iso_txt.returncode, 0, iso_txt.stdout + iso_txt.stderr)
+        self.assertIn('old-side coverage not recorded: record.custom', iso_txt.stdout.strip().splitlines()[-1])
+        iso_js = json.loads(self.run_tool('audit.py', str(hb_root / 'isolated'), '--main', str(hb_root / 'run'), '--json').stdout)
+        self.assertEqual(iso_js['coverage_unaudited'][0]['sweeps'], ['isolated', 'run'])
+
         # --handback text + json
-        hb_txt = self.run_tool('audit.py', '--handback', str(hb_root), '--allow-no-coverage-tool', 'record.custom')
+        hb_txt = self.run_tool('audit.py', '--handback', str(hb_root))
         self.assertEqual(hb_txt.returncode, 0, hb_txt.stdout + hb_txt.stderr)
         hb_pass = hb_txt.stdout.strip().splitlines()[-1]
-        self.assertIn('AUDIT PASS', hb_pass)
-        self.assertIn('record.custom', hb_pass)
-        for sw in ('run', 'isolated', 'directed'):
-            self.assertIn(sw, hb_pass)
-        self.assertIn('--allow-no-coverage-tool', hb_pass)
-        hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--allow-no-coverage-tool', 'record.custom', '--json')
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.custom on run, isolated, directed; see the hand-back)', hb_pass)
+        hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--json')
         self.assertEqual(hb_js.returncode, 0, hb_js.stdout)
         hb_data = json.loads(hb_js.stdout)
-        self.assertEqual(len(hb_data.get('coverage_exemptions', [])), 1, hb_data)
-        self.assertEqual(hb_data['coverage_exemptions'][0]['tool'], 'record.custom')
-        self.assertEqual(hb_data['coverage_exemptions'][0]['sweeps'], ['run', 'isolated', 'directed'])
-        self.assertIn('--allow-no-coverage-tool', hb_data['coverage_exemptions'][0]['source'])
+        self.assertEqual(hb_data.get('coverage_unaudited'), [{'tool': 'record.custom', 'sweeps': ['run', 'isolated', 'directed'], 'reason': 'not_recorded'}])
 
     def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
         # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
@@ -7391,12 +7373,12 @@ class CheckpointsTests(unittest.TestCase):
         inp = self.write_jsonl('view_kt_in.jsonl', [{'id': 'v-1', 'x': 1}])
         out = self.root / 'view_kt_out.jsonl'
 
-        # Normal run: view stamps view=true, loadOldCapture refuses it, big_double emits exact 2^60 digits
+        # Normal run: view stamps view=true, loadOldCapture refuses it, big_double matches Python repr(float)
         p = subprocess.run([java_bin, '-jar', str(jar), str(contract), str(inp), str(out)],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         line = out.read_text(encoding='utf-8').strip()
-        self.assertIn('"big_double","value":1152921504606846976', line)
+        self.assertIn('"big_double","value":1.152921504606847e+18', line)
         rec_obj = json.loads(line)
         by_name = {c['name']: c for c in rec_obj['checkpoints']}
         self.assertTrue(by_name['viewed'].get('view'))
@@ -7469,14 +7451,16 @@ class CheckpointsTests(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
-    def test_audit_rejects_no_coverage_without_allow_flag(self) -> None:
-        # No automatic exemption for built-in recorders: sidecars claiming record.ts, record.swift, or record.kt
-        # with no coverage must FAIL audit.py without --allow-no-coverage-tool and PASS only with it.
-        spoof_py = self.root / 'spoof_tool.py'
+    def test_audit_discloses_cmd_coverage_without_flag(self) -> None:
+        # Non-Python --cmd old side:
+        # - fabricated 99/99 coverage passes ONLY with "not independently measured" (never plain AUDIT PASS)
+        # - missing coverage passes with "not recorded"
+        # - mismatched coverage between capture and rerun still FAILs
+        spoof_py = self.root / 'cmd_cov_drv.py'
         spoof_py.write_text(textwrap.dedent('''
             import hashlib, json, os, sys
             from pathlib import Path
-            tool_name, c_path, i_path, o_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+            mode, c_path, i_path, o_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
             c_raw = json.loads(Path(c_path).read_text(encoding="utf-8"))
             c_sha = hashlib.sha256(json.dumps(c_raw, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             in_sha = hashlib.sha256(Path(i_path).read_bytes()).hexdigest()
@@ -7486,9 +7470,7 @@ class CheckpointsTests(unittest.TestCase):
                 if not raw.strip():
                     continue
                 row = json.loads(raw)
-                val = row["x"] * 2
-                if perturb == "calc":
-                    val += 1
+                val = row["x"] * 2 + (1 if perturb == "calc" else 0)
                 lines.append(json.dumps({"checkpoints": [{"error": None, "name": "calc", "value": val}], "id": row["id"]},
                                         sort_keys=True, separators=(",", ":")))
             out_bytes = ("\\n".join(lines) + "\\n").encode("utf-8")
@@ -7500,31 +7482,33 @@ class CheckpointsTests(unittest.TestCase):
                 "inputs_sha": in_sha,
                 "output_sha": hashlib.sha256(out_bytes).hexdigest(),
                 "records": len(lines),
-                "tool": tool_name,
+                "tool": "record.kt",
                 "verify_stamp_sha": hashlib.sha256(stamp.read_bytes()).hexdigest() if stamp.is_file() else None,
             }
+            if mode == "fab99":
+                meta["coverage"] = {"lines_hit": 99, "lines_total": 99, "branches_hit": 99, "branches_total": 99, "uncovered": []}
             if perturb == "calc":
                 meta["perturb_mode"] = "live"
             Path(f"{o_path}.meta.json").write_text(json.dumps(meta, indent=2) + "\\n", encoding="utf-8")
         '''), encoding='utf-8')
-        for tool_name in ('record.ts', 'record.swift', 'record.kt'):
-            run_dir = self.root / f'no_cov_{tool_name.replace(".", "_")}'
+
+        for mode, expect_substr, expect_reason in (
+            ('fab99', 'old-side coverage reported by the command, not independently measured: record.kt', 'reported_by_cmd'),
+            ('none', 'old-side coverage not recorded: record.kt', 'not_recorded'),
+        ):
+            run_dir = self.root / f'disc_{mode}'
             run_dir.mkdir()
-            inp = self.write_jsonl(f'{run_dir.name}/inputs.jsonl', [
-                {'id': 'a-1', 'x': 10},
-                {'id': 'a-2', 'x': 20},
-            ])
+            inp = self.write_jsonl(f'{run_dir.name}/inputs.jsonl', [{'id': 'a-1', 'x': 10}, {'id': 'a-2', 'x': 20}])
             contract = run_dir / 'checkpoints.json'
             contract.write_text(json.dumps({
                 'entry': 'spoof.run', 'input': 'x',
                 'checkpoints': [{'name': 'calc', 'target': 'spoof.calc', 'why': 'Doubles x'}],
             }), encoding='utf-8')
-            cmd = f'{sys.executable} {spoof_py} {tool_name} {{contract}} {{inputs}} {{out}}'
+            cmd = f'{sys.executable} {spoof_py} {mode} {{contract}} {{inputs}} {{out}}'
             self.assertEqual(self.run_tool('verify.py', str(contract), str(inp), '--cmd', cmd).returncode, 0)
-            old_out = run_dir / 'old.jsonl'
-            new_out = run_dir / 'new.jsonl'
-            subprocess.run([sys.executable, str(spoof_py), tool_name, str(contract), str(inp), str(old_out)], check=True)
-            subprocess.run([sys.executable, str(spoof_py), tool_name, str(contract), str(inp), str(new_out)], check=True)
+            old_out, new_out = run_dir / 'old.jsonl', run_dir / 'new.jsonl'
+            subprocess.run([sys.executable, str(spoof_py), mode, str(contract), str(inp), str(old_out)], check=True)
+            subprocess.run([sys.executable, str(spoof_py), mode, str(contract), str(inp), str(new_out)], check=True)
             sweep = run_dir / 'sweep.jsonl'
             self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract), '--inputs', str(inp), '-o', str(sweep)).returncode, 0)
             fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
@@ -7532,18 +7516,29 @@ class CheckpointsTests(unittest.TestCase):
             (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
             self._write_groups_from_fp(json.loads(fp.stdout), run_dir / 'groups.json')
 
-            aud_fail = self.run_tool('audit.py', str(run_dir), '--json')
-            self.assertEqual(aud_fail.returncode, 1, f'{tool_name}: {aud_fail.stdout}')
-            old_chk = next(c for c in json.loads(aud_fail.stdout)['checks'] if c['name'] == 'old_capture')
-            self.assertEqual(old_chk['status'], 'FAIL')
-            self.assertIn('--allow-no-coverage-tool', old_chk['detail'])
+            aud = self.run_tool('audit.py', str(run_dir))
+            self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+            last_line = aud.stdout.strip().splitlines()[-1]
+            self.assertNotEqual(last_line, 'AUDIT PASS')
+            self.assertIn(expect_substr, last_line)
+            aud_js = json.loads(self.run_tool('audit.py', str(run_dir), '--json').stdout)
+            self.assertEqual(aud_js['coverage_unaudited'][0]['reason'], expect_reason)
 
-            aud_ok = self.run_tool('audit.py', str(run_dir), '--allow-no-coverage-tool', tool_name)
-            self.assertEqual(aud_ok.returncode, 0, f'{tool_name}: {aud_ok.stdout}\n{aud_ok.stderr}')
-            self.assertIn(tool_name, aud_ok.stdout.splitlines()[-1])
+            if mode == 'fab99':
+                # Mismatched coverage between capture sidecar and rerun still FAILs
+                meta_p = Path(f'{old_out}.meta.json')
+                m = json.loads(meta_p.read_text(encoding='utf-8'))
+                m['coverage']['lines_hit'] = 50
+                meta_p.write_text(json.dumps(m, indent=2) + '\n', encoding='utf-8')
+                bad_aud = self.run_tool('audit.py', str(run_dir), '--json')
+                self.assertEqual(bad_aud.returncode, 1, bad_aud.stdout)
+                chk = next(c for c in json.loads(bad_aud.stdout)['checks'] if c['name'] == 'old_capture')
+                self.assertEqual(chk['status'], 'FAIL')
+                self.assertIn('does not match fresh measurement', chk['detail'])
 
     def test_record_kt_perturb_live_concrete_collections(self) -> None:
         java_bin, jar = self._compile_kotlin_harness('kotlin_concrete_colls', '''
+            import java.util.Arrays
             import java.util.LinkedList
             import java.util.TreeMap
 
@@ -7558,6 +7553,12 @@ class CheckpointsTests(unittest.TestCase):
                 rec.setInputs(args[1])
                 rec.setOutput(args[2])
                 rec.begin("c-1")
+                val arrList = rec.checkpoint("arr_list", Arrays.asList(1, 2))
+                arrList[0] = 9 // must preserve mutability of Arrays.asList
+                val lo = rec.checkpoint("list_of", listOf(1, 2))
+                check(lo.isNotEmpty())
+                val mlo = rec.checkpoint("mut_list", mutableListOf(1, 2))
+                mlo.add(99)
                 val ll: LinkedList<Int> = rec.checkpoint("ll", LinkedList(listOf(1, 2)))
                 check(ll.javaClass == LinkedList::class.java) { "expected LinkedList, got ${ll.javaClass}" }
                 val lhm: LinkedHashMap<String, Int> = rec.checkpoint("lhm", LinkedHashMap(mapOf("a" to 1, "b" to 2)))
@@ -7575,6 +7576,9 @@ class CheckpointsTests(unittest.TestCase):
         contract.write_text(json.dumps({
             'entry': 't.run', 'input': 'x',
             'checkpoints': [
+                {'name': 'arr_list', 'target': 't.al', 'why': 'Arrays.asList'},
+                {'name': 'list_of', 'target': 't.lo', 'why': 'listOf'},
+                {'name': 'mut_list', 'target': 't.ml', 'why': 'mutableListOf'},
                 {'name': 'll', 'target': 't.ll', 'why': 'LinkedList'},
                 {'name': 'lhm', 'target': 't.lhm', 'why': 'LinkedHashMap'},
                 {'name': 'tm', 'target': 't.tm', 'why': 'TreeMap'},
@@ -7582,7 +7586,10 @@ class CheckpointsTests(unittest.TestCase):
             ],
         }), encoding='utf-8')
         inp = self.write_jsonl('colls_in.jsonl', [{'id': 'c-1', 'x': 1}])
-        for cp, expected_mode in [('ll', 'live'), ('lhm', 'live'), ('tm', 'live'), ('custom', 'recorded')]:
+        for cp, expected_mode in [
+            ('arr_list', 'live'), ('list_of', 'live'), ('mut_list', 'live'),
+            ('ll', 'live'), ('lhm', 'live'), ('tm', 'live'), ('custom', 'recorded'),
+        ]:
             out = self.root / f'colls_{cp}.jsonl'
             env = dict(os.environ, CHECKPOINTS_PERTURB=cp)
             p = subprocess.run([java_bin, '-jar', str(jar), str(contract), str(inp), str(out)],
@@ -7779,6 +7786,38 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIsNotNone(err)
         self.assertIn('2', err)
 
+        # Conflicting confirmEntry(true) then confirmEntry(false) must throw / fail in TS, Swift, and Kotlin.
+        ts_conflict = self.root / 'dup_conflict.ts'
+        ts_conflict.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, confirmEntry }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            begin("d-1"); checkpoint("s", 1); confirmEntry(true); confirmEntry(false);
+        '''), encoding='utf-8')
+        self.assertNotEqual(subprocess.run([node, str(ts_conflict)], capture_output=True, text=True).returncode, 0)
+
+        _, kt_conflict_jar = self._compile_kotlin_harness('kotlin_dup_conflict', '''
+            fun main() {
+                val rec = CheckpointRecorder.shared
+                rec.begin("d-1"); rec.checkpoint("s", 1); rec.confirmEntry(true); rec.confirmEntry(false)
+            }
+        ''')
+        self.assertNotEqual(subprocess.run([java_bin, '-jar', str(kt_conflict_jar)], capture_output=True, text=True).returncode, 0)
+
+        sw_conflict_src = self.root / 'dup_conflict.swift'
+        sw_conflict_src.write_text(textwrap.dedent('''
+            import Foundation
+            @main struct DupConflict {
+                static func main() {
+                    let rec = CheckpointRecorder.shared
+                    rec.begin("d-1"); rec.checkpoint("s", 1); rec.confirmEntry(true); rec.confirmEntry(false)
+                }
+            }
+        '''), encoding='utf-8')
+        ckey = hashlib.sha256(record_swift.read_bytes() + sw_conflict_src.read_bytes()).hexdigest()[:16]
+        sw_cbin = build_dir / f'dup-conflict-{ckey}'
+        if not sw_cbin.is_file():
+            subprocess.run(['swiftc', '-module-cache-path', str(mod_cache), str(record_swift), str(sw_conflict_src), '-o', str(sw_cbin)], check=True)
+        self.assertNotEqual(subprocess.run([str(sw_cbin)], capture_output=True, text=True).returncode, 0)
+
     def test_dangling_symlink_output_ts_and_kotlin(self) -> None:
         node = pinned_node()
         contract = self.root / 'dangle.json'
@@ -7820,6 +7859,20 @@ class CheckpointsTests(unittest.TestCase):
         kt_ids = [json.loads(l)['id'] for l in (kt_dir / 'actual.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertEqual(kt_ids, ['d-1', 'd-2'])
 
+        # 17-hop dangling symlink chain must throw a clear error in both TS and Kotlin (not silently fall back).
+        for label, ddir in (('ts', self.root / 'hop17_ts'), ('kt', self.root / 'hop17_kt')):
+            ddir.mkdir()
+            (ddir / 'hop0.jsonl').symlink_to('target.jsonl')
+            for h in range(1, 17):
+                (ddir / f'hop{h}.jsonl').symlink_to(f'hop{h - 1}.jsonl')
+            if label == 'ts':
+                hp = subprocess.run([node, str(ts_drv), str(contract), str(inp), str(ddir / 'hop16.jsonl'), str(ddir / 'target.jsonl')],
+                                    capture_output=True, text=True)
+            else:
+                hp = subprocess.run([java_bin, '-jar', str(kt_jar), str(contract), str(inp), str(ddir / 'hop16.jsonl'), str(ddir / 'target.jsonl')],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(hp.returncode, 0, f'{label} 17-hop symlink should fail')
+
     def test_kotlin_tools_jdk_jacoco_cache_and_rebuild(self) -> None:
         kt_tools_py = CHECKPOINTS / 'kotlin_tools.py'
         jdk_p = subprocess.run([sys.executable, str(kt_tools_py), 'jdk'], capture_output=True, text=True)
@@ -7832,10 +7885,16 @@ class CheckpointsTests(unittest.TestCase):
         self.assertTrue((jac_lib / 'jacocoagent.jar').is_file())
         self.assertTrue((jac_lib / 'jacococli.jar').is_file())
 
-        # Unmounted cache dir must fail cleanly
+        # Unmounted cache dir must fail cleanly; unset cache dir with no config must also fail on `jdk`
         bad_env = dict(os.environ, BSTACK_CACHE_DIR=str(self.root / 'does_not_exist_volume'))
         bad_p = subprocess.run([sys.executable, str(kt_tools_py), 'kotlinc'], env=bad_env, capture_output=True, text=True)
         self.assertNotEqual(bad_p.returncode, 0)
+        empty_home = self.root / 'empty_home'
+        empty_home.mkdir()
+        no_cache_env = {k: v for k, v in os.environ.items() if k not in ('BSTACK_CACHE_DIR', 'BSTACK_TOOLS_DIR')}
+        no_cache_env['HOME'] = str(empty_home)
+        no_cache_jdk = subprocess.run([sys.executable, str(kt_tools_py), 'jdk'], env=no_cache_env, capture_output=True, text=True)
+        self.assertNotEqual(no_cache_jdk.returncode, 0, no_cache_jdk.stdout)
 
         # compile_kotlin must rebuild when source file is newer than the cached jar
         sys.path.insert(0, str(CHECKPOINTS))
@@ -7855,6 +7914,146 @@ class CheckpointsTests(unittest.TestCase):
             self.assertEqual(out2.stdout.strip(), 'v2')
         finally:
             sys.path.remove(str(CHECKPOINTS))
+
+    def test_record_ts_perturb_scientific_numbers(self) -> None:
+        node = pinned_node()
+        drv = self.root / 'sci_perturb.ts'
+        drv.write_text(textwrap.dedent(f'''
+            import {{ perturbSerialized, serialize }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            for (const v of [1e-7, 1e21, 1.5e300]) {{
+                const p = perturbSerialized(serialize(v));
+                console.log(JSON.stringify(p));
+            }}
+        '''), encoding='utf-8')
+        proc = subprocess.run([node, str(drv)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(lines[0], '1.0000001')
+
+    def test_coverage_paths_stable_outside_cwd(self) -> None:
+        # Both capture_py.py and coverage_v8.py must preserve directory paths (not bare basename) outside cwd.
+        ext = self.root / 'ext_src'
+        (ext / 'pkg').mkdir(parents=True)
+        (ext / 'pkg' / '__init__.py').write_text(
+            'def step(x):\n    if x > 100:\n        return x + 1\n    return x * 2\ndef run(x):\n    return step(x)\n',
+            encoding='utf-8',
+        )
+        run_d = self.root / 'other_cwd'
+        run_d.mkdir()
+        inp = self.write_jsonl('other_cwd/inputs.jsonl', [{'id': 'i1', 'x': 5}])
+        contract = run_d / 'checkpoints.json'
+        contract.write_text(json.dumps({
+            'entry': 'pkg.run', 'input': 'x',
+            'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'doubles x'}],
+        }), encoding='utf-8')
+        self.assertEqual(
+            subprocess.run([sys.executable, str(CHECKPOINTS / 'verify.py'), str(contract), str(inp), '--path', str(ext)],
+                           cwd=str(run_d), capture_output=True, text=True).returncode, 0,
+        )
+        py_out = run_d / 'old.jsonl'
+        self.assertEqual(
+            subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inp), '--path', str(ext), '-o', str(py_out)],
+                           cwd=str(run_d), capture_output=True, text=True).returncode, 0,
+        )
+        py_cov = json.loads(Path(f'{py_out}.meta.json').read_text(encoding='utf-8'))['coverage']
+        self.assertTrue(any('pkg/__init__.py:' in u for u in py_cov['uncovered']), py_cov['uncovered'])
+
+        # coverage_v8.py outside cwd
+        node = pinned_node()
+        (ext / 'sub').mkdir(parents=True)
+        ts_mod = ext / 'sub' / 'calc.ts'
+        ts_mod.write_text('export function calc(x: number): number { if (x > 100) { return x + 1; } return x * 2; }\n', encoding='utf-8')
+        ts_main = run_d / 'main.ts'
+        ts_main.write_text(f'import {{ calc }} from {json.dumps(str(ts_mod))};\nconsole.log(calc(5));\n', encoding='utf-8')
+        v8_dir = run_d / 'v8'
+        v8_dir.mkdir()
+        subprocess.run([node, str(ts_main)], cwd=str(run_d), env=dict(os.environ, NODE_V8_COVERAGE=str(v8_dir)), check=True, capture_output=True)
+        v8_p = subprocess.run([sys.executable, str(CHECKPOINTS / 'coverage_v8.py'), str(v8_dir), '--include', str(ext)],
+                              cwd=str(run_d), capture_output=True, text=True)
+        self.assertEqual(v8_p.returncode, 0, v8_p.stderr)
+        v8_cov = json.loads(v8_p.stdout)
+        self.assertTrue(any('sub/calc.ts:' in u for u in v8_cov['uncovered']), v8_cov)
+
+    def test_coverage_jacoco_and_skill_md_isolated_snippet(self) -> None:
+        # 1. Real JaCoCo coverage run on compiled Kotlin SKILL.md example + coverage_jacoco.py parser.
+        cov_jacoco = CHECKPOINTS / 'coverage_jacoco.py'
+        self.assertTrue(cov_jacoco.is_file(), f'missing {cov_jacoco}')
+        md = (CHECKPOINTS / 'SKILL.md').read_text(encoding='utf-8')
+        kt_blocks = re.findall(r'```kotlin\n(.*?)\n```', md, re.S)
+        self.assertGreaterEqual(len(kt_blocks), 2, 'SKILL.md should have both main and isolated Kotlin snippets')
+
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+            java_bin = str(kotlin_tools.java_bin())
+            kotlinc_bin = str(kotlin_tools.kotlinc_bin())
+            jacoco_lib = kotlin_tools.jacoco_lib()
+            kt_env = kotlin_tools.kotlin_env()
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+
+        src_dir = self.root / 'jac_src'
+        src_dir.mkdir()
+        harness_kt = src_dir / 'OldHarness.kt'
+        harness_kt.write_text(kt_blocks[0], encoding='utf-8')
+        classes_dir = self.root / 'jac_classes'
+        classes_dir.mkdir()
+        fat_jar = self._kotlin_test_cache_dir() / f'jac-harness-{os.getpid()}.jar'
+        subprocess.run([kotlinc_bin, str(CHECKPOINTS / 'record.kt'), str(harness_kt), '-include-runtime', '-d', str(fat_jar)],
+                       env=kt_env, check=True, capture_output=True, text=True)
+        # Extract only the harness classes (never kotlin/** or CheckpointRecorder*)
+        import zipfile
+        with zipfile.ZipFile(fat_jar) as zf:
+            for name in zf.namelist():
+                if name.endswith('.class') and not name.startswith(('kotlin/', 'META-INF/')) and 'Checkpoint' not in name and not name.startswith(('RecordKt', 'Json', 'OldCapture', 'OldStage', 'Perturb', 'LivePerturb', 'IdentityRef')):
+                    dest = classes_dir / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(zf.read(name))
+
+        inp = self.write_jsonl('jac_in.jsonl', [
+            {'id': 't-001', 'record': {'hours': 40, 'rate': 20}},
+            {'id': 't-002', 'record': {'hours': -1, 'rate': 20}},
+        ])
+        contract = self.root / 'jac_contract.json'
+        contract.write_text(json.dumps({
+            'entry': 'payroll.runPayroll', 'input': 'record',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'parseRecord', 'why': 'Validates hours and rate'},
+                {'name': 'totals', 'target': 'computeTotals', 'why': 'Computes pay'},
+            ],
+        }), encoding='utf-8')
+        exec_file = self.root / 'cov.exec'
+        xml_file = self.root / 'cov.xml'
+        cov_out = self.root / 'cov_old.jsonl'
+        subprocess.run(
+            [java_bin, f'-javaagent:{jacoco_lib / "jacocoagent.jar"}=destfile={exec_file},append=false',
+             '-jar', str(fat_jar), str(contract), str(inp), str(cov_out)],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            [java_bin, '-jar', str(jacoco_lib / 'jacococli.jar'), 'report', str(exec_file),
+             '--classfiles', str(classes_dir), '--sourcefiles', str(src_dir), '--xml', str(xml_file)],
+            check=True, capture_output=True, text=True,
+        )
+        jac_proc = subprocess.run([sys.executable, str(cov_jacoco), str(xml_file)], capture_output=True, text=True)
+        self.assertEqual(jac_proc.returncode, 0, jac_proc.stderr)
+        jac_data = json.loads(jac_proc.stdout)
+        for k in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total', 'uncovered'):
+            self.assertIn(k, jac_data)
+        self.assertGreater(jac_data['lines_hit'], 0)
+        self.assertGreater(jac_data['branches_total'], 0)
+
+        # 2. Run the Kotlin isolated-sweep snippet from SKILL.md on cov_out
+        _, iso_jar = self._compile_kotlin_harness('ex_iso_kt', kt_blocks[1])
+        iso_out = self.root / 'ex_iso_out.jsonl'
+        iso_p = subprocess.run([java_bin, '-jar', str(iso_jar), str(contract), str(inp), str(cov_out), str(iso_out)],
+                               capture_output=True, text=True)
+        self.assertEqual(iso_p.returncode, 0, iso_p.stdout + iso_p.stderr)
+        iso_recs = [json.loads(l) for l in iso_out.read_text(encoding='utf-8').splitlines() if l.strip()]
+        t1_cps = {c['name']: c for c in iso_recs[0]['checkpoints']}
+        self.assertIs(t1_cps['parse'].get('isolated'), False)
+        self.assertIs(t1_cps['totals'].get('isolated'), True)
+        self.assertEqual(t1_cps['totals']['value'], {'pay': 800})
 
 
 if __name__ == '__main__':

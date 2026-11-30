@@ -35,14 +35,20 @@ def _offset_to_line(starts: list[int], offset: int) -> int:
     return bisect_right(starts, offset)
 
 
-def _format_path(path: Path) -> str:
+def _format_path(path: Path, base_dir: Path | None = None) -> str:
+    resolved = path.resolve()
+    root = (base_dir or Path.cwd()).resolve()
     try:
-        return str(path.resolve().relative_to(Path.cwd().resolve()))
-    except Exception:
-        return path.name
+        return resolved.relative_to(root).as_posix()
+    except ValueError:
+        return resolved.as_posix()
 
 
-def summarize_v8_coverage(cov_dir: Path, includes: list[Path] | None = None) -> dict[str, Any]:
+def summarize_v8_coverage(
+    cov_dir: Path,
+    includes: list[Path] | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
     by_file: dict[Path, list[dict[str, Any]]] = {}
     for jf in sorted(cov_dir.glob('*.json')):
         data = json.loads(jf.read_text(encoding='utf-8'))
@@ -97,7 +103,7 @@ def summarize_v8_coverage(cov_dir: Path, includes: list[Path] | None = None) -> 
                     else:
                         line_count[ln] = cnt if prev is None else (min(prev, cnt) if cnt == 0 else max(prev, cnt))
 
-        label = _format_path(fpath)
+        label = _format_path(fpath, base_dir)
         for ln in sorted(line_count):
             lines_total += 1
             if line_count[ln] > 0:
@@ -119,14 +125,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('cov_dir', help='Directory written by NODE_V8_COVERAGE')
     parser.add_argument('--include', action='append', default=[], metavar='PATH',
                         help='Source file or directory to include (repeatable)')
+    parser.add_argument('--root', help='Base directory for relative uncovered paths (default: --include dir or cwd)')
     args = parser.parse_args(argv)
     cov_path = Path(args.cov_dir)
     if not cov_path.is_dir():
         print(f'coverage_v8.py: directory not found: {cov_path}', file=sys.stderr)
         return 2
     includes = [Path(p).resolve() for p in args.include] if args.include else None
+    if args.root:
+        base_dir: Path | None = Path(args.root).resolve()
+    elif includes and len(includes) == 1 and includes[0].is_dir():
+        base_dir = includes[0]
+    else:
+        base_dir = Path.cwd().resolve()
     try:
-        summary = summarize_v8_coverage(cov_path, includes)
+        summary = summarize_v8_coverage(cov_path, includes, base_dir=base_dir)
     except ValueError as exc:
         print(f'coverage_v8.py: {exc}', file=sys.stderr)
         return 2

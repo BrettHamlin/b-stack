@@ -47,6 +47,13 @@ fun main(args: Array<String>) {
                         "sci_small" to 1e-7,
                         "sci_huge" to 1.5e300,
                         "sci_e21" to 1e21,
+                        "f_1e_5" to 1e-5,
+                        "f_0001" to 0.0001,
+                        "f_1e16" to 1e16,
+                        "f_1_5e_10" to 1.5e-10,
+                        "f_subnorm" to 5e-324,
+                        "f_max" to 1.7976931348623157e308,
+                        "f_neg0" to -0.0,
                         "bytes" to byteArrayOf(0x00, 0x0F, 0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte()),
                     ),
                     isolated = if (isIso) false else null,
@@ -58,6 +65,7 @@ fun main(args: Array<String>) {
                         "uni" to mapOf("\uD83D\uDE00" to 1, "\uFFFD" to 2),
                         "str_set" to setOf("\uD83D\uDE00", "\uFFFD"),
                         "int_set" to setOf(3, 1, 2),
+                        "float_set" to setOf(1e-5, 0.01, 0.0001, 1e16, 1.5e-10, 5e-324, 1.7976931348623157e308),
                         "obj" to Point(y = 2, x = 1),
                     ),
                 )
@@ -90,6 +98,7 @@ fun main(args: Array<String>) {
                 rec.checkpoint("empty_list", emptyList<Int>())
                 rec.checkpoint("empty_dict", emptyMap<String, Int>())
                 rec.checkpoint("nil_val", null)
+                rec.checkpoint("sci_val", 1e-7)
                 if (isolatedFrom == null) rec.confirmEntry(true)
             }
             "err_msg" -> {

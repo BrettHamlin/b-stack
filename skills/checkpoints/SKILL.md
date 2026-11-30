@@ -329,7 +329,7 @@ fun main(args: Array<String>) {
 
 ### Coverage on non-Python old sides
 
-`audit.py` requires `coverage` in `old.jsonl.meta.json` and verifies it against fresh coverage from the `verify.py` rerun in both `--path` and `--cmd` modes. There is no automatic exemption for built-in recorders (`record.ts`, `record.swift`, `record.kt`). Audited coverage must be reproducible under a pinned measurement setup; when a non-Python old side does not embed coverage in `old.jsonl.meta.json` (or its coverage varies between reruns), a reviewer reads the stamped command first and may pass `--allow-no-coverage-tool <tool>` to `audit.py` (which surfaces the exemption in `AUDIT PASS`, `--handback`, `NOTE old_coverage`, and `--json` with the tool name, applied sweeps, and CLI-flag attribution). Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain:
+`audit.py` requires reproducible `coverage` in `old.jsonl.meta.json` (verified against a fresh rerun) for Python old sides (`capture_py`, whether via `--path` or `--cmd`). For any other `--cmd` old side, `audit.py` cannot independently measure coverage, so recording `coverage` in `old.jsonl.meta.json` is optional. To include it in the sidecar, wrap the harness in `--cmd`, run the language's coverage tool, and write `coverage` into `{out}.meta.json` (when present, `audit.py` checks its shape and reproducibility against the rerun). Either way, `audit.py` emits `NOTE old_coverage`, prints a disclosure on the `AUDIT PASS` line (`old-side coverage reported by the command, not independently measured` or `old-side coverage not recorded; see the hand-back`), and records `coverage_unaudited` in `--json`. Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain; reviewers read the stamped `cmd` and `cmd_cwd` in `run/checkpoints.json.verified.json`:
 - **TypeScript / Node**: run the coverage pass under Node (even when the stamped `--cmd` uses Bun, because Bun writes no V8 coverage) into a scratch output path such as `cov/old.jsonl` so you do not overwrite the audited `run/old.jsonl` (do not install global tools like `c8`), then convert the raw V8 JSON into `{lines_hit, lines_total, branches_hit, branches_total, uncovered}` with `coverage_v8.py` (which exits `2` if `--include` matches no files):
   ```sh
   mkdir -p cov
@@ -337,15 +337,16 @@ fun main(args: Array<String>) {
   python3 <this skill's folder>/coverage_v8.py v8_cov --include src
   ```
 - **Swift**: build a **separate** profiling binary (`<cache>/old-harness-cov`, leaving `<cache>/old-harness` untouched for `audit.py`) with `-profile-generate -fcoverage-mapping`, run it on `run/` with `LLVM_PROFILE_FILE=<cache>/cov.profraw`, merge with `xcrun llvm-profdata merge -sparse <cache>/cov.profraw -o <cache>/cov.profdata`, and report with `xcrun llvm-cov report <cache>/old-harness-cov -instr-profile=<cache>/cov.profdata` and `xcrun llvm-cov show` (or `swift test --enable-code-coverage`).
-- **Kotlin**: for Gradle projects (with `GRADLE_USER_HOME` and build dirs under `<cache>`), use Kover (`koverXmlReport` / `koverLog`) or JaCoCo (`jacocoTestReport`) to extract line and branch counts (`LINE` / `BRANCH` counters in the XML report). For standalone `kotlinc` harnesses, fetch the pinned JaCoCo tools with `JACOCO="$(python3 <this skill's folder>/kotlin_tools.py jacoco)"`, attach the agent when running into a scratch output path (`cov/old.jsonl`, never over `run/old.jsonl`), and point `--classfiles` at the old library's own classes (not the fat jar with the Kotlin stdlib):
+- **Kotlin**: for Gradle projects (with `GRADLE_USER_HOME` and build dirs under `<cache>`), use Kover (`koverXmlReport` / `koverLog`) or JaCoCo (`jacocoTestReport`) to extract line and branch counts (`LINE` / `BRANCH` counters in the XML report). For standalone `kotlinc` harnesses, fetch the pinned JaCoCo tools with `kotlin_tools.py jacoco`, attach the agent with `append=false` when running into a scratch output path (`cov/old.jsonl`, never over `run/old.jsonl`), populate `<cache>/old-classes` with ONLY the old library's own classes (compile the old sources alone with `kotlinc ... -d <cache>/old-classes`, or unzip only the old library classes from the jar, never `kotlin/**` or `CheckpointRecorder*`), set `--sourcefiles` to the source root matching the package layout, and summarize `cov.xml` with `coverage_jacoco.py`:
   ```sh
   mkdir -p cov
   JAVA="$(python3 <this skill's folder>/kotlin_tools.py java)"
   JACOCO="$(python3 <this skill's folder>/kotlin_tools.py jacoco)"
-  "$JAVA" -javaagent:"$JACOCO/jacocoagent.jar=destfile=<cache>/cov.exec" \
+  "$JAVA" -javaagent:"$JACOCO/jacocoagent.jar=destfile=<cache>/cov.exec,append=false" \
     -jar <cache>/old-harness.jar run/checkpoints.json run/inputs.jsonl cov/old.jsonl
   "$JAVA" -jar "$JACOCO/jacococli.jar" report <cache>/cov.exec \
     --classfiles <cache>/old-classes --sourcefiles src --xml <cache>/cov.xml
+  python3 <this skill's folder>/coverage_jacoco.py <cache>/cov.xml
   ```
 - **Other languages**: e.g. `cargo llvm-cov` for Rust.
 
@@ -357,7 +358,7 @@ Implement the format, serialization rules, `CHECKPOINTS_PERTURB` hook, and `.met
 python3 <this skill's folder>/conformance/check_conformance.py --cmd '<your driver> {contract} {inputs} {out}'
 ```
 
-For any non-Python old side, either write reproducible `coverage` into `old.jsonl.meta.json` (matching the `verify.py --cmd` rerun) or have a reviewer read the stamped command and authorize `audit.py --allow-no-coverage-tool <tool>` (shown in `AUDIT PASS`, `--handback`, and `--json`).
+For any non-Python old side, measure coverage on `run/` with your language's tool and report it in your hand-back; `audit.py` discloses on the `AUDIT PASS` line that `--cmd` old-side coverage was not independently measured.
 
 ## 4. Isolated-stage sweep (`isolated/`) and directed probes (`directed/`)
 
@@ -368,7 +369,50 @@ Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.j
 - **Python (`capture_py.py`)**: pass `--isolated-from isolated/old.jsonl`. Records `isolated: true` / `isolated: false` per checkpoint in the JSONL, `isolated_from_sha`, and `not_isolated`.
 - **TypeScript (`record.ts`)**: call `setContract("isolated/checkpoints.json")`, `setIsolatedFrom("isolated/old.jsonl")`, and `const oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `{ ok: true, value }` or `{ ok: false, reason }`. Pass `{ isolated: true }` to `checkpoint()`/`stage()` when fed from `oldCap`, and `{ isolated: false, isolatedReason }` when not (including the first stage, `"no earlier checkpoint"`).
 - **Swift (`record.swift`)**: call `try rec.setContract("isolated/checkpoints.json")`, `try rec.setIsolatedFrom("isolated/old.jsonl")`, and `let oldCap = try loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `(value: Any?, reason: String?)` (`(nil, nil)` when the old value is JSON `null`, and `(nil, reason)` when blocked). Pass `isolated: true` when fed from `oldCap`, or `isolated: false, isolatedReason: reason` when not (including the first stage).
-- **Kotlin (`record.kt`)**: call `rec.setContract("isolated/checkpoints.json")`, `rec.setIsolatedFrom("isolated/old.jsonl")`, and `val oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `OldStageLookup(ok, value, reason)` where `value` holds plain Kotlin runtime types: `Long` for JSON integers (or `BigInteger` past `Long`), `Double`, `String`, `Boolean`, `List<Any?>`, `Map<String, Any?>`, or `null`. Convert numeric fields explicitly (e.g. `(raw as Map<*, *>).mapValues { (it.value as Number).toInt() }`); an unchecked `value as Map<String, Int>` throws `ClassCastException` when values are `Long` and shows up as a fake bug group. Pass `isolated = true` when fed from `oldCap`, or `isolated = false, isolatedReason = reason` when not (including the first stage).
+- **Kotlin (`record.kt`)**: call `rec.setContract("isolated/checkpoints.json")`, `rec.setIsolatedFrom("isolated/old.jsonl")`, and `val oldCap = loadOldCapture("isolated/old.jsonl", "isolated/checkpoints.json")` (or call `rec.setContract(...)` before `loadOldCapture(oldPath)`). `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `OldStageLookup(ok, value, reason)` where `value` holds plain Kotlin runtime types: `Long` for JSON integers (or `BigInteger` past `Long`), `Double`, `String`, `Boolean`, `List<Any?>`, `Map<String, Any?>`, or `null`. Convert numeric fields explicitly; an unchecked `value as Map<String, Int>` throws `ClassCastException` when values are `Long` and shows up as a fake bug group. Pass `isolated = true` when fed from `oldCap`, or `isolated = false, isolatedReason = reason` when not (including the first stage):
+
+```kotlin
+import java.io.File
+
+fun main(args: Array<String>) {
+    val (contractPath, inputsPath, oldPath, outPath) = listOf(args[0], args[1], args[2], args[3])
+    val rec = CheckpointRecorder.shared
+    rec.setContract(contractPath)
+    rec.setInputs(inputsPath)
+    rec.setIsolatedFrom(oldPath)
+    rec.setOutput(outPath)
+    val oldCap = loadOldCapture(oldPath, contractPath)
+
+    for (line in File(inputsPath).readLines().filter { it.isNotBlank() }) {
+        val item = parseJson(line).asObject()
+        val id = item["id"]!!.asString()
+        val payload = item["record"]!!.asObject()
+        rec.begin(id)
+        var parsed: Map<String, Int>? = null
+        try {
+            val h = payload["hours"]!!.asInt()
+            val r = payload["rate"]!!.asInt()
+            if (h < 0) throw IllegalArgumentException("negative hours")
+            parsed = rec.checkpoint("parse", mapOf("hours" to h, "rate" to r), isolated = false, isolatedReason = "no earlier checkpoint")
+        } catch (e: Throwable) {
+            rec.checkpoint("parse", null, error = errorText(e), isolated = false, isolatedReason = "no earlier checkpoint")
+        }
+        val fed = oldCap.get(id, "parse")
+        val totalsInput = if (fed.ok) {
+            val m = fed.value as Map<*, *>
+            mapOf("hours" to (m["hours"] as Number).toInt(), "rate" to (m["rate"] as Number).toInt())
+        } else {
+            parsed
+        }
+        if (totalsInput != null) {
+            val pay = (totalsInput["hours"] ?: 0) * (totalsInput["rate"] ?: 0)
+            rec.checkpoint("totals", mapOf("pay" to pay), isolated = fed.ok, isolatedReason = if (fed.ok) null else fed.reason)
+        }
+        rec.end()
+    }
+    rec.finish()
+}
+```
 
 Join `isolated/` with `join.py --split-stages` so each stage present on both sides becomes its own record (`<id>@<stage>`) and is evaluated independently (even if an earlier stage errored on the new side; any stage absent on one side is skipped and reported as uncompared on stderr, never compared as `null`). `audit.py isolated --main run` checks it against `run/`, requires `isolated: true`, `isolated_from_sha` (every recorder must record which old capture fed it; `setIsolated(true)` alone fails the audit), and `--split-stages`. `audit.py --handback .` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL (absent or `false` markers count as unisolated; editing the sidecar has no effect) and fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
 
@@ -392,7 +436,7 @@ Run `fingerprint.py` with `--provenance` and write `groups.json` (format in [fin
 python3 <this skill's folder>/audit.py --handback .
 ```
 
-`audit.py --handback .` audits `run/`, `isolated/` (with `--main run`), and `directed/` (distinct `inputs_sha`), checking every hash link, `entry_check`, `coverage` (verified against fresh `verify.py` rerun coverage for every old capture in both `--path` and `--cmd` modes unless a reviewer reads the stamped command and passes `--allow-no-coverage-tool <tool>`, which is shown in `AUDIT PASS`, `--handback`, and `--json`), `groups.json` coverage, warning decisions, and rerunning both `verify.py` (using `--cmd` or `--path` from the stamp, and checking `clean_sha == old.jsonl` and `clean_tool == old_meta.tool` for `--cmd`) and `fingerprint.py`. Do not hand back until it exits `0`.
+`audit.py --handback .` audits `run/`, `isolated/` (with `--main run`), and `directed/` (distinct `inputs_sha`), checking every hash link, `entry_check`, `coverage` (required and verified against a fresh rerun for Python old sides; for any other `--cmd` old side, coverage is optional, checked for shape and rerun reproducibility if present, and disclosed on the `AUDIT PASS` line and in `coverage_unaudited` so reviewers read `cmd` and `cmd_cwd` in `run/checkpoints.json.verified.json`), `groups.json` coverage, warning decisions, and rerunning both `verify.py` (using `--cmd` or `--path` from the stamp, and checking `clean_sha == old.jsonl` and `clean_tool == old_meta.tool` for `--cmd`) and `fingerprint.py`. Do not hand back until it exits `0`.
 
 ### Hand-back checklist (items `AUDIT PASS` does not check)
 

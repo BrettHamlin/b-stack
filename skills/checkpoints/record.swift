@@ -625,7 +625,7 @@ public final class CheckpointRecorder {
     private var entryDisagreements: [String] = []
     private var currentId: String?
     private var lastId: String?
-    private var rowEntryConfirmed: Bool = false
+    private var rowEntryConfirmedValue: Bool? = nil
     private var currentEvents: [CheckpointEvent] = []
     private var currentCallCounts: [String: Int] = [:]
     public private(set) var hasError: Bool = false
@@ -648,7 +648,7 @@ public final class CheckpointRecorder {
         perturbMode = nil
         notIsolatedByName = [:]
         lastId = nil
-        rowEntryConfirmed = false
+        rowEntryConfirmedValue = nil
     }
 
     public func setIsolated(_ enabled: Bool = true) {
@@ -721,7 +721,7 @@ public final class CheckpointRecorder {
 
     public func begin(_ id: String) {
         currentId = id
-        rowEntryConfirmed = false
+        rowEntryConfirmedValue = nil
         currentEvents = []
         currentCallCounts = [:]
         hasError = false
@@ -731,8 +731,11 @@ public final class CheckpointRecorder {
         guard let id = currentId ?? lastId else {
             fatalError("confirmEntry() called before begin(id)")
         }
-        if rowEntryConfirmed { return }
-        rowEntryConfirmed = true
+        if let prev = rowEntryConfirmedValue {
+            precondition(prev == matches, "conflicting confirmEntry() for \(id): already confirmed as \(prev), got \(matches)")
+            return
+        }
+        rowEntryConfirmedValue = matches
         entryChecked += 1
         if !matches {
             entryDisagreements.append(id)

@@ -27,6 +27,15 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
+      - name: Cache folder for tools and build output
+        run: |
+          mkdir -p "$RUNNER_TEMP/bstack-cache"
+          echo "BSTACK_CACHE_DIR=$RUNNER_TEMP/bstack-cache" >> "$GITHUB_ENV"
+      - name: Cache pinned tools (Node, JDK, kotlinc, JaCoCo)
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ env.BSTACK_CACHE_DIR }}/tools
+          key: repo-tools-${{ runner.os }}-${{ hashFiles('starters/typescript/template/tools.toml', 'starters/android/template/tools.toml', 'skills/checkpoints/kotlin_tools.py') }}
       - name: Rule and case format, catalog, links
         run: python3 scripts/check_repo.py
       - name: Starter helper scripts

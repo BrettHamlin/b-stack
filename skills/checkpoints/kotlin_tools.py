@@ -59,8 +59,11 @@ def tools_dir() -> Path:
 
 
 def jdk_home() -> Path:
+    cache = _cache_root()
     tools_py = REPO_ROOT / 'starters/android/template/scripts/tools.py'
-    proc = subprocess.run([sys.executable, str(tools_py), 'jdk'], capture_output=True, text=True)
+    env = {k: v for k, v in os.environ.items() if k != 'BSTACK_TOOLS_DIR'}
+    env['BSTACK_CACHE_DIR'] = str(cache)
+    proc = subprocess.run([sys.executable, str(tools_py), 'jdk'], env=env, capture_output=True, text=True)
     if proc.returncode != 0 or not proc.stdout.strip():
         raise RuntimeError(f'pinned JDK unavailable: {proc.stderr.strip()[-400:]}')
     return Path(proc.stdout.strip().splitlines()[-1])

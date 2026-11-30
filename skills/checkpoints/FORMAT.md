@@ -72,7 +72,7 @@ Values are converted deterministically to JSON-compatible data before `ignore` i
 | `null` / `nil` / `undefined` | `null` |
 | boolean | `true` / `false` |
 | integer | JSON integer (for IEEE-754 doubles holding integers above `2^53`, emit the exact integer digits the double holds when the runtime supports it) |
-| finite float | JSON number |
+| finite float | JSON number using Python's `repr(float)` spelling: shortest round-trip decimal, scientific notation when base-10 exponent `< -4` or `>= 16` with lowercase `e`, explicit `+`/`-`, and 2-digit zero-padded exponent (e.g. `1e-05`, `0.0001`, `1e+16`, `5e-324`, `-0.0`) |
 | non-finite float (`NaN`, `+Inf`, `-Inf`) | `"nan"`, `"inf"`, `"-inf"` |
 | string | JSON string (UTF-8, unescaped non-ASCII; standard escapes for `"`, `\`, and control chars `< U+0020`) |
 | bytes (`bytes`/`bytearray`, `Uint8Array`, `Data`) | `{"__type__":"bytes","hex":"<lowercase hex>"}` |
@@ -141,7 +141,7 @@ Every capture written to a file path `<out>` must also write `<out>.meta.json` c
 | `isolated_from_sha` | isolated runs (required from **every** recorder) | SHA-256 of the `old.jsonl` file that fed the isolated stages. `audit.py` fails if missing or mismatched. |
 | `not_isolated` | isolated runs (informational) | List of `{"name": <str>, "reason": <str>}` for stages that ran unisolated. `audit.py` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL, never from the sidecar. |
 | `perturb_mode` | when `CHECKPOINTS_PERTURB` matched | `"live"` if every matched occurrence was perturbed live and returned to the caller, else `"recorded"`. Read by `verify.py --cmd` to report and stamp `perturbation` per checkpoint. |
-| `coverage` | required for every old capture in both `--path` and `--cmd` modes (must match fresh `verify.py` rerun coverage exactly), unless a reviewer reads the stamped command and passes `--allow-no-coverage-tool <tool>` to `audit.py` | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
+| `coverage` | required for Python old sides (`capture_py`, `--path` or `--cmd`, verified against a fresh rerun); optional for other `--cmd` old sides (checked for shape and rerun reproducibility if present, and disclosed on `AUDIT PASS` and in `coverage_unaudited`) | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
 
 ## 6. Conformance driver contract (`conformance/check_conformance.py --cmd`)
 

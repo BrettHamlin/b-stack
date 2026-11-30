@@ -292,10 +292,15 @@ def verify_contract_cmd(
     }
 
 
-def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> dict[str, Any]:
+def verify_contract(
+    contract: dict[str, Any],
+    inputs: list[dict[str, Any]],
+    *,
+    coverage_base_dir: Path | None = None,
+) -> dict[str, Any]:
     NONDET_FIELDS.clear()
     cov_data: dict[str, Any] = {}
-    clean1 = capture_records(contract, inputs, coverage_out=cov_data)
+    clean1 = capture_records(contract, inputs, coverage_out=cov_data, coverage_base_dir=coverage_base_dir)
     clean2 = capture_records(contract, inputs)
     nondet = _find_nondeterministic(clean1, clean2)
 
@@ -404,7 +409,8 @@ def main(argv: list[str] | None = None) -> int:
             }
         else:
             add_sys_paths(args.path)
-            result = verify_contract(contract, inputs)
+            cov_base = Path(args.path[0]).resolve() if args.path else None
+            result = verify_contract(contract, inputs, coverage_base_dir=cov_base)
             stamp = {
                 'contract_sha': c_sha,
                 'inputs_path': str(Path(args.inputs).resolve()),

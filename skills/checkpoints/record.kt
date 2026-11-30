@@ -12,6 +12,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZonedDateTime
+import java.util.Arrays
 import java.util.Date
 import java.util.LinkedList
 import java.util.TreeMap
@@ -125,31 +126,91 @@ private fun escapeJsonString(s: String): String {
     return sb.toString()
 }
 
+private fun shortestDecimalDigits(d: Double): Pair<String, Int> {
+    // Start from JDK's Double.toString (already shortest for almost all doubles, and at most 1 digit
+    // longer on subnormals like 4.9E-324 vs 5e-324), then shorten while exact round-trip holds.
+    val absD = abs(d)
+    val raw = absD.toString()
+    val eIdx = raw.indexOf('E')
+    val mantStr = if (eIdx >= 0) raw.substring(0, eIdx) else raw
+    var exp = if (eIdx >= 0) raw.substring(eIdx + 1).toInt() else 0
+    val dotIdx = mantStr.indexOf('.')
+    val allDigits = if (dotIdx >= 0) mantStr.removeRange(dotIdx, dotIdx + 1) else mantStr
+    if (dotIdx >= 0) {
+        exp += dotIdx - 1
+    } else {
+        exp += allDigits.length - 1
+    }
+    var lead = 0
+    while (lead < allDigits.length && allDigits[lead] == '0') {
+        lead++
+        exp--
+    }
+    var digits = allDigits.substring(lead).trimEnd('0')
+    if (digits.isEmpty()) return Pair("0", 0)
+
+    while (digits.length > 1) {
+        val prefix = digits.dropLast(1)
+        val low = prefix.trimEnd('0')
+        val lowSci = if (low.length == 1) "${low}E$exp" else "${low[0]}.${low.substring(1)}E$exp"
+        val lowOk = lowSci.toDouble() == absD
+        val highInt = BigInteger(prefix).add(BigInteger.ONE).toString()
+        val highExp = if (highInt.length > prefix.length) exp + 1 else exp
+        val high = highInt.trimEnd('0')
+        val highSci = if (high.length == 1) "${high}E$highExp" else "${high[0]}.${high.substring(1)}E$highExp"
+        val highOk = highSci.toDouble() == absD
+        if (lowOk && highOk) {
+            val exact = java.math.BigDecimal(absD)
+            val lowDist = exact.subtract(java.math.BigDecimal(lowSci)).abs()
+            val highDist = java.math.BigDecimal(highSci).subtract(exact).abs()
+            val cmp = lowDist.compareTo(highDist)
+            if (cmp < 0 || (cmp == 0 && (prefix.last() - '0') % 2 == 0)) {
+                digits = low
+            } else {
+                digits = high
+                exp = highExp
+            }
+            continue
+        }
+        if (lowOk) {
+            digits = low
+            continue
+        }
+        if (highOk) {
+            digits = high
+            exp = highExp
+            continue
+        }
+        break
+    }
+    return Pair(digits, exp)
+}
+
 private fun formatDouble(d: Double): String {
     if (d.isNaN()) return escapeJsonString("nan")
     if (d.isInfinite()) return escapeJsonString(if (d < 0) "-inf" else "inf")
-    val a = abs(d)
-    if (d == truncate(d) && a > 9007199254740991.0 && a < 1e21) {
-        return BigDecimal(d).toBigInteger().toString()
+    val neg = java.lang.Double.doubleToRawLongBits(d) < 0
+    val signPrefix = if (neg) "-" else ""
+    if (d == 0.0) return "${signPrefix}0.0"
+
+    val (digits, exp) = shortestDecimalDigits(d)
+    if (exp < -4 || exp >= 16) {
+        val mant = if (digits.length == 1) digits else "${digits[0]}.${digits.substring(1)}"
+        val expSign = if (exp >= 0) "+" else "-"
+        val padExp = abs(exp).toString().padStart(2, '0')
+        return "${signPrefix}${mant}e${expSign}${padExp}"
     }
-    val raw = d.toString()
-    if (d == 0.0) return raw
-    if (a >= 1e16 || a < 1e-4) {
-        val eIdx = raw.indexOf('E')
-        if (eIdx > 0) {
-            var mantissa = raw.substring(0, eIdx)
-            if (mantissa.endsWith(".0")) mantissa = mantissa.dropLast(2)
-            val exp = raw.substring(eIdx + 1).toInt()
-            val sign = if (exp >= 0) "+" else "-"
-            val absExp = abs(exp)
-            val padExp = if (absExp < 10) "0$absExp" else "$absExp"
-            return "${mantissa}e$sign$padExp"
+    // Fixed-point representation matching Python repr(float): -4 <= exp < 16
+    return if (exp >= 0) {
+        val intLen = exp + 1
+        if (digits.length <= intLen) {
+            "${signPrefix}${digits}${"0".repeat(intLen - digits.length)}.0"
+        } else {
+            "${signPrefix}${digits.substring(0, intLen)}.${digits.substring(intLen)}"
         }
-    } else if ('E' in raw) {
-        val plain = BigDecimal(raw).toPlainString()
-        return if ('.' in plain) plain else "$plain.0"
+    } else {
+        "${signPrefix}0.${"0".repeat(-exp - 1)}${digits}"
     }
-    return raw
 }
 
 fun canonicalJson(value: JsonValue): String = when (value) {
@@ -542,35 +603,41 @@ fun applyIgnore(value: JsonValue, patterns: List<String>): JsonValue {
     return out
 }
 
-private data class LivePerturbResult<T>(val ok: Boolean, val value: T)
+private data class LivePerturbResult<out T>(val ok: Boolean, val value: T)
 
-@Suppress("UNCHECKED_CAST")
-// Only called after verifying `next` matches `value`'s concrete runtime class (or private JDK listOf/mapOf wrapper).
-private fun <T> checkedLive(next: Any): LivePerturbResult<T> = LivePerturbResult(true, next as T)
+private fun <T : Any> checkedLive(value: T, next: Any): LivePerturbResult<T> {
+    if (next.javaClass != value.javaClass) return LivePerturbResult(false, value)
+    @Suppress("UNCHECKED_CAST") // Verified next.javaClass == value.javaClass above.
+    return LivePerturbResult(true, next as T)
+}
 
 private fun <T> perturbLive(value: T): LivePerturbResult<T> {
     if (value == null) return LivePerturbResult(false, value)
     return when (value) {
-        is Boolean -> checkedLive(!value)
-        is Byte -> if (value == Byte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1).toByte())
-        is Short -> if (value == Short.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1).toShort())
-        is Int -> if (value == Int.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1)
-        is Long -> if (value == Long.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1L)
-        is UByte -> if (value == UByte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1u).toUByte())
-        is UShort -> if (value == UShort.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1u).toUShort())
-        is UInt -> if (value == UInt.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1u)
-        is ULong -> if (value == ULong.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1uL)
-        is Double -> if (value.isFinite() && (value + 1.0).isFinite()) checkedLive(value + 1.0) else LivePerturbResult(false, value)
-        is Float -> if (value.isFinite() && (value + 1.0f).isFinite()) checkedLive(value + 1.0f) else LivePerturbResult(false, value)
-        is String -> checkedLive(value + "x")
+        is Boolean -> checkedLive(value, !value)
+        is Byte -> if (value == Byte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1).toByte())
+        is Short -> if (value == Short.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1).toShort())
+        is Int -> if (value == Int.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1)
+        is Long -> if (value == Long.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1L)
+        is UByte -> if (value == UByte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1u).toUByte())
+        is UShort -> if (value == UShort.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1u).toUShort())
+        is UInt -> if (value == UInt.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1u)
+        is ULong -> if (value == ULong.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1uL)
+        is Double -> if (value.isFinite() && (value + 1.0).isFinite()) checkedLive(value, value + 1.0) else LivePerturbResult(false, value)
+        is Float -> if (value.isFinite() && (value + 1.0f).isFinite()) checkedLive(value, value + 1.0f) else LivePerturbResult(false, value)
+        is String -> checkedLive(value, value + "x")
         is List<*> -> {
             if (value.isEmpty()) return LivePerturbResult(false, value)
             val cls = value.javaClass
             when {
-                cls == ArrayList::class.java -> checkedLive(ArrayList(value.dropLast(1)))
-                cls == LinkedList::class.java -> checkedLive(LinkedList(value.dropLast(1)))
-                cls.name == "java.util.Arrays\$ArrayList" || cls.name == "java.util.Collections\$SingletonList" ->
-                    checkedLive(value.dropLast(1))
+                cls == ArrayList::class.java -> checkedLive(value, ArrayList(value.dropLast(1)))
+                cls == LinkedList::class.java -> checkedLive(value, LinkedList(value.dropLast(1)))
+                cls.name == "java.util.Arrays\$ArrayList" ->
+                    checkedLive(value, Arrays.asList(*value.dropLast(1).toTypedArray()))
+                cls.name == "java.util.Collections\$SingletonList" -> {
+                    @Suppress("UNCHECKED_CAST") // Package-private immutable 1-element List (listOf(x)); empty List has the same read-only contract.
+                    LivePerturbResult(true, java.util.Collections.emptyList<Any?>() as T)
+                }
                 else -> LivePerturbResult(false, value)
             }
         }
@@ -583,19 +650,24 @@ private fun <T> perturbLive(value: T): LivePerturbResult<T> {
                 cls == LinkedHashMap::class.java -> {
                     val copy = LinkedHashMap<Any?, Any?>()
                     for ((k, v) in value) if (k != dropKey) copy[k] = v
-                    checkedLive(copy)
+                    checkedLive(value, copy)
                 }
                 cls == HashMap::class.java -> {
                     val copy = HashMap<Any?, Any?>()
                     for ((k, v) in value) if (k != dropKey) copy[k] = v
-                    checkedLive(copy)
+                    checkedLive(value, copy)
                 }
                 cls == TreeMap::class.java -> {
-                    val copy = TreeMap<Any?, Any?>((value as TreeMap<*, *>).comparator() as Comparator<in Any?>?)
+                    val orig = value as TreeMap<*, *>
+                    @Suppress("UNCHECKED_CAST") // TreeMap comparator matches its own key type.
+                    val copy = TreeMap<Any?, Any?>(orig.comparator() as Comparator<in Any?>?)
                     for ((k, v) in value) if (k != dropKey) copy[k] = v
-                    checkedLive(copy)
+                    checkedLive(value, copy)
                 }
-                cls.name == "java.util.Collections\$SingletonMap" -> checkedLive(emptyMap<Any?, Any?>())
+                cls.name == "java.util.Collections\$SingletonMap" -> {
+                    @Suppress("UNCHECKED_CAST") // Package-private immutable 1-entry Map (mapOf(k to v)); empty Map has the same read-only contract.
+                    LivePerturbResult(true, java.util.Collections.emptyMap<Any?, Any?>() as T)
+                }
                 else -> LivePerturbResult(false, value)
             }
         }
@@ -761,7 +833,7 @@ class CheckpointRecorder {
     private val entryDisagreements = ArrayList<String>()
     private var currentId: String? = null
     private var lastId: String? = null
-    private var rowEntryConfirmed: Boolean = false
+    private var rowEntryConfirmedValue: Boolean? = null
     private val currentEvents = ArrayList<CheckpointEvent>()
     private val currentCallCounts = LinkedHashMap<String, Int>()
     var hasError: Boolean = false
@@ -796,7 +868,7 @@ class CheckpointRecorder {
                 return candidate.toString()
             }
         }
-        return cur.normalize().toString()
+        error("symlink resolution exceeded 16 hops for $path")
     }
 
     fun setMaxDepth(depth: Int) {
@@ -818,7 +890,7 @@ class CheckpointRecorder {
         perturbMode = null
         notIsolatedByName.clear()
         lastId = null
-        rowEntryConfirmed = false
+        rowEntryConfirmedValue = null
     }
 
     fun setIsolated(enabled: Boolean = true) {
@@ -886,7 +958,7 @@ class CheckpointRecorder {
 
     fun begin(id: String) {
         currentId = id
-        rowEntryConfirmed = false
+        rowEntryConfirmedValue = null
         currentEvents.clear()
         currentCallCounts.clear()
         hasError = false
@@ -894,8 +966,12 @@ class CheckpointRecorder {
 
     fun confirmEntry(matches: Boolean) {
         val id = currentId ?: lastId ?: error("confirmEntry() called before begin(id)")
-        if (rowEntryConfirmed) return
-        rowEntryConfirmed = true
+        val prev = rowEntryConfirmedValue
+        if (prev != null) {
+            check(prev == matches) { "conflicting confirmEntry() for $id: already confirmed as $prev, got $matches" }
+            return
+        }
+        rowEntryConfirmedValue = matches
         entryChecked += 1
         if (!matches) {
             entryDisagreements.add(id)

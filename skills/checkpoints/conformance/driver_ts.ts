@@ -63,12 +63,20 @@ for (const line of lines) {
       sci_small: 1e-7,
       sci_huge: 1.5e300,
       sci_e21: 1e21,
+      f_1e_5: 1e-5,
+      f_0001: 0.0001,
+      f_1e16: 1e16,
+      f_1_5e_10: 1.5e-10,
+      f_subnorm: 5e-324,
+      f_max: 1.7976931348623157e308,
+      f_neg0: -0.0,
       bytes: new Uint8Array([0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]),
     }, null, isIso ? { isolated: false, isolatedReason: "no earlier checkpoint" } : undefined);
     checkpoint("ordering", {
       uni: { "\u{1F600}": 1, "\uFFFD": 2 },
       str_set: new Set(["\u{1F600}", "\uFFFD"]),
       int_set: new Set([3, 1, 2]),
+      float_set: new Set([1e-5, 0.01, 0.0001, 1e16, 1.5e-10, 5e-324, 1.7976931348623157e308]),
       obj: new Point(1, 2),
     });
     const node = new Node("root");
@@ -94,6 +102,7 @@ for (const line of lines) {
     checkpoint("empty_list", []);
     checkpoint("empty_dict", {});
     checkpoint("nil_val", null);
+    checkpoint("sci_val", 1e-7);
     if (isoFlag !== "--isolated-from") confirmEntry(true);
   } else if (row.case === "err_msg") {
     checkpoint("err", null, errorText(new OrderError("  bad input  ")));

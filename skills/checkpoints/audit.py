@@ -128,6 +128,17 @@ def _is_valid_coverage(cov: Any) -> bool:
     return isinstance(cov.get('uncovered'), list)
 
 
+def _merge_unaudited(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_key: dict[tuple[str, str], list[str]] = {}
+    for entry in entries:
+        key = (str(entry['tool']), str(entry['reason']))
+        sweeps = by_key.setdefault(key, [])
+        for s in entry.get('sweeps', []):
+            if s not in sweeps:
+                sweeps.append(s)
+    return [{'tool': tool, 'sweeps': sweeps, 'reason': reason} for (tool, reason), sweeps in by_key.items()]
+
+
 def _check_coverage(
     m_data: dict[str, Any],
     *,
@@ -137,11 +148,24 @@ def _check_coverage(
     rerun_tool: Any = None,
     rerun_coverage: dict[str, Any] | None = None,
     no_recheck: bool = False,
-    cli_allow_no_coverage_tools: frozenset[str] = frozenset(),
 ) -> tuple[str | None, str, dict[str, str] | None]:
-    """Return (error_or_None, note_suffix, exemption_info_or_None)."""
+    """Return (error_or_None, note_suffix, unaudited_info_or_None).
+
+    Python old sides (`capture_py`, whether via `--path` or `--cmd`) require valid coverage matching
+    the fresh rerun. Any other `--cmd` old side cannot have coverage independently measured by audit.py:
+    if coverage is omitted it is disclosed as `not_recorded`; if present its shape and reproducibility
+    against the rerun are checked and it is still disclosed as `reported_by_cmd`.
+    """
     cov = m_data.get('coverage')
     submitted_tool = m_data.get('tool')
+    is_python_cmd = (
+        is_cmd_verify
+        and (
+            'capture_py' in (cmd_str or '').lower()
+            or submitted_tool == 'capture_py'
+            or rerun_tool == 'capture_py'
+        )
+    )
     if is_cmd_verify:
         if rerun_tool is not None and submitted_tool != rerun_tool:
             return (
@@ -149,37 +173,30 @@ def _check_coverage(
                 '',
                 None,
             )
-        cmd_lower = (cmd_str or '').lower()
-        if (
-            cov is None
-            and isinstance(rerun_tool, str)
-            and submitted_tool == rerun_tool
-            and 'capture_py' not in cmd_lower
-            and submitted_tool != 'capture_py'
-            and rerun_tool in cli_allow_no_coverage_tools
-        ):
-            return None, '', {'tool': rerun_tool, 'source': 'cli'}
+        if not is_python_cmd and cov is None:
+            tool_name = str(submitted_tool or rerun_tool or 'unknown')
+            return None, '', {'tool': tool_name, 'reason': 'not_recorded'}
+
     if not isinstance(cov, dict):
-        if is_cmd_verify and submitted_tool != 'capture_py':
-            return (
-                f'old capture sidecar ({submitted_tool!r}) missing "coverage": record coverage in the sidecar '
-                f'(see SKILL.md, Coverage), or a reviewer may pass --allow-no-coverage-tool {submitted_tool} '
-                'after reading the stamped command; the exemption is printed in AUDIT PASS',
-                '',
-                None,
-            )
         return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', '', None
     for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
         if not _is_int(cov.get(field)):
             return f'old capture coverage.{field} must be an integer', '', None
     if not isinstance(cov.get('uncovered'), list):
         return 'old capture coverage.uncovered must be a list', '', None
+
     if not no_recheck:
         if not _is_valid_coverage(rerun_coverage):
+            if is_cmd_verify and not is_python_cmd:
+                return (
+                    'old capture coverage cannot be verified: verify.py rerun produced no valid fresh coverage '
+                    '(see SKILL.md, Coverage on non-Python old sides)',
+                    '',
+                    None,
+                )
             return (
                 'old capture coverage cannot be verified: verify.py rerun produced no valid fresh coverage '
-                '(do not pass --no-coverage; audited coverage must be reproducible under a pinned measurement '
-                'setup, or omit coverage and report it as unaudited under reviewer-approved --allow-no-coverage-tool)',
+                '(do not pass --no-coverage)',
                 '',
                 None,
             )
@@ -188,21 +205,18 @@ def _check_coverage(
             if cov.get(field) != rerun_coverage.get(field):
                 return (
                     f'old capture coverage.{field} ({cov.get(field)}) does not match fresh measurement '
-                    f'({rerun_coverage.get(field)}); audited coverage must be reproducible under a pinned '
-                    'measurement setup (report variable coverage as unaudited under reviewer-approved '
-                    '--allow-no-coverage-tool)',
+                    f'({rerun_coverage.get(field)})',
                     '',
                     None,
                 )
         if _norm_uncovered(cov.get('uncovered', []), cov_base_dir) != _norm_uncovered(rerun_coverage.get('uncovered', []), cov_base_dir):
-            return (
-                'old capture coverage.uncovered does not match fresh measurement; audited coverage must be '
-                'reproducible under a pinned measurement setup (report variable coverage as unaudited under '
-                'reviewer-approved --allow-no-coverage-tool)',
-                '',
-                None,
-            )
-    return None, f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}', None
+            return 'old capture coverage.uncovered does not match fresh measurement', '', None
+
+    note = f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
+    if is_cmd_verify and not is_python_cmd:
+        tool_name = str(submitted_tool or rerun_tool or 'unknown')
+        return None, note, {'tool': tool_name, 'reason': 'reported_by_cmd'}
+    return None, note, None
 
 
 def _recheck_verify(
@@ -371,12 +385,11 @@ def audit_run(
     groups_path: Path,
     main_paths: dict[str, Path] | None = None,
     no_recheck: bool = False,
-    cli_allow_no_coverage_tools: frozenset[str] = frozenset(),
     sweep_label: str | None = None,
     _verify_cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
-    cli_exemptions: list[dict[str, Any]] = []
+    unaudited: list[dict[str, Any]] = []
     label = sweep_label or old_path.parent.name or 'run'
     saw_isolated = False
     verify_cache = _verify_cache if _verify_cache is not None else {}
@@ -459,7 +472,7 @@ def audit_run(
                 cov_base_dir = Path(stamp_paths[0])
             else:
                 cov_base_dir = None
-            cov_err, cov_note, cov_exempt = _check_coverage(
+            cov_err, cov_note, cov_unaudited = _check_coverage(
                 m_data,
                 is_cmd_verify=is_cmd_verify,
                 cmd_str=(stamp_data or {}).get('cmd'),
@@ -467,10 +480,9 @@ def audit_run(
                 rerun_tool=rerun_info.get('clean_tool'),
                 rerun_coverage=rerun_info.get('clean_coverage'),
                 no_recheck=no_recheck,
-                cli_allow_no_coverage_tools=cli_allow_no_coverage_tools,
             )
         else:
-            cov_err, cov_note, cov_exempt = None, '', None
+            cov_err, cov_note, cov_unaudited = None, '', None
         if m_data.get('unverified') is True:
             add(check_name, 'FAIL', f'{side} capture ran with --unverified')
         elif c_sha is not None and m_data.get('contract_sha') != c_sha:
@@ -490,17 +502,24 @@ def audit_run(
                 'PASS',
                 f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}{cov_note}{iso_note}',
             )
-            if side == 'old' and cov_exempt is not None:
-                cli_exemptions.append({
-                    'tool': cov_exempt['tool'],
+            if side == 'old' and cov_unaudited is not None:
+                unaudited.append({
+                    'tool': cov_unaudited['tool'],
                     'sweeps': [label],
-                    'source': 'reviewer-authorized CLI flag (--allow-no-coverage-tool)',
+                    'reason': cov_unaudited['reason'],
                 })
-                add(
-                    'old_coverage',
-                    'NOTE',
-                    f'coverage exempted via reviewer-authorized CLI flag --allow-no-coverage-tool ({cov_exempt["tool"]}) on {label}; measure and report it in the hand-back',
-                )
+                if cov_unaudited['reason'] == 'reported_by_cmd':
+                    add(
+                        'old_coverage',
+                        'NOTE',
+                        f'old-side coverage reported by the command, not independently measured ({cov_unaudited["tool"]} on {label}); read cmd/cmd_cwd in checkpoints.json.verified.json',
+                    )
+                else:
+                    add(
+                        'old_coverage',
+                        'NOTE',
+                        f'old-side coverage not recorded ({cov_unaudited["tool"]} on {label}); measure and report it in the hand-back',
+                    )
 
     # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
     # only passes next to a normal sweep that does: --main points at that run, which must pass in full,
@@ -512,10 +531,10 @@ def audit_run(
             main_result = audit_run(
                 **main_paths,
                 no_recheck=no_recheck,
-                cli_allow_no_coverage_tools=cli_allow_no_coverage_tools,
                 sweep_label=main_paths['old_path'].parent.name or 'run',
                 _verify_cache=verify_cache,
             )
+            unaudited.extend(main_result.get('coverage_unaudited', []))
             main_new, _ = _read_json(meta_path(main_paths['new_path']))
             new_meta = cap_metas.get('new') or {}
             if not main_result['ok']:
@@ -718,7 +737,7 @@ def audit_run(
                 add('warnings', 'PASS', f'{len(fp_warnings)} warning(s) accounted for')
 
     ok = all(c['status'] != 'FAIL' for c in checks)
-    return {'ok': ok, 'checks': checks, 'coverage_exemptions': cli_exemptions}
+    return {'ok': ok, 'checks': checks, 'coverage_unaudited': _merge_unaudited(unaudited)}
 
 
 def _dir_paths(run_dir: Path) -> dict[str, Path]:
@@ -805,7 +824,6 @@ def audit_handback(
     root: Path,
     *,
     no_recheck: bool = False,
-    cli_allow_no_coverage_tools: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Audit a complete hand-back work folder containing run/, isolated/, and directed/."""
     checks: list[dict[str, str]] = []
@@ -827,7 +845,6 @@ def audit_handback(
         run_res = audit_run(
             **_dir_paths(run_dir),
             no_recheck=no_recheck,
-            cli_allow_no_coverage_tools=cli_allow_no_coverage_tools,
             sweep_label='run',
             _verify_cache=verify_cache,
         )
@@ -847,7 +864,6 @@ def audit_handback(
             **_dir_paths(iso_dir),
             main_paths=_dir_paths(run_dir),
             no_recheck=no_recheck,
-            cli_allow_no_coverage_tools=cli_allow_no_coverage_tools,
             sweep_label='isolated',
             _verify_cache=verify_cache,
         )
@@ -876,7 +892,6 @@ def audit_handback(
         dir_res = audit_run(
             **_dir_paths(dir_dir),
             no_recheck=no_recheck,
-            cli_allow_no_coverage_tools=cli_allow_no_coverage_tools,
             sweep_label='directed',
             _verify_cache=verify_cache,
         )
@@ -890,45 +905,38 @@ def audit_handback(
         else:
             add('directed', 'PASS', f'directed sweep at {dir_dir} passed with distinct inputs')
 
-    by_tool: dict[str, list[str]] = {}
+    raw_unaudited: list[dict[str, Any]] = []
     for sweep_name in ('run', 'isolated', 'directed'):
         sub = sub_results.get(sweep_name)
-        if not isinstance(sub, dict):
-            continue
-        for ex in sub.get('coverage_exemptions', []):
-            tool = ex['tool']
-            sweeps = by_tool.setdefault(tool, [])
-            for s in ex.get('sweeps', []):
-                if s not in sweeps:
-                    sweeps.append(s)
-    agg_exemptions = [
-        {
-            'tool': tool,
-            'sweeps': sweeps,
-            'source': 'reviewer-authorized CLI flag (--allow-no-coverage-tool)',
-        }
-        for tool, sweeps in by_tool.items()
-    ]
-    if agg_exemptions:
-        add(
-            'coverage_exemption',
-            'NOTE',
-            '; '.join(
-                f'{ex["tool"]} on {", ".join(ex["sweeps"])} via {ex["source"]}'
-                for ex in agg_exemptions
-            ),
-        )
+        if isinstance(sub, dict):
+            raw_unaudited.extend(sub.get('coverage_unaudited', []))
+    agg_unaudited = _merge_unaudited(raw_unaudited)
+    if agg_unaudited:
+        parts = []
+        for entry in agg_unaudited:
+            sweeps_s = ', '.join(entry['sweeps'])
+            if entry['reason'] == 'reported_by_cmd':
+                parts.append(f'old-side coverage reported by the command, not independently measured: {entry["tool"]} on {sweeps_s}')
+            else:
+                parts.append(f'old-side coverage not recorded: {entry["tool"]} on {sweeps_s}; see the hand-back')
+        add('old_coverage', 'NOTE', '; '.join(parts))
 
     ok = all(c['status'] != 'FAIL' for c in checks)
-    return {'ok': ok, 'checks': checks, 'runs': sub_results, 'coverage_exemptions': agg_exemptions}
+    return {'ok': ok, 'checks': checks, 'runs': sub_results, 'coverage_unaudited': agg_unaudited}
 
 
 def format_report(result: dict[str, Any]) -> str:
     lines = [f'{c["status"]} {c["name"]}: {c["detail"]}' for c in result['checks']]
-    exemptions = result.get('coverage_exemptions') or []
-    if result['ok'] and exemptions:
-        summary = '; '.join(f'{ex["tool"]} on {", ".join(ex["sweeps"])}' for ex in exemptions)
-        lines.append(f'AUDIT PASS (with reviewer-authorized --allow-no-coverage-tool exemption: {summary})')
+    unaudited = result.get('coverage_unaudited') or []
+    if result['ok'] and unaudited:
+        parts = []
+        for entry in unaudited:
+            sweeps_s = ', '.join(entry['sweeps'])
+            if entry['reason'] == 'reported_by_cmd':
+                parts.append(f'old-side coverage reported by the command, not independently measured: {entry["tool"]} on {sweeps_s}')
+            else:
+                parts.append(f'old-side coverage not recorded: {entry["tool"]} on {sweeps_s}; see the hand-back')
+        lines.append(f'AUDIT PASS ({"; ".join(parts)})')
     else:
         lines.append(f'AUDIT {"PASS" if result["ok"] else "FAIL"}')
     return '\n'.join(lines) + '\n'
@@ -948,14 +956,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--main', metavar='DIR', help='For an isolated-stage sweep: the normal sweep run dir of the same inputs')
     parser.add_argument('--no-recheck', action='store_true', dest='no_recheck',
                         help='Skip rerunning verify.py (marks verify_recheck as FAIL/SKIPPED)')
-    parser.add_argument('--allow-no-coverage-tool', action='append', default=[], metavar='TOOL',
-                        help='Authorize an additional trusted non-Python recorder tool to omit coverage in old.jsonl.meta.json')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of lines')
     args = parser.parse_args(argv)
-    cli_allowed_tools = frozenset(t.strip() for t in args.allow_no_coverage_tool if t.strip() and t.strip() != 'capture_py')
 
     if args.handback:
-        result = audit_handback(Path(args.handback), no_recheck=args.no_recheck, cli_allow_no_coverage_tools=cli_allowed_tools)
+        result = audit_handback(Path(args.handback), no_recheck=args.no_recheck)
         if args.as_json:
             print(json.dumps(result, indent=2))
         else:
@@ -995,7 +1000,6 @@ def main(argv: list[str] | None = None) -> int:
         groups_path=groups_p,
         main_paths=None if not args.main else _dir_paths(Path(args.main)),
         no_recheck=args.no_recheck,
-        cli_allow_no_coverage_tools=cli_allowed_tools,
     )
 
     if args.as_json:

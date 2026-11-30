@@ -236,17 +236,20 @@ def _analyze_source(path: Path) -> tuple[set[int], dict[int, int]]:
     return exec_lines, cond_outcomes
 
 
-def _format_cov_path(path: Path) -> str:
+def _format_cov_path(path: Path, base_dir: Path | None = None) -> str:
+    resolved = path.resolve()
+    root = (base_dir or Path.cwd()).resolve()
     try:
-        return str(path.resolve().relative_to(Path.cwd().resolve()))
-    except Exception:
-        return path.name
+        return resolved.relative_to(root).as_posix()
+    except ValueError:
+        return resolved.as_posix()
 
 
 def _summarize_coverage(
     prefixes: set[str],
     hit_lines: dict[str, set[int]],
     branch_arcs: dict[str, set[tuple[int, int]]],
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     pkg_files: dict[str, Path] = {}
     for mod_name, mod in list(sys.modules.items()):
@@ -273,7 +276,7 @@ def _summarize_coverage(
         lines_total += len(exec_lines)
         lines_hit += len(exec_lines & file_hits)
 
-        label = _format_cov_path(fpath)
+        label = _format_cov_path(fpath, base_dir)
         uncov_set: set[int] = set(exec_lines - file_hits)
 
         for cond_line, expected in sorted(cond_outcomes.items()):
@@ -304,6 +307,7 @@ def capture_records(
     perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
     perturb_spec: tuple[str, int | None] | None = None,
     coverage_out: dict[str, Any] | None = None,
+    coverage_base_dir: Path | None = None,
     isolated_from_map: dict[str, list[dict[str, Any]]] | None = None,
     not_isolated_out: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -524,7 +528,7 @@ def capture_records(
             })
 
         if coverage_out is not None:
-            coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs))
+            coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs, base_dir=coverage_base_dir))
         return results
     finally:
         for parent, attr_name, original in reversed(patches):
@@ -602,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
             inputs,
             perturb_spec=env_perturb,
             coverage_out=cov_data,
+            coverage_base_dir=Path(args.path[0]).resolve() if args.path else None,
             isolated_from_map=isolated_from_map,
             not_isolated_out=not_isolated if isolated_from_map is not None else None,
         )
