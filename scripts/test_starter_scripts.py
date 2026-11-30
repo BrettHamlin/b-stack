@@ -6564,5 +6564,37 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
 
 
+    def test_record_ts_end_tracks_resolved_path_without_set_output(self) -> None:
+        # end(relative) then end(absolute) to the same file, with no setOutput: the second must append.
+        node = pinned_node()
+        out_abs = (self.root / 'mixed2.jsonl').resolve()
+        drv = self.root / 'mixed2.ts'
+        drv.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            begin("a"); checkpoint("s", 1); end("mixed2.jsonl");
+            begin("b"); checkpoint("s", 2); end({json.dumps(str(out_abs))});
+        '''), encoding='utf-8')
+        proc = subprocess.run([node, str(drv)], cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ids = [json.loads(l)['id'] for l in out_abs.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(ids, ['a', 'b'])
+
+    def test_join_split_stages_keeps_later_stages_after_old_or_shared_error(self) -> None:
+        # The other two error branches: old errors alone (t-001), and both sides error (t-002).
+        c_sha = 'b' * 64
+        old_p = self.write_jsonl('iso_err2_old.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: x'}, {'name': 'totals', 'value': 10, 'error': None}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: y'}, {'name': 'totals', 'value': 20, 'error': None}]},
+        ], contract_sha=c_sha)
+        new_p = self.write_jsonl('iso_err2_new.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None}, {'name': 'totals', 'value': 10, 'error': None, 'isolated': True}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: y'}, {'name': 'totals', 'value': 21, 'error': None, 'isolated': True}]},
+        ], contract_sha=c_sha)
+        out_p = self.root / 'iso_err2_sweep.jsonl'
+        proc = self.run_tool('join.py', str(old_p), str(new_p), '--split-stages', '-o', str(out_p))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
+
 if __name__ == '__main__':
     unittest.main()
