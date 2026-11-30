@@ -1,9 +1,10 @@
 """Type-aware edge mutation with boundary controls, plus random mutations for coverage growth.
 
-Given a clean base input and its inferred shape, `generate_edge_mutations` mutates one
-field at a time through a fixed, language-agnostic edge list (numbers, strings, lists,
-dicts, missing/extra keys, wrong types) with controls on each side of each boundary.
-`mutate_random` applies a single randomized mutation for coverage-guided corpus growth.
+Supports two sweep tiers:
+  - valid: type-preserving boundary values within the inferred shape (main sweep).
+  - malformed: wrong types, missing/extra keys, NaN/Infinity, and non-dict roots
+    (separate directed-style sweep).
+  - all: both valid and malformed mutations combined.
 """
 from __future__ import annotations
 
@@ -14,146 +15,191 @@ from typing import Any
 
 from .shape import generate_valid
 
-# Fixed, language-agnostic numeric edge values with controls on each side of each boundary.
-NUMBER_EDGES: tuple[tuple[str, int | float], ...] = (
-    # Around 0
-    ('zero_minus_1', -1),
-    ('zero', 0),
-    ('zero_plus_1', 1),
-    # Negatives
-    ('neg_small', -2),
-    ('neg_10', -10),
-    ('neg_100', -100),
-    # Base-10 threshold controls (9/10/11, 99/100/101, 999/1000/1001)
-    ('ten_minus_1', 9),
-    ('ten', 10),
-    ('ten_plus_1', 11),
-    ('hundred_minus_1', 99),
-    ('hundred', 100),
-    ('hundred_plus_1', 101),
-    ('thousand_minus_1', 999),
-    ('thousand', 1000),
-    ('thousand_plus_1', 1001),
-    # 32-bit boundaries with controls
-    ('i32_max', 2**31 - 1),
-    ('i32_over', 2**31),
-    ('i32_min', -(2**31)),
-    ('i32_under', -(2**31) - 1),
-    ('u32_max', 2**32 - 1),
-    ('u32_over', 2**32),
-    # IEEE-754 2^53 safe integer boundaries with controls on each side
-    ('safe_int_minus_1', 2**53 - 2),
-    ('safe_int_max', 2**53 - 1),
-    ('two_pow_53', 2**53),
-    ('safe_int_plus_1', 2**53 + 1),
-    ('safe_int_plus_2', 2**53 + 2),
-    ('neg_safe_int_max', -(2**53 - 1)),
-    ('neg_safe_int_over', -(2**53 + 1)),
-    # Very large / exponent-notation thresholds (1e20 vs 1e21) with controls
-    ('large_1e15', 10**15),
-    ('large_1e16', 10**16),
-    ('exp_below_1', 10**20 - 1),
-    ('exp_1e20', 10**20),
-    ('exp_below_21', 10**21 - 1),
-    ('exp_1e21', 10**21),
-    ('exp_1e22', 10**22),
-    ('exp_1e25', 10**25),
-    ('float_1e20', 1e20),
-    ('float_1e21', 1e21),
-    ('float_max_ish', 1e308),
-    # Very small numbers with controls
-    ('small_1e_6', 1e-6),
-    ('small_1e_7', 1e-7),
-    ('small_1e_10', 1e-10),
-    ('small_min_normal', 1e-308),
-    ('neg_zero', -0.0),
-    # Non-finite IEEE-754 values
-    ('nan', float('nan')),
-    ('pos_inf', float('inf')),
-    ('neg_inf', float('-inf')),
-    # Rounding ties (half-way values: odd/even, small/large, int/float)
-    ('tie_0_5', 0.5),
-    ('tie_1_5', 1.5),
-    ('tie_2_5', 2.5),
-    ('tie_3_5', 3.5),
-    ('tie_neg_0_5', -0.5),
-    ('tie_neg_1_5', -1.5),
-    ('tie_neg_2_5', -2.5),
-    ('tie_dec_1_005', 1.005),
-    ('tie_dec_2_675', 2.675),
-    ('tie_int_5', 5),
-    ('tie_int_15', 15),
-    ('tie_int_25', 25),
-    ('tie_int_150', 150),
-    ('tie_int_250', 250),
-    ('tie_int_500', 500),
-    ('tie_int_1005', 1005),
-    ('tie_large_1e12_5', 10**12 + 5),
-    ('tie_large_1e15_5', 10**15 + 5),
-    ('tie_large_1e15_15', 10**15 + 15),
-    ('tie_large_1e16_5', 10**16 + 5),
-    ('tie_float_1e12_half', 1e12 + 0.5),
-    ('tie_float_1e15_half', 1e15 + 0.5),
+# ---------------------------------------------------------------------------
+# Generic edge tables (one place, one comment per entry).
+# ---------------------------------------------------------------------------
+
+# Integer edge values with controls on each side of every boundary.
+INT_EDGES: tuple[tuple[str, int], ...] = (
+    ('zero_minus_1', -1),                     # negative control below zero
+    ('zero', 0),                              # additive identity / falsy boundary
+    ('zero_plus_1', 1),                       # positive control above zero
+    ('neg_small', -2),                        # small even negative
+    ('neg_10', -10),                          # negative base-10 boundary
+    ('neg_100', -100),                        # negative hundred boundary
+    ('ten_minus_1', 9),                       # base-10 threshold control below 10
+    ('ten', 10),                              # base-10 threshold 10
+    ('ten_plus_1', 11),                       # base-10 threshold control above 10
+    ('hundred_minus_1', 99),                  # base-10 threshold control below 100
+    ('hundred', 100),                         # base-10 threshold 100
+    ('hundred_plus_1', 101),                  # base-10 threshold control above 100
+    ('thousand_minus_1', 999),                # thousands-separator control below 1000
+    ('thousand', 1000),                       # thousands-separator threshold 1000
+    ('thousand_plus_1', 1001),                # thousands-separator control above 1000
+    ('i32_max', 2**31 - 1),                   # signed 32-bit max
+    ('i32_over', 2**31),                      # signed 32-bit overflow control
+    ('i32_min', -(2**31)),                    # signed 32-bit min
+    ('i32_under', -(2**31) - 1),              # signed 32-bit underflow control
+    ('u32_max', 2**32 - 1),                   # unsigned 32-bit max
+    ('u32_over', 2**32),                      # unsigned 32-bit overflow control
+    ('safe_int_minus_1', 2**53 - 2),          # IEEE-754 safe integer control below max
+    ('safe_int_max', 2**53 - 1),              # IEEE-754 Number.MAX_SAFE_INTEGER
+    ('two_pow_53', 2**53),                    # first even integer at 2^53 boundary
+    ('safe_int_plus_1', 2**53 + 1),           # first integer unrepresentable in float64
+    ('safe_int_plus_2', 2**53 + 2),           # control above 2^53 + 1
+    ('neg_safe_int_max', -(2**53 - 1)),       # negative IEEE-754 safe integer limit
+    ('neg_safe_int_over', -(2**53 + 1)),      # negative integer unrepresentable in float64
+    ('large_1e15', 10**15),                   # large integer below 2^53 (~1e15)
+    ('large_1e16', 10**16),                   # large integer above 2^53 (~1e16)
+    ('exp_below_1', 10**20 - 1),              # control below 1e20
+    ('exp_1e20', 10**20),                     # control below JS 1e21 exponent threshold
+    ('exp_below_21', 10**21 - 1),             # control just below 1e21 exponent threshold
+    ('exp_1e21', 10**21),                     # JS Number.toString exponent notation threshold
+    ('exp_1e22', 10**22),                     # above exponent notation threshold
+    ('exp_1e25', 10**25),                     # arbitrary-precision integer past float64 digits
+    # Signed integer rounding ties (scaled half-way values, even/odd floors, small & large).
+    ('tie_int_neg_1005', -1005),              # negative scaled tie (odd floor at /10)
+    ('tie_int_neg_500', -500),                # negative scaled tie (even floor at /1000)
+    ('tie_int_neg_250', -250),                # negative scaled tie at /100
+    ('tie_int_neg_150', -150),                # negative scaled tie (odd floor at /100)
+    ('tie_int_neg_25', -25),                  # negative small tie (odd floor at /10)
+    ('tie_int_neg_15', -15),                  # negative small tie (even floor at /10)
+    ('tie_int_neg_5', -5),                    # negative half-step tie (-0.5 at /10)
+    ('tie_int_5', 5),                         # positive half-step tie (0.5 at /10)
+    ('tie_int_15', 15),                       # positive small tie (odd floor at /10)
+    ('tie_int_25', 25),                       # positive small tie (even floor at /10)
+    ('tie_int_150', 150),                     # positive scaled tie (odd floor at /100)
+    ('tie_int_250', 250),                     # positive scaled tie (even floor at /100)
+    ('tie_int_500', 500),                     # positive scaled tie at /1000
+    ('tie_int_1005', 1005),                   # positive scaled tie above 1000
+    ('tie_large_neg_1e12_5', -(10**12 + 5)),  # large negative tie (even floor)
+    ('tie_large_neg_1e12_15', -(10**12 + 15)),  # large negative tie (odd floor)
+    ('tie_large_1e12_5', 10**12 + 5),         # large positive tie (even floor)
+    ('tie_large_1e12_15', 10**12 + 15),       # large positive tie (odd floor)
+    ('tie_large_neg_1e15_5', -(10**15 + 5)),  # near-2^53 negative tie (even floor)
+    ('tie_large_neg_1e15_15', -(10**15 + 15)),  # near-2^53 negative tie (odd floor)
+    ('tie_large_1e15_5', 10**15 + 5),         # near-2^53 positive tie (even floor)
+    ('tie_large_1e15_15', 10**15 + 15),       # near-2^53 positive tie (odd floor)
+    ('tie_large_1e16_5', 10**16 + 5),         # above-2^53 scaled tie
 )
 
+# Finite float edge values (included in valid tier for float fields, malformed tier for int-only fields).
+FLOAT_EDGES: tuple[tuple[str, float], ...] = (
+    ('float_1e20', 1e20),                     # float control below 1e21 exponent threshold
+    ('float_1e21', 1e21),                     # float at 1e21 exponent threshold
+    ('float_max_ish', 1e308),                 # near IEEE-754 max finite double
+    ('small_1e_6', 1e-6),                     # float control above 1e-7 exponent threshold
+    ('small_1e_7', 1e-7),                     # JS Number.toString small exponent threshold
+    ('small_1e_10', 1e-10),                   # very small positive float
+    ('small_min_normal', 1e-308),             # near IEEE-754 min normal double
+    ('neg_zero', -0.0),                       # IEEE-754 negative zero
+    # Rounding ties on both sides of zero with even and odd floors (small & large).
+    ('tie_neg_3_5', -3.5),                    # negative odd-floor half tie (-4 vs -3)
+    ('tie_neg_2_5', -2.5),                    # negative even-floor half tie (-2 vs -2)
+    ('tie_neg_1_5', -1.5),                    # negative odd-floor half tie (-2 vs -1)
+    ('tie_neg_0_5', -0.5),                    # negative even-floor half tie (0 vs 0)
+    ('tie_0_5', 0.5),                         # positive even-floor half tie (0 vs 1)
+    ('tie_1_5', 1.5),                         # positive odd-floor half tie (2 vs 2)
+    ('tie_2_5', 2.5),                         # positive even-floor half tie (2 vs 3)
+    ('tie_3_5', 3.5),                         # positive odd-floor half tie (4 vs 4)
+    ('tie_dec_1_005', 1.005),                 # binary float representation tie at 2 decimals
+    ('tie_dec_2_675', 2.675),                 # binary float representation tie at 2 decimals
+    ('tie_float_neg_1e12_even', -(1e12 + 0.5)),  # large negative half tie (even floor)
+    ('tie_float_neg_1e12_odd', -(1e12 - 0.5)),   # large negative half tie (odd floor)
+    ('tie_float_1e12_odd', 1e12 - 0.5),          # large positive half tie (odd floor)
+    ('tie_float_1e12_even', 1e12 + 0.5),         # large positive half tie (even floor)
+    ('tie_float_neg_1e15_half', -(1e15 + 0.5)),  # near-2^53 negative half tie
+    ('tie_float_1e15_half', 1e15 + 0.5),         # near-2^53 positive half tie
+)
+
+# Non-finite IEEE-754 values (malformed tier: invalid strict JSON, breaks JSON.parse).
+NON_FINITE_EDGES: tuple[tuple[str, float], ...] = (
+    ('nan', float('nan')),                    # IEEE-754 NaN
+    ('pos_inf', float('inf')),                # IEEE-754 +Infinity
+    ('neg_inf', float('-inf')),               # IEEE-754 -Infinity
+)
+
+# Combined numeric edges for callers that want the full flat list.
+NUMBER_EDGES: tuple[tuple[str, int | float], ...] = INT_EDGES + FLOAT_EDGES + NON_FINITE_EDGES
+
+# Wrong-type replacements for numeric fields (malformed tier).
 NUMBER_WRONG_TYPES: tuple[tuple[str, Any], ...] = (
-    ('wrong_str_num', '42'),
-    ('wrong_str_alpha', 'abc'),
-    ('wrong_bool_true', True),
-    ('wrong_bool_false', False),
-    ('wrong_null', None),
-    ('wrong_list', []),
-    ('wrong_dict', {}),
+    ('wrong_str_num', '42'),                  # numeric string where number expected
+    ('wrong_str_float', '10.7'),              # decimal string where number expected
+    ('wrong_str_alpha', 'abc'),               # non-numeric string where number expected
+    ('wrong_bool_true', True),                # boolean true where number expected
+    ('wrong_bool_false', False),              # boolean false where number expected
+    ('wrong_null', None),                     # null where number expected
+    ('wrong_list', []),                       # empty array where number expected
+    ('wrong_dict', {}),                       # empty object where number expected
 )
 
+# Unicode whitespace and invisible characters (applied leading, trailing, and standalone).
+UNICODE_WHITESPACE_CHARS: tuple[tuple[str, str], ...] = (
+    ('u_feff', '\ufeff'),                     # U+FEFF BOM / zero-width no-break space
+    ('u_00a0', '\u00a0'),                     # U+00A0 non-breaking space
+    ('u_200b', '\u200b'),                     # U+200B zero-width space
+    ('u_2028', '\u2028'),                     # U+2028 Unicode line separator
+    ('u_3000', '\u3000'),                     # U+3000 ideographic (fullwidth) space
+)
+
+# Standalone string edge values (valid tier).
 STRING_EDGES: tuple[tuple[str, str], ...] = (
-    ('empty', ''),
-    ('single_space', ' '),
-    ('spaces', '   '),
-    ('very_long_1k', 'a' * 1024),
-    ('very_long_4k', 'x' * 4096),
-    ('non_bmp_rocket', '🚀'),
-    ('non_bmp_clef', '𝄞'),
-    ('non_bmp_mixed', 'a🚀b'),
-    ('unicode_accent', 'café'),
-    ('unicode_sharp_s', 'ß'),
-    ('null_byte', 'a\u0000b'),
-    ('embedded_newline', 'a\nb'),
-    ('quotes_escapes', '"\'\\'),
-    ('str_zero', '0'),
-    ('str_neg', '-1'),
-    ('str_int', '123'),
-    ('str_nan', 'NaN'),
-    ('str_inf', 'Infinity'),
-    ('str_null', 'null'),
-    ('str_true', 'true'),
+    ('empty', ''),                            # empty string
+    ('single_space', ' '),                    # single ASCII space
+    ('spaces', '   '),                        # multiple ASCII spaces
+    ('very_long_1k', 'a' * 1024),             # long ASCII string (1 KiB)
+    ('very_long_4k', 'x' * 4096),             # very long ASCII string (4 KiB)
+    ('non_bmp_rocket', '🚀'),                 # U+1F680 non-BMP (UTF-16 surrogate pair)
+    ('non_bmp_clef', '𝄞'),                   # U+1D11E non-BMP musical symbol
+    ('non_bmp_mixed', 'a🚀b'),                # ASCII mixed with non-BMP
+    ('unicode_accent', 'café'),               # composed non-ASCII Latin character
+    ('unicode_sharp_s', 'ß'),                 # case-folding expansion (upper -> SS)
+    ('null_byte', 'a\u0000b'),                # embedded NUL byte
+    ('embedded_newline', 'a\nb'),             # embedded LF newline
+    ('quotes_escapes', '"\'\\'),              # quotes and backslash for repr/escaping
+    ('str_zero', '0'),                        # string zero
+    ('str_neg', '-1'),                        # string negative integer
+    ('str_int', '123'),                       # string positive integer
+    ('str_nan', 'NaN'),                       # string literal NaN
+    ('str_inf', 'Infinity'),                  # string literal Infinity
+    ('str_null', 'null'),                     # string literal null
+    ('str_true', 'true'),                     # string literal true
 )
 
+# Wrong-type replacements for string fields (malformed tier).
 STRING_WRONG_TYPES: tuple[tuple[str, Any], ...] = (
-    ('wrong_int_0', 0),
-    ('wrong_int_123', 123),
-    ('wrong_bool_true', True),
-    ('wrong_bool_false', False),
-    ('wrong_null', None),
-    ('wrong_list', []),
-    ('wrong_dict', {}),
+    ('wrong_int_0', 0),                       # integer zero where string expected
+    ('wrong_int_123', 123),                   # positive integer where string expected
+    ('wrong_bool_true', True),                # boolean true where string expected
+    ('wrong_bool_false', False),              # boolean false where string expected
+    ('wrong_null', None),                     # null where string expected
+    ('wrong_list', []),                       # empty array where string expected
+    ('wrong_dict', {}),                       # empty object where string expected
 )
 
-BOOL_EDGES: tuple[tuple[str, Any], ...] = (
-    ('bool_true', True),
-    ('bool_false', False),
-    ('wrong_int_0', 0),
-    ('wrong_int_1', 1),
-    ('wrong_str_true', 'true'),
-    ('wrong_str_false', 'false'),
-    ('wrong_null', None),
+# Boolean edges split by tier.
+BOOL_VALID_EDGES: tuple[tuple[str, bool], ...] = (
+    ('bool_true', True),                      # boolean true
+    ('bool_false', False),                    # boolean false
 )
 
+BOOL_WRONG_TYPES: tuple[tuple[str, Any], ...] = (
+    ('wrong_int_0', 0),                       # integer zero where bool expected
+    ('wrong_int_1', 1),                       # integer one where bool expected
+    ('wrong_str_true', 'true'),               # string true where bool expected
+    ('wrong_str_false', 'false'),             # string false where bool expected
+    ('wrong_null', None),                     # null where bool expected
+)
+
+BOOL_EDGES: tuple[tuple[str, Any], ...] = BOOL_VALID_EDGES + BOOL_WRONG_TYPES
+
+# Wrong-type replacements for list/dict containers (malformed tier).
 CONTAINER_WRONG_TYPES: tuple[tuple[str, Any], ...] = (
-    ('wrong_null', None),
-    ('wrong_str', 'str'),
-    ('wrong_int', 0),
-    ('wrong_bool', True),
+    ('wrong_null', None),                     # null where container expected
+    ('wrong_str', 'str'),                     # string where container expected
+    ('wrong_int', 0),                         # integer where container expected
+    ('wrong_bool', True),                     # boolean where container expected
 )
 
 
@@ -177,22 +223,6 @@ def _delete_at_path(root: Any, path: tuple[str | int, ...]) -> Any:
         cur = cur[step]
     del cur[path[-1]]
     return cloned
-
-
-def _shape_at_path(shape: dict[str, Any] | None, path: tuple[str | int, ...]) -> dict[str, Any] | None:
-    cur = shape
-    for step in path:
-        if cur is None:
-            return None
-        if isinstance(step, int):
-            arr = cur.get('list')
-            cur = arr.get('item') if isinstance(arr, dict) else None
-        else:
-            obj = cur.get('dict')
-            keys = obj.get('keys', {}) if isinstance(obj, dict) else {}
-            entry = keys.get(step)
-            cur = entry.get('shape') if isinstance(entry, dict) else None
-    return cur
 
 
 def _format_path(path: tuple[str | int, ...]) -> str:
@@ -224,60 +254,93 @@ def _walk_targets(
             targets.extend(_walk_targets(value[k], child_shape, path + (k,)))
     elif isinstance(value, list) and value:
         item_shape = (shape or {}).get('list', {}).get('item')
-        # Mutate first element, and last element if distinct, to avoid redundant O(len) blowup.
         indices = [0] if len(value) == 1 else [0, len(value) - 1]
         for idx in indices:
             targets.extend(_walk_targets(value[idx], item_shape, path + (idx,)))
     return targets
 
 
-def _number_candidates(current: Any, node_shape: dict[str, Any] | None) -> list[tuple[str, Any]]:
-    cands: list[tuple[str, Any]] = []
-    # Observed shape range controls (min-1, min, min+1, max-1, max, max+1)
+def _is_int_only(current: Any, node_shape: dict[str, Any] | None) -> bool:
+    if node_shape and 'number' in node_shape:
+        return bool(node_shape['number'].get('int_only', False))
+    return isinstance(current, int) and not isinstance(current, bool)
+
+
+def _number_candidates(
+    current: Any,
+    node_shape: dict[str, Any] | None,
+    *,
+    tier: str,
+) -> list[tuple[str, Any]]:
+    int_only = _is_int_only(current, node_shape)
+    valid_cands: list[tuple[str, Any]] = []
     if node_shape and 'number' in node_shape:
         num = node_shape['number']
         lo, hi = num['min'], num['max']
         if isinstance(lo, (int, float)) and math.isfinite(lo):
-            cands.extend([
+            valid_cands.extend([
                 ('range_min_minus_1', lo - 1),
                 ('range_min', lo),
                 ('range_min_plus_1', lo + 1),
             ])
         if isinstance(hi, (int, float)) and math.isfinite(hi):
-            cands.extend([
+            valid_cands.extend([
                 ('range_max_minus_1', hi - 1),
                 ('range_max', hi),
                 ('range_max_plus_1', hi + 1),
             ])
     if isinstance(current, (int, float)) and not isinstance(current, bool) and math.isfinite(current) and current != 0:
-        cands.append(('neg_orig', -current))
-    cands.extend(NUMBER_EDGES)
-    cands.extend(NUMBER_WRONG_TYPES)
-    return cands
+        valid_cands.append(('neg_orig', -current))
+    if not int_only:
+        valid_cands.extend(FLOAT_EDGES)
+    valid_cands.extend(INT_EDGES)
+
+    malformed_cands: list[tuple[str, Any]] = []
+    if int_only:
+        malformed_cands.extend(FLOAT_EDGES)
+    malformed_cands.extend(NON_FINITE_EDGES)
+    malformed_cands.extend(NUMBER_WRONG_TYPES)
+
+    if tier == 'valid':
+        return valid_cands
+    if tier == 'malformed':
+        return malformed_cands
+    return valid_cands + malformed_cands
 
 
-def _string_candidates(current: Any, node_shape: dict[str, Any] | None) -> list[tuple[str, Any]]:
-    cands: list[tuple[str, Any]] = []
-    if isinstance(current, str) and current:
-        cands.extend([
-            ('pad_spaces', f' {current} '),
-            ('pad_tabs_nl', f'\t{current}\n'),
-            ('case_lower', current.lower()),
-            ('case_upper', current.upper()),
-            ('case_swap', current.swapcase()),
-            ('case_title', current.title()),
+def _string_candidates(
+    current: Any,
+    node_shape: dict[str, Any] | None,
+    *,
+    tier: str,
+) -> list[tuple[str, Any]]:
+    valid_cands: list[tuple[str, Any]] = []
+    anchor = current if isinstance(current, str) and current else None
+    if anchor is None and node_shape and 'string' in node_shape and node_shape['string'].get('samples'):
+        anchor = node_shape['string']['samples'][0] or None
+
+    if anchor:
+        valid_cands.extend([
+            ('pad_spaces', f' {anchor} '),
+            ('pad_tabs_nl', f'\t{anchor}\n'),
+            ('case_lower', anchor.lower()),
+            ('case_upper', anchor.upper()),
+            ('case_swap', anchor.swapcase()),
+            ('case_title', anchor.title()),
         ])
-    elif node_shape and 'string' in node_shape and node_shape['string'].get('samples'):
-        sample = node_shape['string']['samples'][0]
-        if sample:
-            cands.extend([
-                ('pad_spaces', f' {sample} '),
-                ('case_lower', sample.lower()),
-                ('case_upper', sample.upper()),
-            ])
-    cands.extend(STRING_EDGES)
-    cands.extend(STRING_WRONG_TYPES)
-    return cands
+        for u_name, ch in UNICODE_WHITESPACE_CHARS:
+            valid_cands.append((f'lead_{u_name}', f'{ch}{anchor}'))
+            valid_cands.append((f'trail_{u_name}', f'{anchor}{ch}'))
+
+    for u_name, ch in UNICODE_WHITESPACE_CHARS:
+        valid_cands.append((f'only_{u_name}', ch))
+    valid_cands.extend(STRING_EDGES)
+
+    if tier == 'valid':
+        return valid_cands
+    if tier == 'malformed':
+        return list(STRING_WRONG_TYPES)
+    return valid_cands + list(STRING_WRONG_TYPES)
 
 
 def _primary_type(current: Any, node_shape: dict[str, Any] | None) -> str:
@@ -291,7 +354,6 @@ def _primary_type(current: Any, node_shape: dict[str, Any] | None) -> str:
         return 'list'
     if isinstance(current, dict):
         return 'dict'
-    # Current value is None: infer intended non-null type from shape.
     if node_shape:
         types = {k: v for k, v in node_shape.get('types', {}).items() if k != 'null'}
         if types:
@@ -306,71 +368,91 @@ def generate_edge_mutations(
     base: Any,
     shape: dict[str, Any] | None = None,
     *,
-    include_wrong_types: bool = True,
+    tier: str = 'all',
+    include_wrong_types: bool | None = None,
 ) -> list[tuple[Any, str]]:
     """Generate systematic single-field edge mutations of `base` with boundary controls.
 
-    Returns a list of `(mutated_value, label)` pairs where `label` identifies the mutated
-    field path and edge category (e.g. `items[0].qty:safe_int_plus_1`).
+    `tier` controls which mutations are emitted:
+      - 'valid': type-preserving boundary values within the inferred shape.
+      - 'malformed': wrong types, missing required keys, extra keys, NaN/Infinity, non-dict roots.
+      - 'all': both valid and malformed mutations.
     """
+    if include_wrong_types is not None:
+        tier = 'all' if include_wrong_types else 'valid'
+    if tier not in ('valid', 'malformed', 'all'):
+        raise ValueError(f'unknown tier {tier!r}; expected valid, malformed, or all')
+
     out: list[tuple[Any, str]] = []
     for path, current, node_shape in _walk_targets(base, shape):
         pstr = _format_path(path)
         ptype = _primary_type(current, node_shape)
 
         if ptype == 'number':
-            for label, val in _number_candidates(current, node_shape):
-                if not include_wrong_types and label.startswith('wrong_'):
-                    continue
+            for label, val in _number_candidates(current, node_shape, tier=tier):
                 out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
 
         elif ptype == 'str':
-            for label, val in _string_candidates(current, node_shape):
-                if not include_wrong_types and label.startswith('wrong_'):
-                    continue
+            for label, val in _string_candidates(current, node_shape, tier=tier):
                 out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
 
         elif ptype == 'bool':
-            for label, val in BOOL_EDGES:
-                if not include_wrong_types and label.startswith('wrong_'):
-                    continue
+            cands = BOOL_VALID_EDGES if tier == 'valid' else (BOOL_WRONG_TYPES if tier == 'malformed' else BOOL_EDGES)
+            for label, val in cands:
                 out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
 
         elif ptype == 'list' and isinstance(current, list):
-            out.append((_set_at_path(base, path, []), f'{pstr}:empty_list'))
-            if current:
-                first = current[0]
-                out.append((_set_at_path(base, path, [copy.deepcopy(first)]), f'{pstr}:single_elem'))
-                out.append((_set_at_path(base, path, [copy.deepcopy(first), copy.deepcopy(first)]), f'{pstr}:dup_elem'))
-                out.append((_set_at_path(base, path, [copy.deepcopy(first) for _ in range(25)]), f'{pstr}:long_list'))
-            if include_wrong_types:
+            if tier in ('valid', 'all'):
+                min_len = int((node_shape or {}).get('list', {}).get('min_len', 0))
+                if min_len == 0:
+                    out.append((_set_at_path(base, path, []), f'{pstr}:empty_list'))
+                if current:
+                    first = current[0]
+                    out.append((_set_at_path(base, path, [copy.deepcopy(first)]), f'{pstr}:single_elem'))
+                    out.append((_set_at_path(base, path, [copy.deepcopy(first), copy.deepcopy(first)]), f'{pstr}:dup_elem'))
+                    out.append((_set_at_path(base, path, [copy.deepcopy(first) for _ in range(25)]), f'{pstr}:long_list'))
+            if tier in ('malformed', 'all'):
+                min_len = int((node_shape or {}).get('list', {}).get('min_len', 0))
+                if min_len > 0:
+                    out.append((_set_at_path(base, path, []), f'{pstr}:empty_list'))
                 for label, val in CONTAINER_WRONG_TYPES:
                     out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
                 out.append((_set_at_path(base, path, {}), f'{pstr}:wrong_dict'))
 
         elif ptype == 'dict' and isinstance(current, dict):
-            # Missing keys (one at a time)
+            obj_keys = (node_shape or {}).get('dict', {}).get('keys', {})
             for k in sorted(current.keys()):
-                out.append((_delete_at_path(base, path + (k,)), f'{pstr}.{k}:missing_key'))
+                key_meta = obj_keys.get(k, {}) if isinstance(obj_keys, dict) else {}
+                is_optional = bool(key_meta.get('optional', False))
+                key_types = key_meta.get('shape', {}).get('types', {}) if isinstance(key_meta, dict) else {}
+                is_nullable = 'null' in key_types
+
+                if is_optional and tier in ('valid', 'all'):
+                    out.append((_delete_at_path(base, path + (k,)), f'{pstr}.{k}:optional_absent'))
+                elif not is_optional and tier in ('malformed', 'all'):
+                    out.append((_delete_at_path(base, path + (k,)), f'{pstr}.{k}:missing_key'))
+
                 if current[k] is not None:
-                    out.append((_set_at_path(base, path + (k,), None), f'{pstr}.{k}:null_key'))
-            # Extra unexpected keys
-            with_extra = copy.deepcopy(current)
-            with_extra['__extra__'] = 1
-            out.append((_set_at_path(base, path, with_extra), f'{pstr}:extra_key'))
-            with_proto = copy.deepcopy(current)
-            with_proto['__proto__'] = {}
-            out.append((_set_at_path(base, path, with_proto), f'{pstr}:extra_proto_key'))
-            # Empty object
-            if current:
-                out.append((_set_at_path(base, path, {}), f'{pstr}:empty_dict'))
-            if include_wrong_types:
+                    if is_nullable and tier in ('valid', 'all'):
+                        out.append((_set_at_path(base, path + (k,), None), f'{pstr}.{k}:null_allowed'))
+                    elif not is_nullable and tier in ('malformed', 'all'):
+                        out.append((_set_at_path(base, path + (k,), None), f'{pstr}.{k}:null_key'))
+
+            if tier in ('malformed', 'all'):
+                with_extra = copy.deepcopy(current)
+                with_extra['__extra__'] = 1
+                out.append((_set_at_path(base, path, with_extra), f'{pstr}:extra_key'))
+                with_proto = copy.deepcopy(current)
+                with_proto['__proto__'] = {}
+                out.append((_set_at_path(base, path, with_proto), f'{pstr}:extra_proto_key'))
+                if current:
+                    out.append((_set_at_path(base, path, {}), f'{pstr}:empty_dict'))
                 for label, val in CONTAINER_WRONG_TYPES:
                     out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
                 out.append((_set_at_path(base, path, []), f'{pstr}:wrong_list'))
 
         elif ptype == 'null':
-            if include_wrong_types:
+            if tier in ('malformed', 'all'):
                 for label, val in (('nonnull_str', 'x'), ('nonnull_int', 0), ('nonnull_dict', {}), ('nonnull_list', [])):
                     out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
 
@@ -384,12 +466,15 @@ def mutate_random(
     *,
     corpus: list[Any] | None = None,
     dictionary: dict[str, list[Any]] | None = None,
+    tier: str = 'valid',
 ) -> Any:
-    """Apply a single randomized mutation to `base` for coverage-guided fuzzing."""
+    """Apply a single randomized mutation to `base` for coverage-guided fuzzing or fill."""
     targets = _walk_targets(base, shape)
-    # Prefer leaf/non-root targets most of the time.
     non_root = [t for t in targets if t[0]]
-    pool = non_root if non_root and rng.random() < 0.9 else targets
+    if tier == 'valid':
+        pool = non_root if non_root else targets
+    else:
+        pool = non_root if non_root and rng.random() < 0.9 else targets
     path, current, node_shape = rng.choice(pool)
     ptype = _primary_type(current, node_shape)
 
@@ -405,17 +490,21 @@ def mutate_random(
             pass
 
     if ptype == 'number':
+        int_only = _is_int_only(current, node_shape)
         mode = rng.random()
         num_dict = (dictionary or {}).get('numbers', [])
+        if int_only and tier == 'valid':
+            num_dict = [v for v in num_dict if isinstance(v, int) and not isinstance(v, bool)]
         if num_dict and mode < 0.25:
             val = rng.choice(num_dict)
-            # Apply ±1 boundary control around dictionary constants half the time.
-            if isinstance(val, int) and rng.random() < 0.5:
+            if isinstance(val, int) and not isinstance(val, bool) and rng.random() < 0.5:
                 val = val + rng.choice([-1, 0, 1])
             return _set_at_path(base, path, val)
         if mode < 0.55:
-            _, val = rng.choice(NUMBER_EDGES)
-            return _set_at_path(base, path, val)
+            cands = _number_candidates(current, node_shape, tier=tier)
+            if cands:
+                _, val = rng.choice(cands)
+                return _set_at_path(base, path, val)
         if mode < 0.85 and isinstance(current, (int, float)) and not isinstance(current, bool) and math.isfinite(current):
             op = rng.choice(['add1', 'sub1', 'neg', 'mul2', 'div2', 'mul10', 'rand_small'])
             if op == 'add1':
@@ -427,7 +516,7 @@ def mutate_random(
             elif op == 'mul2':
                 val = current * 2
             elif op == 'div2':
-                val = current // 2 if isinstance(current, int) else current / 2.0
+                val = current // 2 if (isinstance(current, int) or int_only) else current / 2.0
             elif op == 'mul10':
                 val = current * 10
             else:
@@ -435,7 +524,7 @@ def mutate_random(
             return _set_at_path(base, path, val)
         if node_shape:
             return _set_at_path(base, path, generate_valid(node_shape, rng))
-        return _set_at_path(base, path, rng.choice(NUMBER_WRONG_TYPES)[1])
+        return _set_at_path(base, path, 0 if tier == 'valid' else rng.choice(NUMBER_WRONG_TYPES)[1])
 
     if ptype == 'str':
         mode = rng.random()
@@ -443,20 +532,29 @@ def mutate_random(
         if str_dict and mode < 0.35:
             val = rng.choice(str_dict)
             if rng.random() < 0.3:
-                val = rng.choice([val.lower(), val.upper(), f' {val} '])
+                u_ch = rng.choice([ch for _, ch in UNICODE_WHITESPACE_CHARS])
+                val = rng.choice([val.lower(), val.upper(), f' {val} ', f'{u_ch}{val}', f'{val}{u_ch}'])
             return _set_at_path(base, path, val)
         if mode < 0.65:
-            _, val = rng.choice(_string_candidates(current, node_shape))
-            return _set_at_path(base, path, val)
+            cands = _string_candidates(current, node_shape, tier=tier)
+            if cands:
+                _, val = rng.choice(cands)
+                return _set_at_path(base, path, val)
         if node_shape:
             return _set_at_path(base, path, generate_valid(node_shape, rng))
         return _set_at_path(base, path, '')
 
     if ptype == 'list' and isinstance(current, list):
-        op = rng.choice(['empty', 'drop', 'dup', 'append', 'wrong'])
+        min_len = int((node_shape or {}).get('list', {}).get('min_len', 0))
+        ops = ['drop', 'dup', 'append']
+        if min_len == 0 or tier != 'valid':
+            ops.append('empty')
+        if tier != 'valid':
+            ops.append('wrong')
+        op = rng.choice(ops)
         if op == 'empty':
             return _set_at_path(base, path, [])
-        if op == 'drop' and current:
+        if op == 'drop' and len(current) > (min_len if tier == 'valid' else 0):
             nxt = copy.deepcopy(current)
             nxt.pop(rng.randrange(len(nxt)))
             return _set_at_path(base, path, nxt)
@@ -468,10 +566,19 @@ def mutate_random(
             nxt = copy.deepcopy(current)
             nxt.append(generate_valid(node_shape['list']['item'], rng))
             return _set_at_path(base, path, nxt)
-        return _set_at_path(base, path, rng.choice(CONTAINER_WRONG_TYPES)[1])
+        if tier != 'valid':
+            return _set_at_path(base, path, rng.choice(CONTAINER_WRONG_TYPES)[1])
+        return copy.deepcopy(base)
 
     if ptype == 'dict' and isinstance(current, dict):
-        op = rng.choice(['drop_key', 'null_key', 'extra_key', 'regen_key'])
+        if tier == 'valid':
+            if node_shape and current:
+                k = rng.choice(list(current.keys()))
+                child_shape = node_shape.get('dict', {}).get('keys', {}).get(k, {}).get('shape')
+                if child_shape:
+                    return _set_at_path(base, path + (k,), generate_valid(child_shape, rng))
+            return copy.deepcopy(base)
+        op = rng.choice(['drop_key', 'null_key', 'extra_key', 'regen_key', 'wrong_root'])
         if op == 'drop_key' and current:
             k = rng.choice(list(current.keys()))
             return _delete_at_path(base, path + (k,))
@@ -482,6 +589,8 @@ def mutate_random(
             nxt = copy.deepcopy(current)
             nxt['__extra__'] = 1
             return _set_at_path(base, path, nxt)
+        if op == 'wrong_root':
+            return _set_at_path(base, path, rng.choice(CONTAINER_WRONG_TYPES)[1])
         if node_shape and current:
             k = rng.choice(list(current.keys()))
             child_shape = node_shape.get('dict', {}).get('keys', {}).get(k, {}).get('shape')

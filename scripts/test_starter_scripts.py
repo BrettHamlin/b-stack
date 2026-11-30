@@ -5052,5 +5052,336 @@ class CheckpointsTests(unittest.TestCase):
             self.assertTrue(intended, f'unexpected regression group: {key}')
 
 
+class TestCheckpointGenerator(unittest.TestCase):
+    """Tests for skills/checkpoints/generator/ (shape, edges, tiers, coverage adapters, tags, shrink, hints, selftest)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.skills_dir = ROOT / 'skills'
+        cls.cp_dir = cls.skills_dir / 'checkpoints'
+        cls.gen_cli = cls.cp_dir / 'generator' / 'generate.py'
+        cls.gen_selftest = cls.cp_dir / 'generator' / 'selftest.py'
+        for p in (str(cls.skills_dir), str(cls.cp_dir)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+    def test_shape_inference_and_valid_generation(self) -> None:
+        from checkpoints.generator.shape import generate_valid, infer_shape
+        samples = [
+            {
+                'id': 'ORD-001',
+                'region': 'CA',
+                'coupon': None,
+                'items': [{'sku': 'SKU010', 'qty': 2, 'price': 100}],
+            },
+            {
+                'id': 'ORD-002',
+                'region': 'NY',
+                'coupon': 'SAVE10',
+                'note': 'rush',
+                'items': [
+                    {'sku': 'SKU025', 'qty': 5, 'price': 250},
+                    {'sku': 'SKU099', 'qty': 10, 'price': 500},
+                ],
+            },
+            {
+                'id': 'ORD-003',
+                'region': 'CA',
+                'coupon': None,
+                'items': [{'sku': 'SKU042', 'qty': 1, 'price': 99}],
+            },
+        ]
+        shape = infer_shape(samples)
+        keys = shape['dict']['keys']
+        self.assertFalse(keys['region']['optional'])
+        self.assertTrue(keys['note']['optional'])
+        self.assertAlmostEqual(keys['note']['presence_rate'], 1 / 3)
+        self.assertTrue(keys['region']['shape']['string']['is_enum'])
+        self.assertEqual(set(keys['region']['shape']['string']['samples']), {'CA', 'NY'})
+        self.assertEqual(keys['id']['shape']['string']['pattern']['prefix'], 'ORD-')
+        self.assertEqual(keys['id']['shape']['string']['pattern']['width'], 3)
+        self.assertIn('null', keys['coupon']['shape']['types'])
+        self.assertIn('str', keys['coupon']['shape']['types'])
+
+        arr = keys['items']['shape']['list']
+        self.assertEqual((arr['min_len'], arr['max_len']), (1, 2))
+        qty_num = arr['item']['dict']['keys']['qty']['shape']['number']
+        self.assertEqual((qty_num['min'], qty_num['max']), (1, 10))
+        self.assertTrue(qty_num['int_only'])
+
+        import random as _random
+        rng = _random.Random(7)
+        generated = [generate_valid(shape, rng) for _ in range(40)]
+        for g in generated:
+            self.assertIn(g['region'], {'CA', 'NY'})
+            self.assertTrue(g['id'].startswith('ORD-'))
+            self.assertTrue(1 <= len(g['items']) <= 2)
+            for it in g['items']:
+                self.assertIsInstance(it['qty'], int)
+                self.assertTrue(1 <= it['qty'] <= 10)
+        notes = ['note' in g for g in generated]
+        self.assertTrue(any(notes) and not all(notes))
+
+    def test_hints_file_overrides_shape(self) -> None:
+        from checkpoints.generator.shape import generate_valid, infer_shape, load_hints
+        samples = [{'region': 'CA', 'qty': 2, 'tags': []}]
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / 'hints.json'
+            hp.write_text(json.dumps({
+                'fields': {
+                    'region': {'enum': ['CA', 'OR', 'WA']},
+                    'qty': {'min': 1, 'max': 5, 'int_only': True},
+                    'tags': {'non_empty': True, 'max_len': 2},
+                },
+            }), encoding='utf-8')
+            hints = load_hints(hp)
+        shape = infer_shape(samples, hints=hints)
+        import random as _random
+        rng = _random.Random(3)
+        regions = set()
+        for _ in range(30):
+            v = generate_valid(shape, rng)
+            regions.add(v['region'])
+            self.assertTrue(1 <= v['qty'] <= 5)
+            self.assertTrue(1 <= len(v['tags']) <= 2)
+        self.assertEqual(regions, {'CA', 'OR', 'WA'})
+
+    def test_number_edge_family_boundaries_and_signed_ties(self) -> None:
+        import math as _math
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'qty': 5, 'rate': 1.25}
+        shape = infer_shape([{'qty': 2, 'rate': 1.25}, {'qty': 8, 'rate': 2.5}])
+        valid_muts = generate_edge_mutations(base, shape, tier='valid')
+        mal_muts = generate_edge_mutations(base, shape, tier='malformed')
+
+        qty_vals = [m['qty'] for m, lbl in valid_muts if lbl.startswith('qty:')]
+        rate_vals = [m['rate'] for m, lbl in valid_muts if lbl.startswith('rate:')]
+        mal_qty_vals = [m['qty'] for m, lbl in mal_muts if lbl.startswith('qty:')]
+
+        for expected in (-1, 0, 1, 2, 3, 7, 8, 9, 2**53 - 1, 2**53, 2**53 + 1, 10**20, 10**21):
+            self.assertIn(expected, qty_vals)
+        for expected in (-25, -15, -5, 5, 15, 25, -(10**15 + 5), -(10**15 + 15), 10**15 + 5, 10**15 + 15):
+            self.assertIn(expected, qty_vals)
+        for expected in (-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, -(1e12 + 0.5), 1e12 + 0.5, 1e-6, 1e-7):
+            self.assertIn(expected, rate_vals)
+        self.assertTrue(any(isinstance(v, float) and _math.isnan(v) for v in mal_qty_vals))
+        self.assertTrue(any(isinstance(v, float) and _math.isinf(v) and v > 0 for v in mal_qty_vals))
+        self.assertTrue(any(isinstance(v, float) and _math.isinf(v) and v < 0 for v in mal_qty_vals))
+
+    def test_string_edge_family_unicode_whitespace_and_non_bmp(self) -> None:
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'name': 'Abc'}
+        shape = infer_shape([base])
+        valid_muts = generate_edge_mutations(base, shape, tier='valid')
+        by_label = {lbl: m['name'] for m, lbl in valid_muts if lbl.startswith('name:')}
+
+        self.assertEqual(by_label['name:empty'], '')
+        self.assertEqual(by_label['name:pad_spaces'], ' Abc ')
+        self.assertEqual(by_label['name:case_lower'], 'abc')
+        self.assertEqual(by_label['name:case_upper'], 'ABC')
+        self.assertGreaterEqual(len(by_label['name:very_long_1k']), 1024)
+        self.assertEqual(by_label['name:non_bmp_rocket'], '🚀')
+        for u_name, ch in (
+            ('u_feff', '\ufeff'), ('u_00a0', '\u00a0'), ('u_200b', '\u200b'),
+            ('u_2028', '\u2028'), ('u_3000', '\u3000'),
+        ):
+            self.assertEqual(by_label[f'name:lead_{u_name}'], f'{ch}Abc')
+            self.assertEqual(by_label[f'name:trail_{u_name}'], f'Abc{ch}')
+
+    def test_valid_and_malformed_tier_contents(self) -> None:
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'region': 'CA', 'items': [{'sku': 'SKU1', 'qty': 5, 'unit_cents': 100}]}
+        shape = infer_shape([base])
+        valid_muts = generate_edge_mutations(base, shape, tier='valid')
+        mal_muts = generate_edge_mutations(base, shape, tier='malformed')
+        self.assertTrue(valid_muts)
+        self.assertTrue(mal_muts)
+
+        for val, lbl in valid_muts:
+            self.assertIsInstance(val, dict, f'valid tier emitted non-dict root: {lbl}')
+            self.assertIn('region', val, f'valid tier dropped required key: {lbl}')
+            self.assertNotIn('__extra__', val, f'valid tier added extra key: {lbl}')
+            self.assertIsInstance(val['region'], str, f'valid tier wrong type for region: {lbl}')
+            self.assertIsInstance(val['items'], list, f'valid tier wrong type for items: {lbl}')
+            for it in val['items']:
+                self.assertIsInstance(it['qty'], int, f'valid tier non-int qty: {lbl}')
+                self.assertNotIsInstance(it['qty'], bool, f'valid tier bool qty: {lbl}')
+
+        mal_labels = {lbl for _, lbl in mal_muts}
+        self.assertTrue(any('wrong_' in l for l in mal_labels))
+        self.assertTrue(any('missing_key' in l for l in mal_labels))
+        self.assertTrue(any('extra_key' in l for l in mal_labels))
+        self.assertTrue(any(':nan' in l for l in mal_labels))
+        self.assertTrue(any(not isinstance(v, dict) for v, _ in mal_muts))
+
+    def test_python_tracer_coverage_loop_and_automatic_tags(self) -> None:
+        import importlib
+        from checkpoints.generator.coverage_loop import OldTracer, grow_corpus
+        from checkpoints.generator.generate import generate_inputs
+        from checkpoints.generator.shape import infer_shape
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'toy_gen_mod.py').write_text(
+                'def run(req):\n'
+                '    bonus = 10 if req["mode"] == "VIP" else 0\n'
+                '    n = req["n"]\n'
+                '    if n <= 0:\n'
+                '        raise ValueError("non-positive")\n'
+                '    if n >= 10:\n'
+                '        return n * 2 + bonus\n'
+                '    return n + bonus\n',
+                encoding='utf-8',
+            )
+            sys.path.insert(0, td)
+            try:
+                mod = importlib.import_module('toy_gen_mod')
+                tracer = OldTracer(mod.run, {'toy_gen_mod'})
+                seeds = [{'mode': 'STD', 'n': 3}]
+                shape = infer_shape(seeds)
+                initial = tracer.summarize_coverage([tracer.run_one(seeds[0])])
+                self.assertLess(initial['branches_hit'], initial['branches_total'])
+
+                import random as _random
+                corpus, stats = grow_corpus(
+                    tracer, seeds, shape, _random.Random(42), max_evals=400, max_stale=150, tier='valid',
+                )
+                self.assertEqual(stats.coverage['branches_hit'], stats.coverage['branches_total'])
+                all_tags = {t for e in corpus for t in e.trace.tags}
+                self.assertTrue(any(t.startswith('br:run:L') for t in all_tags))
+                self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in all_tags))
+
+                contract = {
+                    'entry': 'toy_gen_mod.run',
+                    'input': 'req',
+                    'checkpoints': [{'name': 'run', 'target': 'toy_gen_mod.run'}],
+                }
+                records, gen_stats = generate_inputs(contract, seeds, count=60, seed=5, tier='valid', max_cov_evals=300)
+                self.assertEqual(len(records), 60)
+                self.assertEqual(gen_stats['coverage_mode'], 'python_trace')
+                self.assertEqual(
+                    gen_stats['final_coverage']['branches_hit'],
+                    gen_stats['final_coverage']['branches_total'],
+                )
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop('toy_gen_mod', None)
+
+    def test_external_coverage_cmd_adapter_and_no_coverage_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'mode': 'A', 'n': 3}}) + '\n', encoding='utf-8')
+
+            cov_script = tdp / 'fake_cov.py'
+            cov_script.write_text(
+                'import json, sys\n'
+                'data = json.loads(open(sys.argv[1]).read())\n'
+                'branches = ["br:root"]\n'
+                'if isinstance(data, dict) and isinstance(data.get("n"), int):\n'
+                '    branches.append("br:n_neg" if data["n"] <= 0 else ("br:n_big" if data["n"] >= 10 else "br:n_mid"))\n'
+                'open(sys.argv[2], "w").write(json.dumps(branches))\n',
+                encoding='utf-8',
+            )
+
+            out_cov = tdp / 'with_cov.jsonl'
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {cov_script} {{input}} {{out}}',
+                 '-n', '40', '--max-cov-evals', '60', '--max-stale', '25',
+                 '-o', str(out_cov)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            meta = json.loads(Path(f'{out_cov}.meta.json').read_text(encoding='utf-8'))
+            self.assertEqual(meta['coverage_mode'], 'coverage_cmd')
+            rows = [json.loads(l) for l in out_cov.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertTrue(any('br:n_big' in r['tags'] for r in rows))
+            self.assertTrue(any('br:n_neg' in r['tags'] for r in rows))
+
+            out_fb = tdp / 'fallback.jsonl'
+            proc_fb = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--no-coverage', '-n', '30', '-o', str(out_fb)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_fb.returncode, 0, proc_fb.stdout + proc_fb.stderr)
+            self.assertIn('no coverage', (proc_fb.stdout + proc_fb.stderr).lower())
+            fb_meta = json.loads(Path(f'{out_fb}.meta.json').read_text(encoding='utf-8'))
+            self.assertEqual(fb_meta['coverage_mode'], 'none')
+
+    def test_shrink_subcommand_keeps_real_join_and_fingerprint_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_dir = tdp / 'old_src'
+            new_dir = tdp / 'new_src'
+            old_dir.mkdir()
+            new_dir.mkdir()
+            (old_dir / 'pkg.py').write_text(
+                'def step(req):\n'
+                '    has_bulk = any(it["qty"] >= 10 for it in req["items"])\n'
+                '    return {"bonus": 1 if has_bulk else 0}\n'
+                'def run(req):\n'
+                '    return step(req)\n',
+                encoding='utf-8',
+            )
+            (new_dir / 'pkg.py').write_text(
+                'def step(req):\n'
+                '    has_bulk = any(it["qty"] > 10 for it in req["items"])\n'
+                '    return {"bonus": 1 if has_bulk else 0}\n'
+                'def run(req):\n'
+                '    return step(req)\n',
+                encoding='utf-8',
+            )
+            contract = tdp / 'checkpoints.json'
+            contract.write_text(json.dumps({
+                'entry': 'pkg.run',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'bulk bonus'}],
+            }), encoding='utf-8')
+            failing_row = json.dumps({
+                'id': 'f0',
+                'req': {
+                    'label': 'long_irrelevant_label',
+                    'items': [{'qty': 3}, {'qty': 10}, {'qty': 5}, {'qty': 0}],
+                },
+            })
+            cap_py = self.cp_dir / 'capture_py.py'
+            new_cmd = (
+                f'{sys.executable} {cap_py} {contract} {{inputs}} '
+                f'--path {new_dir} --unverified --no-coverage -o {{out}}'
+            )
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', failing_row,
+                 '--contract', str(contract),
+                 '--path', str(old_dir),
+                 '--new-cmd', new_cmd,
+                 '--max-evals', '120', '--json'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res['key'], 'step | bonus | changed | -1')
+            self.assertEqual(res['minimized'], {'items': [{'qty': 10}]})
+
+    def test_generator_selftest_passes_on_seeds(self) -> None:
+        for seed in ('1', '2', '3'):
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_selftest), seed],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

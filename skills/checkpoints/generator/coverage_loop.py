@@ -1,7 +1,9 @@
-"""Old-side Python branch tracing (sys.settrace), AST dictionary, coverage-guided growth, and auto-tags.
+"""Old-side branch tracing (Python sys.settrace or external --coverage-cmd), AST dictionary,
+coverage-guided corpus growth, and automatic branch tagging.
 
-Mirrors skills/checkpoints/capture_py.py's line/branch accounting so coverage numbers match
-1-to-1, while also producing per-input conditional branch tags for fingerprint.py.
+Python tracing mirrors skills/checkpoints/capture_py.py's line/branch accounting so coverage
+numbers match 1-to-1, while also producing per-input conditional branch tags for fingerprint.py.
+Non-Python old implementations can plug in via CommandCoverageAdapter (`--coverage-cmd`).
 """
 from __future__ import annotations
 
@@ -9,13 +11,16 @@ import ast
 from collections import Counter
 import copy
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import random
+import shlex
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
-# Import common helpers from skills/checkpoints/common.py when invoked either as package or script.
 _CHECKPOINTS_DIR = Path(__file__).resolve().parents[1]
 if str(_CHECKPOINTS_DIR) not in sys.path:
     sys.path.insert(0, str(_CHECKPOINTS_DIR))
@@ -32,6 +37,7 @@ class TraceResult:
     cond_arcs: frozenset[tuple[str, int, int]]
     error: str | None
     tags: list[str]
+    branch_ids: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -112,7 +118,6 @@ def _analyze_module_ast(
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             walk_body(node.body, node.name, is_fn_body=True)
 
-    # Extract string & numeric constants as a general-purpose fuzzer dictionary.
     str_consts: list[str] = []
     num_consts: list[int | float] = []
     seen_s: set[str] = set()
@@ -131,7 +136,9 @@ def _analyze_module_ast(
 
 
 class OldTracer:
-    """Traces an old Python entry function with sys.settrace for coverage & automatic branch tags."""
+    """Traces an old Python entry function with sys.settrace for coverage and automatic branch tags."""
+
+    mode = 'python_trace'
 
     def __init__(
         self,
@@ -153,7 +160,6 @@ class OldTracer:
         _, _, entry_fn = resolve_dotted(contract['entry'])
         if not callable(entry_fn):
             raise ValueError(f'entry {contract["entry"]!r} is not callable')
-        # Ensure checkpoint target modules are loaded too so AST analysis sees them.
         for cp in contract.get('checkpoints', []):
             resolve_dotted(cp['target'])
         return cls(entry_fn, _package_prefixes(contract))
@@ -248,12 +254,19 @@ class OldTracer:
             else:
                 tags.add(f'err:{err}')
 
+        branch_ids = set(tags)
+        for fkey, src, dst in hit_arcs:
+            branch_ids.add(f'arc:{fkey}:{src}->{dst}')
+        for fkey, ln in hit_lines:
+            branch_ids.add(f'line:{fkey}:{ln}')
+
         return TraceResult(
             lines=frozenset(hit_lines),
             arcs=frozenset(hit_arcs),
             cond_arcs=frozenset(cond_arcs),
             error=err,
             tags=sorted(tags),
+            branch_ids=frozenset(branch_ids),
         )
 
     def summarize_coverage(self, traces: list[TraceResult]) -> dict[str, Any]:
@@ -304,8 +317,64 @@ class OldTracer:
         }
 
 
+class CommandCoverageAdapter:
+    """External coverage adapter for non-Python old implementations.
+
+    Runs `cmd_template` once per candidate with `{input}` (temp JSON file holding the
+    candidate value) and `{out}` (temp JSON file where the command writes a JSON list
+    of branch ID strings reached).
+    """
+
+    mode = 'coverage_cmd'
+
+    def __init__(self, cmd_template: str) -> None:
+        if '{input}' not in cmd_template or '{out}' not in cmd_template:
+            raise ValueError('coverage_cmd must contain both {input} and {out} placeholders')
+        self.cmd_template = cmd_template
+        self.dictionary: dict[str, list[Any]] = {'strings': [], 'numbers': []}
+
+    def run_one(self, value: Any) -> TraceResult:
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / 'input.json'
+            out_path = Path(td) / 'branches.json'
+            in_path.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+            parts = [
+                p.replace('{input}', str(in_path)).replace('{out}', str(out_path))
+                for p in shlex.split(self.cmd_template)
+            ]
+            proc = subprocess.run(parts, capture_output=True, text=True)
+            err: str | None = None
+            branches: list[str] = []
+            if out_path.is_file():
+                try:
+                    raw = json.loads(out_path.read_text(encoding='utf-8'))
+                    if isinstance(raw, list):
+                        branches = sorted({str(b) for b in raw if b})
+                except json.JSONDecodeError:
+                    err = 'CoverageJSONError'
+            if proc.returncode != 0:
+                err = f'Exit{proc.returncode}'
+                branches = sorted(set(branches) | {f'err:{err}'})
+            return TraceResult(
+                lines=frozenset(),
+                arcs=frozenset(),
+                cond_arcs=frozenset(),
+                error=err,
+                tags=branches,
+                branch_ids=frozenset(branches),
+            )
+
+    def summarize_coverage(self, traces: list[TraceResult]) -> dict[str, Any]:
+        all_ids = sorted({bid for tr in traces for bid in tr.branch_ids if not bid.startswith('err:')})
+        return {
+            'branches_hit': len(all_ids),
+            'branches_total': None,
+            'branch_ids': all_ids,
+        }
+
+
 def grow_corpus(
-    tracer: OldTracer,
+    tracer: OldTracer | CommandCoverageAdapter,
     seeds: list[Any],
     shape: dict[str, Any],
     rng: random.Random,
@@ -313,33 +382,25 @@ def grow_corpus(
     max_evals: int = 1500,
     max_stale: int = 250,
     use_dictionary: bool = True,
+    tier: str = 'valid',
 ) -> tuple[list[CorpusEntry], GrowthStats]:
-    """Coverage-guided corpus growth against the old Python implementation.
+    """Coverage-guided corpus growth against the old implementation.
 
-    Keeps seeds plus every mutated candidate that reaches a new arc, new line, or new
+    Keeps seeds plus every mutated candidate that reaches a new branch ID, arc, line, or
     error site, stopping once coverage stops growing (`max_stale` consecutive non-novel
     evaluations) or `max_evals` is reached.
     """
     t0 = time.monotonic()
     corpus: list[CorpusEntry] = []
-    seen_lines: set[tuple[str, int]] = set()
-    seen_arcs: set[tuple[str, int, int]] = set()
-    seen_errors: set[str] = set()
-    arc_freq: Counter[tuple[str, int, int]] = Counter()
+    seen_ids: set[str] = set()
+    id_freq: Counter[str] = Counter()
 
     def _record_novel(value: Any, tr: TraceResult, source: str, *, force_keep: bool = False) -> bool:
-        err_tags = {t for t in tr.tags if t.startswith('err:')}
-        novel = bool(
-            (tr.arcs - seen_arcs)
-            or (tr.lines - seen_lines)
-            or (err_tags - seen_errors)
-        )
+        novel = bool(tr.branch_ids - seen_ids)
         if novel or force_keep:
-            seen_lines.update(tr.lines)
-            seen_arcs.update(tr.arcs)
-            seen_errors.update(err_tags)
-            for arc in tr.cond_arcs:
-                arc_freq[arc] += 1
+            seen_ids.update(tr.branch_ids)
+            for tag in tr.tags:
+                id_freq[tag] += 1
             corpus.append(CorpusEntry(value=value, trace=tr, source=source))
             return novel
         return False
@@ -354,17 +415,18 @@ def grow_corpus(
     dictionary = tracer.dictionary if use_dictionary else None
     stale = 0
     while stats.evals < max_evals and stale < max_stale and corpus:
-        # Weight parent selection toward entries that cover rarer conditional arcs.
         weights: list[float] = []
         for entry in corpus:
-            if entry.trace.cond_arcs:
-                rarity = sum(1.0 / max(1, arc_freq[a]) for a in entry.trace.cond_arcs)
+            if entry.trace.tags:
+                rarity = sum(1.0 / max(1, id_freq[t]) for t in entry.trace.tags)
             else:
                 rarity = 0.25
             weights.append(rarity)
         parent = rng.choices(corpus, weights=weights, k=1)[0]
         corpus_vals = [e.value for e in corpus]
-        cand = mutate_random(parent.value, shape, rng, corpus=corpus_vals, dictionary=dictionary)
+        cand = mutate_random(
+            parent.value, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier=tier,
+        )
         tr = tracer.run_one(cand)
         stats.evals += 1
         if _record_novel(cand, tr, 'coverage'):

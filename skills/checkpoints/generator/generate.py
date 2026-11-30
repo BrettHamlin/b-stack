@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""CLI for the shared differential-testing input generator prototype.
+"""CLI for the shared differential-testing input generator and shrinker.
 
-Usage:
+Generate mode (default):
   python3 skills/checkpoints/generator/generate.py checkpoints.json \
-      --samples SAMPLES.jsonl [--path DIR ...] [-n 3000] [--seed 1] \
-      [--hints HINTS.json] [-o inputs.jsonl] [--stats stats.json]
+      --samples SAMPLES.jsonl [--tier valid|malformed|all] [--path DIR ...] \
+      [--coverage-cmd '<cmd> {input} {out}'] [--no-coverage] \
+      [-n 3000] [--seed 1] [--hints HINTS.json] [-o inputs.jsonl] [--stats stats.json]
 
-Pipeline:
-  1. Infer input shape from sample inputs (+ optional per-project hints).
-  2. Run coverage-guided corpus growth against the old Python implementation (sys.settrace).
-  3. Apply systematic type-aware edge mutations (with boundary controls) to diverse clean bases.
-  4. Fill remaining budget up to N with valid generated inputs and random edge/combo mutations.
-  5. Tag every emitted input with the old-code conditional branches it took.
+Shrink mode:
+  python3 skills/checkpoints/generator/generate.py shrink \
+      --input <jsonl-row-or-file> --contract checkpoints.json \
+      [--old-cmd '<cmd> {contract} {inputs} {out}' | --old-worker '<cmd>'] \
+      (--new-cmd '<cmd> {contract} {inputs} {out}' | --new-worker '<cmd>') \
+      [--path DIR ...] [--id ID] [--max-evals 500] [--json]
 """
 from __future__ import annotations
 
@@ -19,21 +20,45 @@ import argparse
 import json
 from pathlib import Path
 import random
+import shlex
+import subprocess
 import sys
+import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 _THIS_DIR = Path(__file__).resolve().parent
 _CHECKPOINTS_DIR = _THIS_DIR.parent
-for _p in (str(_CHECKPOINTS_DIR), str(_CHECKPOINTS_DIR.parent)):
+_SKILLS_DIR = _CHECKPOINTS_DIR.parent
+_FINGERPRINT_DIR = _SKILLS_DIR / 'fingerprint'
+for _p in (str(_CHECKPOINTS_DIR), str(_SKILLS_DIR), str(_FINGERPRINT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from common import add_sys_paths, load_contract, load_jsonl  # noqa: E402
+from capture_py import capture_records  # noqa: E402
+from common import CheckpointsError, add_sys_paths, load_contract, load_jsonl, meta_path, sha256_file  # noqa: E402
+from fingerprint import fingerprint_record  # noqa: E402
+from join import join_captures  # noqa: E402
 
-from checkpoints.generator.coverage_loop import CorpusEntry, OldTracer, TraceResult, grow_corpus  # noqa: E402
+from checkpoints.generator.coverage_loop import (  # noqa: E402
+    CommandCoverageAdapter,
+    CorpusEntry,
+    OldTracer,
+    TraceResult,
+    grow_corpus,
+)
 from checkpoints.generator.mutate import generate_edge_mutations, mutate_random  # noqa: E402
 from checkpoints.generator.shape import generate_valid, infer_shape, load_hints  # noqa: E402
+from checkpoints.generator.shrink import shrink_input  # noqa: E402
+
+
+def _jsonl_dumps(obj: Any) -> str:
+    # Escape U+2028/U+2029 so Python's str.splitlines() never splits a JSONL row mid-string.
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace('\u2028', '\\u2028')
+        .replace('\u2029', '\\u2029')
+    )
 
 
 def _dedupe_key(value: Any) -> str:
@@ -50,21 +75,20 @@ def _select_clean_bases(
     """Select diverse, non-erroring base inputs for systematic edge mutation."""
     clean = [e for e in corpus if e.trace.error is None]
     selected: list[Any] = []
-    seen_profiles: set[frozenset[tuple[str, int, int]]] = set()
+    seen_profiles: set[frozenset[str]] = set()
     seen_keys: set[str] = set()
 
-    # First pass: one clean entry per distinct conditional-branch profile.
     for entry in clean:
         if len(selected) >= max_bases:
             break
-        if entry.trace.cond_arcs not in seen_profiles:
+        profile = frozenset(entry.trace.tags)
+        if profile not in seen_profiles:
             k = _dedupe_key(entry.value)
             if k not in seen_keys:
-                seen_profiles.add(entry.trace.cond_arcs)
+                seen_profiles.add(profile)
                 seen_keys.add(k)
                 selected.append(entry.value)
 
-    # Second pass: additional distinct clean entries from corpus.
     for entry in clean:
         if len(selected) >= max_bases:
             break
@@ -73,7 +97,6 @@ def _select_clean_bases(
             seen_keys.add(k)
             selected.append(entry.value)
 
-    # Fallback: generate fresh valid inputs if corpus had few clean entries.
     attempts = 0
     while len(selected) < max_bases and attempts < max_bases * 5:
         attempts += 1
@@ -92,12 +115,18 @@ def generate_inputs(
     *,
     count: int = 3000,
     seed: int = 1,
+    tier: str = 'valid',
     hints: dict[str, dict[str, Any]] | None = None,
     max_cov_evals: int = 1500,
     max_stale: int = 250,
     use_dictionary: bool = True,
+    coverage_cmd: str | None = None,
+    no_coverage: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run the full shared generator and return (jsonl_records, stats_dict)."""
+    """Run the shared generator and return (jsonl_records, stats_dict)."""
+    if tier not in ('valid', 'malformed', 'all'):
+        raise ValueError(f'unknown tier {tier!r}; expected valid, malformed, or all')
+
     t_total = time.monotonic()
     rng = random.Random(seed)
     input_field = contract['input']
@@ -106,26 +135,55 @@ def generate_inputs(
     shape = infer_shape(samples, hints=hints)
     shape_s = round(time.monotonic() - t_shape, 4)
 
-    tracer = OldTracer.from_contract(contract)
+    # Resolve coverage adapter: explicit --coverage-cmd, else Python sys.settrace, else fallback.
+    tracer: OldTracer | CommandCoverageAdapter | None = None
+    coverage_mode = 'none'
+    fallback_reason: str | None = None
 
-    # Initial seeds: all samples + a handful of valid shape-generated inputs.
+    if no_coverage:
+        fallback_reason = 'disabled with --no-coverage'
+    elif coverage_cmd:
+        tracer = CommandCoverageAdapter(coverage_cmd)
+        coverage_mode = tracer.mode
+    else:
+        try:
+            tracer = OldTracer.from_contract(contract)
+            coverage_mode = tracer.mode
+        except Exception as exc:
+            fallback_reason = f'could not load Python entry {contract["entry"]!r}: {exc}'
+
     initial_valid_n = min(30, max(5, count // 20))
     seeds: list[Any] = list(samples)
     for _ in range(initial_valid_n):
         seeds.append(generate_valid(shape, rng))
 
-    # Phase 1: coverage-guided growth against old side.
-    corpus, growth_stats = grow_corpus(
-        tracer,
-        seeds,
-        shape,
-        rng,
-        max_evals=min(max_cov_evals, max(200, count)),
-        max_stale=max_stale,
-        use_dictionary=use_dictionary,
-    )
+    # Phase 1: coverage-guided growth (always grows clean/valid bases first for malformed tier too).
+    growth_tier = 'valid' if tier == 'malformed' else tier
+    if tracer is not None:
+        corpus, growth_stats = grow_corpus(
+            tracer,
+            seeds,
+            shape,
+            rng,
+            max_evals=min(max_cov_evals, max(200, count)),
+            max_stale=max_stale,
+            use_dictionary=use_dictionary,
+            tier=growth_tier,
+        )
+        growth_dict: dict[str, Any] = {
+            'evals': growth_stats.evals,
+            'kept': growth_stats.kept,
+            'stale_rounds': growth_stats.stale_rounds,
+            'elapsed_s': growth_stats.elapsed_s,
+            'coverage': growth_stats.coverage,
+        }
+        growth_s = growth_stats.elapsed_s
+    else:
+        empty_tr = TraceResult(frozenset(), frozenset(), frozenset(), None, [])
+        corpus = [CorpusEntry(value=s, trace=empty_tr, source='seed') for s in seeds]
+        growth_dict = {'evals': 0, 'kept': len(corpus), 'stale_rounds': 0, 'elapsed_s': 0.0, 'coverage': None}
+        growth_s = 0.0
 
-    # Collect unique candidates with cached traces.
     chosen: list[tuple[Any, TraceResult | None, str]] = []
     seen_keys: set[str] = set()
     phase_counts: dict[str, int] = {'seed': 0, 'coverage': 0, 'edge': 0, 'valid': 0, 'random_edge': 0, 'combo': 0}
@@ -141,83 +199,113 @@ def generate_inputs(
         phase_counts[phase] = phase_counts.get(phase, 0) + 1
         return True
 
-    # Keep corpus entries (seeds + coverage-increasing inputs).
-    for entry in corpus:
-        add_candidate(entry.value, entry.trace, entry.source)
-
-    # Phase 2: systematic type-aware edge mutations with boundary controls on diverse clean bases.
-    t_edge = time.monotonic()
     max_bases = max(1, min(8, count // 250 if count >= 250 else 2))
     bases = _select_clean_bases(corpus, shape, rng, max_bases=max_bases)
-    edge_cap = min(count, len(chosen) + max(50, int(count * 0.55)))
-    for base_idx, base in enumerate(bases):
+
+    if tier == 'malformed':
+        # Keep clean bases as controls so verify.py can localize every checkpoint on this batch.
+        for b in bases:
+            add_candidate(b, None, 'seed')
+    else:
+        for entry in corpus:
+            add_candidate(entry.value, entry.trace, entry.source)
+
+    # Phase 2: systematic type-aware edge mutations with boundary controls on diverse clean bases.
+    # Round-robin across field paths per base so later fields alphabetically are never starved.
+    t_edge = time.monotonic()
+    edge_cap = min(count, len(chosen) + max(50, int(count * 0.65)))
+    for base in bases:
         if len(chosen) >= edge_cap:
             break
-        # Full wrong-type suite on first 2 bases; type-preserving boundary suite on additional diverse bases.
-        muts = generate_edge_mutations(base, shape, include_wrong_types=(base_idx < 2))
-        for mut_val, _label in muts:
-            if len(chosen) >= edge_cap:
-                break
-            add_candidate(mut_val, None, 'edge')
+        muts = generate_edge_mutations(base, shape, tier=tier)
+        by_field: dict[str, list[Any]] = {}
+        for mut_val, label in muts:
+            field_key = label.split(':', 1)[0]
+            by_field.setdefault(field_key, []).append(mut_val)
+        queues = list(by_field.values())
+        idx_q = 0
+        while queues and len(chosen) < edge_cap:
+            next_queues: list[list[Any]] = []
+            for q in queues:
+                if len(chosen) >= edge_cap:
+                    break
+                if idx_q < len(q):
+                    add_candidate(q[idx_q], None, 'edge')
+                if idx_q + 1 < len(q):
+                    next_queues.append(q)
+            queues = next_queues
+            idx_q += 1
     edge_s = round(time.monotonic() - t_edge, 4)
 
-    # Phase 3: fill remaining budget up to `count` with valid inputs, single random edge mutations,
-    # and 2-field combo mutations (pairing valid diversity with boundary/dictionary values).
+    # Phase 3: fill remaining budget up to `count`.
     t_fill = time.monotonic()
-    dictionary = tracer.dictionary if use_dictionary else None
+    dictionary = tracer.dictionary if (tracer is not None and use_dictionary) else None
     corpus_vals = [e.value for e in corpus]
     attempts = 0
-    max_attempts = max(count * 8, 500)
+    max_attempts = max(count * 10, 500)
     while len(chosen) < count and attempts < max_attempts:
         attempts += 1
         r = rng.random()
-        if r < 0.50:
-            cand = generate_valid(shape, rng)
-            add_candidate(cand, None, 'valid')
-        elif r < 0.85:
-            base = rng.choice(bases) if bases and rng.random() < 0.4 else generate_valid(shape, rng)
-            cand = mutate_random(base, shape, rng, corpus=corpus_vals, dictionary=dictionary)
-            add_candidate(cand, None, 'random_edge')
+        if tier == 'malformed':
+            if r < 0.70:
+                base = rng.choice(bases) if bases and rng.random() < 0.5 else generate_valid(shape, rng)
+                cand = mutate_random(base, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier='malformed')
+                add_candidate(cand, None, 'random_edge')
+            else:
+                base = generate_valid(shape, rng)
+                cand = mutate_random(base, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier='valid')
+                cand = mutate_random(cand, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier='malformed')
+                add_candidate(cand, None, 'combo')
         else:
-            base = generate_valid(shape, rng)
-            cand = mutate_random(base, shape, rng, corpus=corpus_vals, dictionary=dictionary)
-            cand = mutate_random(cand, shape, rng, corpus=corpus_vals, dictionary=dictionary)
-            add_candidate(cand, None, 'combo')
+            if r < 0.50:
+                cand = generate_valid(shape, rng)
+                add_candidate(cand, None, 'valid')
+            elif r < 0.85:
+                base = rng.choice(bases) if bases and rng.random() < 0.4 else generate_valid(shape, rng)
+                cand = mutate_random(base, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier=tier)
+                add_candidate(cand, None, 'random_edge')
+            else:
+                base = generate_valid(shape, rng)
+                cand = mutate_random(base, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier=tier)
+                cand = mutate_random(cand, shape, rng, corpus=corpus_vals, dictionary=dictionary, tier=tier)
+                add_candidate(cand, None, 'combo')
     fill_s = round(time.monotonic() - t_fill, 4)
 
-    # Phase 4: trace any untraced inputs to produce automatic branch tags and final coverage summary.
+    # Phase 4: trace untraced inputs for automatic branch tags and final coverage summary.
     t_tag = time.monotonic()
     records: list[dict[str, Any]] = []
     all_traces: list[TraceResult] = []
     for idx, (val, tr, _phase) in enumerate(chosen):
-        if tr is None:
-            tr = tracer.run_one(val)
-        all_traces.append(tr)
+        if tracer is not None:
+            if tr is None:
+                tr = tracer.run_one(val)
+            all_traces.append(tr)
+            tags = tr.tags
+        else:
+            tags = []
         records.append({
             'id': f'g{idx:04d}',
             input_field: val,
-            'tags': tr.tags,
+            'tags': tags,
         })
     tag_s = round(time.monotonic() - t_tag, 4)
 
-    final_cov = tracer.summarize_coverage(all_traces)
-    stats = {
+    final_cov = tracer.summarize_coverage(all_traces) if tracer is not None else None
+    stats: dict[str, Any] = {
+        'tool': 'generator',
+        'tier': tier,
+        'coverage_mode': coverage_mode,
+        'coverage_fallback_reason': fallback_reason,
         'count': len(records),
         'seed': seed,
         'samples': len(samples),
         'phase_counts': phase_counts,
-        'growth': {
-            'evals': growth_stats.evals,
-            'kept': growth_stats.kept,
-            'stale_rounds': growth_stats.stale_rounds,
-            'elapsed_s': growth_stats.elapsed_s,
-            'coverage': growth_stats.coverage,
-        },
+        'growth': growth_dict,
         'final_coverage': final_cov,
-        'dictionary_sizes': {k: len(v) for k, v in tracer.dictionary.items()},
+        'dictionary_sizes': {k: len(v) for k, v in (tracer.dictionary.items() if tracer else ())},
         'timing_s': {
             'shape': shape_s,
-            'growth': growth_stats.elapsed_s,
+            'growth': growth_s,
             'edge': edge_s,
             'fill': fill_s,
             'tag': tag_s,
@@ -227,12 +315,184 @@ def generate_inputs(
     return records, stats
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Generate differential-test inputs from samples and old Python code.')
+def _load_single_input_row(input_arg: str, input_field: str, rec_id: str | None) -> tuple[str, Any]:
+    """Load a failing input from an inline JSON object string or a JSONL file path."""
+    text = input_arg.strip()
+    if text.startswith('{'):
+        row = json.loads(text)
+    else:
+        rows = load_jsonl(input_arg)
+        if not rows:
+            raise ValueError(f'no records found in {input_arg}')
+        if rec_id is not None:
+            matches = [r for r in rows if r.get('id') == rec_id]
+            if not matches:
+                raise ValueError(f'id {rec_id!r} not found in {input_arg}')
+            row = matches[0]
+        else:
+            row = rows[0]
+    if not isinstance(row, dict) or input_field not in row:
+        raise ValueError(f'input row must be a JSON object containing {input_field!r}')
+    return str(row.get('id', 'shrink0')), row[input_field]
+
+
+def _make_cmd_capturer(cmd_template: str, contract_path: str, input_field: str) -> Callable[[Any], dict[str, Any]]:
+    """Build a single-input capturer calling a shell command template with {contract}, {inputs}, {out}."""
+    def capture_one(cand: Any) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / 'in.jsonl'
+            out_path = Path(td) / 'out.jsonl'
+            in_path.write_text(_jsonl_dumps({'id': 's0', input_field: cand}) + '\n', encoding='utf-8')
+            parts = [
+                p.replace('{contract}', contract_path)
+                 .replace('{inputs}', str(in_path))
+                 .replace('{out}', str(out_path))
+                for p in shlex.split(cmd_template)
+            ]
+            proc = subprocess.run(parts, capture_output=True, text=True)
+            if proc.returncode != 0 or not out_path.is_file():
+                raise RuntimeError(
+                    f'capture command failed ({proc.returncode}): {" ".join(parts)}\n{proc.stdout}\n{proc.stderr}'
+                )
+            recs = load_jsonl(out_path)
+            if not recs:
+                raise RuntimeError(f'capture command produced no records: {" ".join(parts)}')
+            return recs[0]
+    return capture_one
+
+
+class _PersistentWorkerCapturer:
+    """Keeps a worker subprocess alive across shrink evaluations (one JSONL line in -> one capture line out)."""
+
+    def __init__(self, cmd: str, input_field: str) -> None:
+        self.input_field = input_field
+        self.proc = subprocess.Popen(
+            shlex.split(cmd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def __call__(self, cand: Any) -> dict[str, Any]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        line = _jsonl_dumps({'id': 's0', self.input_field: cand})
+        self.proc.stdin.write(line + '\n')
+        self.proc.stdin.flush()
+        resp = self.proc.stdout.readline()
+        if not resp:
+            err = self.proc.stderr.read() if self.proc.stderr else ''
+            raise RuntimeError(f'worker exited unexpectedly: {err}')
+        return json.loads(resp)
+
+    def close(self) -> None:
+        if self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        self.proc.wait()
+
+
+def _main_shrink(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog='generate.py shrink',
+        description='Shrink a failing input while preserving its real join + fingerprint key.',
+    )
+    parser.add_argument('--input', required=True, help='Inline JSONL row or path to inputs.jsonl')
+    parser.add_argument('--contract', required=True, help='Path to checkpoints.json')
+    parser.add_argument('--id', dest='rec_id', help='Record id when --input is a JSONL file (default: first row)')
+    parser.add_argument('--path', action='append', default=[], metavar='DIR',
+                        help='Directory to prepend to sys.path for built-in Python old capture')
+    parser.add_argument('--old-cmd', help='Old-side capture command template ({contract}, {inputs}, {out})')
+    parser.add_argument('--old-worker', help='Persistent old-side worker command (stdin JSONL -> stdout capture JSONL)')
+    parser.add_argument('--new-cmd', help='New-side capture command template ({contract}, {inputs}, {out})')
+    parser.add_argument('--new-worker', help='Persistent new-side worker command (stdin JSONL -> stdout capture JSONL)')
+    parser.add_argument('--max-evals', type=int, default=300, help='Max shrink oracle evaluations (default: 300)')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='Emit result as JSON')
+    args = parser.parse_args(argv)
+
+    if not args.new_cmd and not args.new_worker:
+        print('generate.py shrink: pass --new-cmd or --new-worker', file=sys.stderr)
+        return 2
+
+    add_sys_paths(args.path)
+    contract = load_contract(args.contract)
+    input_field = contract['input']
+    rec_id, orig_val = _load_single_input_row(args.input, input_field, args.rec_id)
+
+    workers: list[_PersistentWorkerCapturer] = []
+    try:
+        if args.old_worker:
+            old_w = _PersistentWorkerCapturer(args.old_worker, input_field)
+            workers.append(old_w)
+            old_cap: Callable[[Any], dict[str, Any]] = old_w
+        elif args.old_cmd:
+            old_cap = _make_cmd_capturer(args.old_cmd, args.contract, input_field)
+        else:
+            def old_cap(cand: Any) -> dict[str, Any]:
+                return capture_records(contract, [{'id': 's0', input_field: cand}])[0]
+
+        if args.new_worker:
+            new_w = _PersistentWorkerCapturer(args.new_worker, input_field)
+            workers.append(new_w)
+            new_cap: Callable[[Any], dict[str, Any]] = new_w
+        else:
+            new_cap = _make_cmd_capturer(args.new_cmd, args.contract, input_field)
+
+        def oracle(cand: Any) -> str | None:
+            old_rec = old_cap(cand)
+            new_rec = new_cap(cand)
+            joined_rows, _ = join_captures([old_rec], [new_rec], contract=contract)
+            fp = fingerprint_record(joined_rows[0])
+            if fp is None:
+                return None
+            return fp[0] if isinstance(fp, tuple) else fp
+
+        target_key = oracle(orig_val)
+        if target_key is None:
+            print(f'generate.py shrink: input {rec_id!r} passes (no failure fingerprint key)', file=sys.stderr)
+            return 1
+
+        res = shrink_input(orig_val, target_key, oracle, max_evals=args.max_evals)
+    finally:
+        for w in workers:
+            w.close()
+
+    out_obj = {
+        'id': rec_id,
+        'key': res.target_key,
+        'evals': res.evals,
+        'accepted_steps': res.accepted_steps,
+        'original_bytes': res.original_size[0],
+        'minimized_bytes': res.minimized_size[0],
+        'minimized': res.minimized,
+    }
+    if args.as_json:
+        print(json.dumps(out_obj, ensure_ascii=False))
+    else:
+        print(f'Key: {res.target_key}')
+        print(f'Shrunk: {res.original_size[0]}B -> {res.minimized_size[0]}B '
+              f'({res.accepted_steps} steps, {res.evals} evals)')
+        print(_jsonl_dumps({'id': rec_id, input_field: res.minimized}))
+    return 0
+
+
+def _main_generate(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog='generate.py',
+        description='Generate differential-test inputs from samples and optional old-side coverage.',
+    )
     parser.add_argument('contract', help='Path to checkpoints.json')
     parser.add_argument('--samples', required=True, help='Path to sample inputs JSONL')
+    parser.add_argument('--tier', choices=('valid', 'malformed', 'all'), default='valid',
+                        help='Sweep tier: valid (type-preserving boundaries), malformed (wrong types/keys/NaN), or all')
     parser.add_argument('--path', action='append', default=[], metavar='DIR',
                         help='Directory to prepend to sys.path (repeatable)')
+    parser.add_argument('--coverage-cmd', metavar='CMD',
+                        help='External coverage command template with {input} and {out} (writes JSON list of branch IDs)')
+    parser.add_argument('--no-coverage', action='store_true',
+                        help='Disable coverage-guided growth and branch tagging (shape + edges fallback)')
     parser.add_argument('-n', '--count', type=int, default=3000, help='Target number of inputs (default: 3000)')
     parser.add_argument('--seed', type=int, default=1, help='PRNG seed (default: 1)')
     parser.add_argument('--hints', help='Optional per-project hints JSON file')
@@ -243,10 +503,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--stats', metavar='FILE', help='Optional JSON file to write generation stats')
     args = parser.parse_args(argv)
 
-    add_sys_paths(args.path)
-    contract = load_contract(args.contract)
-    input_field = contract['input']
-    sample_rows = load_jsonl(args.samples)
+    try:
+        add_sys_paths(args.path)
+        contract = load_contract(args.contract)
+        input_field = contract['input']
+        sample_rows = load_jsonl(args.samples)
+    except (CheckpointsError, OSError, ValueError) as exc:
+        print(f'generate.py: {exc}', file=sys.stderr)
+        return 2
+
     samples = [row[input_field] for row in sample_rows if input_field in row]
     if not samples:
         print(f'generate.py: no records with field {input_field!r} in {args.samples}', file=sys.stderr)
@@ -258,16 +523,30 @@ def main(argv: list[str] | None = None) -> int:
         samples,
         count=args.count,
         seed=args.seed,
+        tier=args.tier,
         hints=hints,
         max_cov_evals=args.max_cov_evals,
         max_stale=args.max_stale,
         use_dictionary=not args.no_dictionary,
+        coverage_cmd=args.coverage_cmd,
+        no_coverage=args.no_coverage,
     )
 
-    lines = [json.dumps(rec, ensure_ascii=False) for rec in records]
+    if stats['coverage_mode'] == 'none':
+        reason = stats.get('coverage_fallback_reason') or 'no coverage adapter'
+        print(
+            f'generate.py: no coverage growth ({reason}); fell back to shape + {args.tier} edges only',
+            file=sys.stderr,
+        )
+
+    lines = [_jsonl_dumps(rec) for rec in records]
     payload = ('\n'.join(lines) + '\n') if lines else ''
     if args.out:
-        Path(args.out).write_text(payload, encoding='utf-8')
+        out_path = Path(args.out)
+        out_path.write_text(payload, encoding='utf-8')
+        sidecar = dict(stats)
+        sidecar['inputs_sha'] = sha256_file(out_path)
+        meta_path(out_path).write_text(json.dumps(sidecar, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     else:
         sys.stdout.write(payload)
 
@@ -275,6 +554,13 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.stats).write_text(json.dumps(stats, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == 'shrink':
+        return _main_shrink(args[1:])
+    return _main_generate(args)
 
 
 if __name__ == '__main__':

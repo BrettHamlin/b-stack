@@ -213,6 +213,40 @@ Join `isolated/` with `join.py --split-stages` (`<this skill's folder>/join.py i
 
 After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch in `directed/` with its own `directed/inputs.jsonl`: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Probe the output side the same way: for each formatter (money, dates, padding), cases with controls at its boundaries, such as rounding ties at the largest values the input can carry, the point where the new language switches number notation, and negative or zero values. Put a control just inside each boundary, and choose probe values that reach the formatter unchanged; when an earlier stage already differs on them, the formatter is masked, so say so and feed it known-good values through the isolated sweep. Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Copy `run/checkpoints.json` into `directed/` and run it through the same chain, with the new-side harness pointed at the `directed/` paths (verify on `directed/inputs.jsonl`, capture, join, fingerprint, `groups.json`). If `verify.py` reports a later stage INVISIBLE because most probes stop early, add controls that reach it. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
 
+### Shared input generator (`generator/generate.py`)
+
+When inputs are structured JSON records and you have a small sample file (5 to 20 valid inputs), use the shared generator instead of hand-writing a sweep generator from scratch:
+
+```sh
+# Main sweep (type-preserving boundaries within the inferred shape):
+python3 <this skill's folder>/generator/generate.py run/checkpoints.json \
+  --samples samples.jsonl --tier valid --path src -n 3000 -o run/inputs.jsonl
+
+# Directed malformed sweep (wrong types, missing/extra keys, NaN/Infinity, non-dict roots):
+python3 <this skill's folder>/generator/generate.py directed/checkpoints.json \
+  --samples samples.jsonl --tier malformed --path src -n 1000 -o directed/inputs.jsonl
+```
+
+- **Two tiers:** `--tier valid` keeps inputs type-preserving (boundary integers/floats, rounding ties on both sides of zero, Unicode whitespace, non-BMP characters) so the main sweep stays clean of malformed noise. `--tier malformed` probes missing/extra keys, wrong types, `NaN`/`Infinity`, and non-dict roots in `directed/`.
+- **Optional `hints.json` (`--hints`):** supply validity rules the samples cannot show (unseen enum values, numeric bounds, required/nullable flags, non-empty lists). Example:
+  ```json
+  {
+    "fields": {
+      "region": {"enum": ["CA", "NY", "TX", "OR", "WA"]},
+      "items[].qty": {"min": 1, "max": 100, "int_only": true},
+      "items": {"non_empty": true}
+    }
+  }
+  ```
+- **Coverage adapter & automatic tags:** Python's `sys.settrace` is built in and attaches `br:<fn>:L<src>->L<dst>` and `err:<Exc>@<fn>:L<ln>` tags automatically. For a non-Python old side, pass `--coverage-cmd '<cmd> {input} {out}'` (runs once per candidate and writes a JSON list of branch IDs to `{out}`). Without either (or with `--no-coverage`), the generator falls back to shape + edges with no coverage growth, prints a notice, and records `"coverage_mode": "none"` in `<out>.meta.json`.
+- **Shrinking (`generate.py shrink`):** reduce any failing row to a minimal reproducer that keeps the exact same `join.py` + `fingerprint.py` key (supports `--old-cmd`/`--new-cmd` templates with `{contract}`, `{inputs}`, `{out}`, or persistent `--old-worker`/`--new-worker` commands):
+  ```sh
+  python3 <this skill's folder>/generator/generate.py shrink \
+    --input run/inputs.jsonl --id g0042 --contract run/checkpoints.json \
+    --path src --new-cmd 'bun run capture_new.ts {contract} {inputs} {out}'
+  ```
+- **Limits:** write a custom generator when inputs are grammar-shaped (SQL, regex, DSLs, ASTs), stateful multi-step protocols, or require cross-field invariants (checksums, date ordering, referential integrity).
+
 ## 4. Join and inner-loop check (`join.py`)
 
 ```sh
