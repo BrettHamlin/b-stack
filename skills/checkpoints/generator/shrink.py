@@ -10,7 +10,7 @@ import copy
 from dataclasses import dataclass
 import json
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 @dataclass
@@ -130,35 +130,43 @@ def _number_shrink_candidates(val: int | float) -> list[int | float]:
     return cands
 
 
-def _string_shrink_candidates(val: str) -> list[str]:
+def _string_shrink_candidates(val: str) -> Iterator[str]:
     if not val:
-        return []
-    cands: list[str] = ['', 'a', '0']
+        return
+    seen: set[str] = {val}
+
+    def _fresh(cand: str) -> bool:
+        if cand in seen:
+            return False
+        seen.add(cand)
+        return True
+
+    for c in ('', 'a', '0'):
+        if _fresh(c):
+            yield c
     n = len(val)
     if n > 1:
         mid = n // 2
-        cands.append(val[:mid])
-        cands.append(val[mid:])
+        for c in (val[:mid], val[mid:]):
+            if _fresh(c):
+                yield c
         if n > 4:
             q = n // 4
-            cands.append(val[:n - q])
-            cands.append(val[q:])
-        # Try single-character interior/edge deletions for any length while eval budget remains.
+            for c in (val[:n - q], val[q:]):
+                if _fresh(c):
+                    yield c
+        # Yield single-character interior/edge deletions lazily so max_evals bounds work and memory.
         for i in range(n):
-            cands.append(val[:i] + val[i + 1:])
+            c = val[:i] + val[i + 1:]
+            if _fresh(c):
+                yield c
         if n <= 16:
             for i, ch in enumerate(val):
                 rep = '0' if ch.isdigit() else 'a'
                 if ch != rep:
-                    cands.append(val[:i] + rep + val[i + 1:])
-    # Deduplicate while preserving order
-    seen: set[str] = {val}
-    out: list[str] = []
-    for c in cands:
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return out
+                    c = val[:i] + rep + val[i + 1:]
+                    if _fresh(c):
+                        yield c
 
 
 def shrink_input(

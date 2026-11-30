@@ -394,15 +394,14 @@ class _PersistentWorkerCapturer:
 
     def __init__(self, cmd: str, input_field: str) -> None:
         self.input_field = input_field
-        self._stderr_tail: list[str] = []
+        self._stderr_tail: list[bytes] = []
         self.proc = subprocess.Popen(
             shlex.split(cmd),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
-        # Drain stderr in a background daemon thread so verbose workers cannot deadlock on a full pipe.
+        # Drain raw stderr bytes in a background daemon thread so verbose or non-UTF-8 workers never deadlock.
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
 
@@ -423,14 +422,14 @@ class _PersistentWorkerCapturer:
     def __call__(self, cand: Any) -> dict[str, Any]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         line = _jsonl_dumps({'id': 's0', self.input_field: cand})
-        self.proc.stdin.write(line + '\n')
+        self.proc.stdin.write((line + '\n').encode('utf-8'))
         self.proc.stdin.flush()
         resp = self.proc.stdout.readline()
         if not resp:
             self._stderr_thread.join(timeout=1.0)
-            err = ''.join(self._stderr_tail)
+            err = b''.join(self._stderr_tail).decode('utf-8', errors='replace')
             raise RuntimeError(f'worker exited unexpectedly: {err}')
-        return json.loads(resp)
+        return json.loads(resp.decode('utf-8'))
 
     def close(self) -> None:
         if self.proc.stdin:

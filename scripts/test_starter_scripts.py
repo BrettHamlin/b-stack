@@ -5629,6 +5629,24 @@ class TestCheckpointGenerator(unittest.TestCase):
                 self.assertNotIn('Traceback', proc.stderr, label)
                 self.assertEqual(len(proc.stderr.strip().splitlines()), 1, f'{label}: {proc.stderr}')
 
+            # Nonzero exit with invalid UTF-8 output must still produce err:Exit7, not abort.
+            bad_utf8 = tdp / 'cov_exit7.py'
+            bad_utf8.write_text(
+                'import sys\nopen(sys.argv[2], "wb").write(b"\\xff\\xfe")\nsys.exit(7)\n',
+                encoding='utf-8',
+            )
+            out_e7 = tdp / 'e7.jsonl'
+            proc_e7 = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {bad_utf8} {{input}} {{out}}',
+                 '-n', '5', '--max-cov-evals', '5', '--max-stale', '5', '-o', str(out_e7)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_e7.returncode, 0, proc_e7.stdout + proc_e7.stderr)
+            rows_e7 = [json.loads(l) for l in out_e7.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertTrue(rows_e7 and all('err:Exit7' in r['tags'] for r in rows_e7), rows_e7)
+
     def test_s4_audit_handback_survives_u2028_echo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
@@ -5745,9 +5763,30 @@ class TestCheckpointGenerator(unittest.TestCase):
                 self.assertEqual(len({frozenset(tags_a), frozenset(tags_b), frozenset(tags_c)}), 3)
                 cov = tracer.summarize_coverage([t_a, t_b, t_c])
                 self.assertEqual((cov['branches_hit'], cov['branches_total']), (3, 3))
+
+                # Inline 3-arm match without a default: a, b, c and fallthrough x get 4 distinct tags.
+                (Path(td) / 'inline_match_mod.py').write_text(
+                    'def classify_inline(x):\n'
+                    '    match x:\n'
+                    '        case "a": return 1\n'
+                    '        case "b": return 2\n'
+                    '        case "c": return 3\n'
+                    '    return 0\n',
+                    encoding='utf-8',
+                )
+                imod = importlib.import_module('inline_match_mod')
+                itracer = OldTracer(imod.classify_inline, {'inline_match_mod'})
+                itags = [
+                    frozenset(t for t in itracer.run_one(v).tags if t.startswith('br:classify_inline:'))
+                    for v in ('a', 'b', 'c', 'x')
+                ]
+                self.assertTrue(all(len(s) == 1 for s in itags), itags)
+                self.assertEqual(len(set(itags)), 4, itags)
+                self.assertTrue(any('->fallthrough' in t for t in itags[3]), itags[3])
             finally:
                 sys.path.remove(td)
                 sys.modules.pop('match_mod', None)
+                sys.modules.pop('inline_match_mod', None)
 
     def test_s6_python_tracer_err_tag_uses_raise_site_through_finally(self) -> None:
         import importlib
@@ -5756,6 +5795,10 @@ class TestCheckpointGenerator(unittest.TestCase):
             (Path(td) / 'finally_mod.py').write_text(
                 'def run(x):\n'
                 '    cleaned = False\n'
+                '    try:\n'
+                '        raise ValueError("handled")\n'
+                '    except ValueError:\n'
+                '        pass\n'
                 '    try:\n'
                 '        if x < 0:\n'
                 '            raise ValueError("neg")\n'
@@ -5769,8 +5812,9 @@ class TestCheckpointGenerator(unittest.TestCase):
                 mod = importlib.import_module('finally_mod')
                 tracer = OldTracer(mod.run, {'finally_mod'})
                 tr = tracer.run_one(-1)
-                self.assertIn('err:ValueError@run:L5', tr.tags, tr.tags)
-                self.assertNotIn('err:ValueError@run:L8', tr.tags, tr.tags)
+                self.assertIn('err:ValueError@run:L9', tr.tags, tr.tags)
+                self.assertNotIn('err:ValueError@run:L4', tr.tags, tr.tags)
+                self.assertNotIn('err:ValueError@run:L12', tr.tags, tr.tags)
             finally:
                 sys.path.remove(td)
                 sys.modules.pop('finally_mod', None)
@@ -5811,8 +5855,8 @@ class TestCheckpointGenerator(unittest.TestCase):
                 'import json, sys\n'
                 'for line in sys.stdin:\n'
                 '    row = json.loads(line)\n'
-                '    sys.stderr.write("E" * 131072 + "\\n")\n'
-                '    sys.stderr.flush()\n'
+                '    sys.stderr.buffer.write(b"\\xff\\xfe\\x80" + b"E" * 131072 + b"\\n")\n'
+                '    sys.stderr.buffer.flush()\n'
                 '    try:\n'
                 '        n = row["req"]["n"]\n'
                 '        cp = {"name": "step", "value": {"ok": 1 if n > 10 else 0}, "error": None}\n'
@@ -5840,6 +5884,35 @@ class TestCheckpointGenerator(unittest.TestCase):
         import inspect
         from checkpoints.generator.mutate import generate_edge_mutations
         self.assertNotIn('include_wrong_types', inspect.signature(generate_edge_mutations).parameters)
+
+    def test_n1_shrink_string_candidates_are_lazy(self) -> None:
+        import inspect
+        from checkpoints.generator import shrink as shrink_mod
+        s = 'a' * 8000
+        self.assertTrue(inspect.isgenerator(shrink_mod._string_shrink_candidates(s)))
+        pulled = 0
+        orig_gen = shrink_mod._string_shrink_candidates
+
+        def counting_gen(val: str):
+            nonlocal pulled
+            for cand in orig_gen(val):
+                pulled += 1
+                yield cand
+
+        oracle_calls = 0
+
+        def oracle(_val: object) -> str | None:
+            nonlocal oracle_calls
+            oracle_calls += 1
+            return None
+
+        shrink_mod._string_shrink_candidates = counting_gen
+        try:
+            shrink_mod.shrink_input(s, 'k', oracle, max_evals=1)
+        finally:
+            shrink_mod._string_shrink_candidates = orig_gen
+        self.assertEqual(oracle_calls, 1)
+        self.assertLessEqual(pulled, 2)
 
     def test_generate_cli_direct_invocation_and_package_import(self) -> None:
         # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.

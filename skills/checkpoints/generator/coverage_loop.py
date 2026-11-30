@@ -96,8 +96,21 @@ def _analyze_module_ast(
                 walk_body(stmt.body, fn_name)
                 walk_body(stmt.orelse, fn_name)
             elif hasattr(ast, 'Match') and isinstance(stmt, ast.Match):
-                cond_outcomes[stmt.lineno] = max(2, len(stmt.cases))
-                match_cases[stmt.lineno] = {case.body[0].lineno for case in stmt.cases if case.body}
+                has_wildcard = any(
+                    isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.guard is None
+                    for c in stmt.cases
+                )
+                cond_outcomes[stmt.lineno] = max(2, len(stmt.cases) + (0 if has_wildcard else 1))
+                arms = []
+                for case in stmt.cases:
+                    if not case.body:
+                        continue
+                    pat_ln = getattr(case.pattern, 'lineno', case.body[0].lineno)
+                    body_ln = case.body[0].lineno
+                    is_terminal = isinstance(case.body[-1], (ast.Return, ast.Raise))
+                    arms.append((pat_ln, body_ln, pat_ln == body_ln, is_terminal))
+                end_ln = getattr(stmt, 'end_lineno', stmt.lineno) or stmt.lineno
+                match_cases[stmt.lineno] = (end_ln, arms)
                 for case in stmt.cases:
                     walk_body(case.body, fn_name)
             elif isinstance(stmt, ast.Try):
@@ -194,7 +207,12 @@ class OldTracer:
 
     def _format_branch_tag(self, fkey: str, src: int, dst: int) -> str:
         fn = self._line_to_func.get(fkey, {}).get(src, Path(fkey).stem)
-        dst_s = 'ret' if dst == -1 else f'L{dst}'
+        if dst == -1:
+            dst_s = 'ret'
+        elif dst == -2:
+            dst_s = 'fallthrough'
+        else:
+            dst_s = f'L{dst}'
         return f'br:{fn}:L{src}->{dst_s}'
 
     def run_one(self, value: Any) -> TraceResult:
@@ -204,7 +222,6 @@ class OldTracer:
         hit_lines: set[tuple[str, int]] = set()
         hit_arcs: set[tuple[str, int, int]] = set()
         last_loc: list[tuple[str, int] | None] = [None]
-        exc_sites: dict[int, tuple[str, int]] = {}
 
         def trace_call(frame: Any, event: str, _arg: Any) -> Any:
             if event != 'call':
@@ -219,7 +236,7 @@ class OldTracer:
                 file_cache[raw_file] = fkey
             prev: list[int | None] = [None]
 
-            def trace_local(f: Any, ev: str, arg_ev: Any) -> Any:
+            def trace_local(f: Any, ev: str, _arg_ev: Any) -> Any:
                 if ev == 'line':
                     ln = f.f_lineno
                     hit_lines.add((fkey, ln))
@@ -227,9 +244,6 @@ class OldTracer:
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], ln))
                     prev[0] = ln
-                elif ev == 'exception':
-                    if isinstance(arg_ev, tuple) and len(arg_ev) >= 2 and arg_ev[1] is not None:
-                        exc_sites.setdefault(id(arg_ev[1]), (fkey, f.f_lineno))
                 elif ev == 'return':
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], -1))
@@ -239,28 +253,63 @@ class OldTracer:
 
         arg = copy.deepcopy(value)
         err: str | None = None
-        raised_exc_id: int | None = None
+        exc_site: tuple[str, int] | None = None
         sys.settrace(trace_call)
         try:
             self.entry_fn(arg)
         except Exception as exc:
             err = type(exc).__name__
-            raised_exc_id = id(exc)
+            # Walk the escaping exception's own traceback to the innermost traced frame so
+            # prior handled exceptions or finally cleanup lines cannot shadow the raise site.
+            tb = exc.__traceback__
+            while tb is not None:
+                mod_name = tb.tb_frame.f_globals.get('__name__', '')
+                if isinstance(mod_name, str) and _in_packages(mod_name, prefixes):
+                    raw_f = tb.tb_frame.f_code.co_filename
+                    fk = file_cache.get(raw_f)
+                    if fk is None:
+                        fk = str(Path(raw_f).resolve())
+                        file_cache[raw_f] = fk
+                    exc_site = (fk, tb.tb_lineno)
+                tb = tb.tb_next
         finally:
             sys.settrace(None)
 
-        # Normalize match-statement arcs to (match_line -> executed case body line) so each arm is distinct.
+        # Normalize match-statement arcs:
+        # - For multi-line arms (pattern line != body line), an arm is taken iff its body line ran.
+        # - For inline arms (pattern line == body line), an arm is taken iff an arc leaves the match
+        #   from that line (for the last arm with a terminal body like return/raise, only via return -1).
+        # - If the match header ran and no arm was taken, emit synthetic dst -2 (->fallthrough).
         norm_arcs: set[tuple[str, int, int]] = set()
         for fkey, src, dst in hit_arcs:
             if src in self._match_cases.get(fkey, {}):
                 continue
             norm_arcs.add((fkey, src, dst))
         for fkey, m_map in self._match_cases.items():
-            for match_ln, case_lns in m_map.items():
-                if (fkey, match_ln) in hit_lines:
-                    for cln in case_lns:
-                        if (fkey, cln) in hit_lines:
-                            norm_arcs.add((fkey, match_ln, cln))
+            for match_ln, (end_ln, arms) in m_map.items():
+                if (fkey, match_ln) not in hit_lines:
+                    continue
+                taken_arm: int | None = None
+                last_idx = len(arms) - 1
+                for idx, (pat_ln, body_ln, is_inline, is_terminal) in enumerate(arms):
+                    if not is_inline:
+                        if (fkey, body_ln) in hit_lines:
+                            taken_arm = body_ln
+                            break
+                    else:
+                        exits = [
+                            dst for fk, s, dst in hit_arcs
+                            if fk == fkey and s == pat_ln and (dst == -1 or dst > end_ln or dst < match_ln)
+                        ]
+                        if exits:
+                            if idx == last_idx and is_terminal:
+                                if -1 in exits:
+                                    taken_arm = body_ln
+                                    break
+                            else:
+                                taken_arm = body_ln
+                                break
+                norm_arcs.add((fkey, match_ln, taken_arm if taken_arm is not None else -2))
         hit_arcs = norm_arcs
 
         cond_arcs: set[tuple[str, int, int]] = set()
@@ -270,9 +319,7 @@ class OldTracer:
                 cond_arcs.add((fkey, src, dst))
                 tags.add(self._format_branch_tag(fkey, src, dst))
         if err is not None:
-            site = exc_sites.get(raised_exc_id) if raised_exc_id is not None else None
-            if site is None:
-                site = last_loc[0]
+            site = exc_site if exc_site is not None else last_loc[0]
             if site is not None:
                 fkey, ln = site
                 fn = self._line_to_func.get(fkey, {}).get(ln, Path(fkey).stem)
@@ -377,7 +424,7 @@ class CommandCoverageAdapter:
                         raw = json.loads(out_path.read_text(encoding='utf-8'))
                         if isinstance(raw, list) and all(isinstance(b, str) for b in raw):
                             branches = sorted({b for b in raw if b})
-                    except json.JSONDecodeError:
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                         pass
                 err = f'Exit{proc.returncode}'
                 branches = sorted(set(branches) | {f'err:{err}'})
