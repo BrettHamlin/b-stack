@@ -155,6 +155,7 @@ def join_pair(
     *,
     tags: list[str] | None = None,
     split_stages: bool = False,
+    uncompared_out: list[tuple[str, str, str]] | None = None,
 ) -> dict[str, Any]:
     old_cps = old_rec['checkpoints']
     new_cps = new_rec['checkpoints']
@@ -165,6 +166,11 @@ def join_pair(
     for name in _ordered_stage_names(old_cps, new_cps):
         o = old_map.get(name)
         n = new_map.get(name)
+        if split_stages and (o is None or n is None):
+            if uncompared_out is not None:
+                missing_side = 'new' if n is None else 'old'
+                uncompared_out.append((old_rec['id'], name, missing_side))
+            continue
         o_err = _norm_error(o)
         n_err = _norm_error(n)
 
@@ -244,6 +250,7 @@ def join_captures(
         warnings.append(f'WARNING: {len(missing_old)} id(s) missing on old side: {sample}')
 
     unknown_names: set[str] = set()
+    uncompared: list[tuple[str, str, str]] = []
     joined: list[dict[str, Any]] = []
     tags_lookup = tags_by_id or {}
     for old_rec in old_records:
@@ -261,10 +268,16 @@ def join_captures(
             new_rec,
             tags=tags_lookup.get(rec_id, []),
             split_stages=split_stages,
+            uncompared_out=uncompared if split_stages else None,
         ))
 
     if unknown_names:
         warnings.append(f'WARNING: checkpoint(s) not in contract: {", ".join(sorted(unknown_names))}')
+    if uncompared:
+        sample = ', '.join(f'{rid}@{sname} (missing on {side})' for rid, sname, side in uncompared[:5])
+        if len(uncompared) > 5:
+            sample += ' ...'
+        warnings.append(f'WARNING: split-stages skipped {len(uncompared)} uncompared stage(s) absent on one side: {sample}')
 
     return joined, warnings
 

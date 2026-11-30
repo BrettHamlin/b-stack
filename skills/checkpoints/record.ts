@@ -74,12 +74,29 @@ export function setMaxDepth(depth: number): void {
 
 const startedTargets = new Set<string>();
 
+function targetKey(filePath: string): string {
+  const realpath = fs.realpathSync.native ?? fs.realpathSync;
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  try {
+    const realDir = realpath(dir);
+    const joined = path.join(realDir, base);
+    try {
+      return realpath(joined);
+    } catch {
+      return joined;
+    }
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 export function setOutput(outPath: string | null): void {
   defaultOutputPath = outPath;
   // Start the file empty: end() appends, so rerunning a harness would otherwise duplicate every record.
   if (outPath) {
     fs.writeFileSync(outPath, "", "utf8");
-    startedTargets.add(path.resolve(outPath));
+    startedTargets.add(targetKey(outPath));
   }
   recordCount = 0;
   entryChecked = 0;
@@ -677,7 +694,7 @@ export function end(outputPath?: string): string {
   recordCount += 1;
   if (target) {
     // The first record this process writes to a file replaces it, so a rerun never mixes in an old capture.
-    const resolvedTarget = path.resolve(target);
+    const resolvedTarget = targetKey(target);
     if (startedTargets.has(resolvedTarget)) {
       fs.appendFileSync(target, line, "utf8");
     } else {

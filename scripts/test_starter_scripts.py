@@ -6330,6 +6330,36 @@ class CheckpointsTests(unittest.TestCase):
         cfab_chk = next(c for c in json.loads(cfab_aud.stdout)['checks'] if c['name'] == 'old_capture')
         self.assertEqual(cfab_chk['status'], 'FAIL', cfab_chk)
         self.assertIn('fresh measurement', cfab_chk['detail'])
+        self.assertIn('reproducible', cfab_chk['detail'])
+        self.assertIn('--allow-no-coverage-tool', cfab_chk['detail'])
+
+        # (ii-b) Stamped capture_py --no-coverage --cmd with fabricated 99/99 coverage in old.jsonl.meta.json
+        # must ALSO fail (fresh rerun coverage is required for every non-exempt old capture).
+        nocov_fab_dir = self.root / 'cb_cmd_nocov_fabricated'
+        shutil.copytree(run_dir, nocov_fab_dir)
+        py_nocov_cmd = (
+            f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} '
+            f'--path {pkg} --no-coverage --unverified -o {{out}}'
+        )
+        self.assertEqual(self.run_tool('verify.py', str(nocov_fab_dir / 'checkpoints.json'), str(nocov_fab_dir / 'inputs.jsonl'), '--cmd', py_nocov_cmd).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(nocov_fab_dir / 'checkpoints.json'), str(nocov_fab_dir / 'inputs.jsonl'), '--path', str(pkg), '--no-coverage', '-o', str(nocov_fab_dir / 'old.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(nocov_fab_dir / 'checkpoints.json'), str(nocov_fab_dir / 'inputs.jsonl'), '--path', str(pkg), '-o', str(nocov_fab_dir / 'new.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(nocov_fab_dir / 'old.jsonl'), str(nocov_fab_dir / 'new.jsonl'),
+                                       '--contract', str(nocov_fab_dir / 'checkpoints.json'), '--inputs', str(nocov_fab_dir / 'inputs.jsonl'),
+                                       '-o', str(nocov_fab_dir / 'sweep.jsonl')).returncode, 0)
+        nfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{nocov_fab_dir}/sweep.jsonl.meta.json',
+                              str(nocov_fab_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (nocov_fab_dir / 'fingerprint.json').write_text(nfp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(nfp.stdout), nocov_fab_dir / 'groups.json')
+        ncmp = nocov_fab_dir / 'old.jsonl.meta.json'
+        ncm = json.loads(ncmp.read_text(encoding='utf-8'))
+        ncm['coverage'] = {'lines_hit': 99, 'lines_total': 99, 'branches_hit': 99, 'branches_total': 99, 'uncovered': []}
+        ncmp.write_text(json.dumps(ncm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        nc_aud = self.run_tool('audit.py', str(nocov_fab_dir), '--json')
+        self.assertEqual(nc_aud.returncode, 1, nc_aud.stdout)
+        nc_chk = next(c for c in json.loads(nc_aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(nc_chk['status'], 'FAIL', nc_chk)
+        self.assertIn('fresh coverage', nc_chk['detail'])
 
         # (iii) Wrapper --cmd relabels sidecar tool to "record.ts" while submitted old.jsonl.meta.json
         # has valid provenance + honest coverage + tool="capture_py": must fail specifically on recorder identity!
@@ -6524,6 +6554,22 @@ class CheckpointsTests(unittest.TestCase):
         # TS and Swift examples must produce identical JSONL bytes!
         self.assertEqual(ts_out.read_bytes(), sw_out.read_bytes())
 
+        # Swift example must survive a malformed row (valid id, missing payload key) and still record later good rows.
+        bad_inp = self.write_jsonl('ex_bad_in.jsonl', [
+            {'id': 'bad-1', 'record': {'hours': 40}},
+            {'id': 'good-2', 'record': {'hours': 10, 'rate': 25}},
+        ])
+        sw_bad_out = self.root / 'ex_sw_bad.jsonl'
+        sp_bad = subprocess.run([str(sw_bin), str(contract), str(bad_inp), str(sw_bad_out)], capture_output=True, text=True)
+        self.assertEqual(sp_bad.returncode, 0, sp_bad.stderr)
+        sw_bad_recs = [json.loads(l) for l in sw_bad_out.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in sw_bad_recs], ['bad-1', 'good-2'])
+        self.assertEqual(sw_bad_recs[0]['checkpoints'][0]['name'], '__entry__')
+        self.assertIsNotNone(sw_bad_recs[0]['checkpoints'][0]['error'])
+        self.assertEqual(sw_bad_recs[1]['checkpoints'][-1]['value'], {'pay': 250})
+        sw_bad_meta = json.loads(Path(f'{sw_bad_out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(sw_bad_meta['entry_check'], {'checked': 2, 'disagreements': []})
+
         # coverage_v8.py --include matching nothing must fail (exit 2), not print 0/0.
         empty_cov = self.run_tool('coverage_v8.py', str(cov_dir), '--include', str(self.root / 'does_not_exist.ts'))
         self.assertEqual(empty_cov.returncode, 2, empty_cov.stdout + empty_cov.stderr)
@@ -6595,6 +6641,176 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
         self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
+
+    def test_audit_cli_exemption_visibility_and_spoofed_builtin_tool(self) -> None:
+        # Round 6 Item 2:
+        # (a) A non-TS command claiming tool="record.ts" without referencing record.ts must NOT get the built-in exemption.
+        # (b) --allow-no-coverage-tool must be visibly reported in AUDIT PASS text, --handback text, and --json
+        #     with the recorder tool, applied sweeps, and reviewer-authorized CLI flag attribution.
+        contract_obj = {
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [{'name': 's1', 'target': 'demo.s1', 'why': 'Adds one'}],
+        }
+        fake_drv = self.root / 'fake_custom_drv.py'
+        fake_drv.write_text(textwrap.dedent('''
+            import hashlib, json, os, sys
+            from pathlib import Path
+            tool_name, c_path, i_path, o_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+            isolated = len(sys.argv) > 5 and sys.argv[5] == '--isolated'
+            contract = json.loads(Path(c_path).read_text(encoding='utf-8'))
+            c_sha = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()
+            in_bytes = Path(i_path).read_bytes()
+            in_sha = hashlib.sha256(in_bytes).hexdigest()
+            stamp_p = Path(c_path + '.verified.json')
+            stamp_sha = hashlib.sha256(stamp_p.read_bytes()).hexdigest() if stamp_p.is_file() else None
+            perturb = os.environ.get('CHECKPOINTS_PERTURB', '').strip()
+            lines = []
+            for raw in in_bytes.decode('utf-8').splitlines():
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                val = row['x'] + 1
+                if perturb == 's1':
+                    val += 1
+                cp = {'error': None, 'name': 's1', 'value': val}
+                if isolated:
+                    cp['isolated'] = False
+                    cp['isolated_reason'] = 'no earlier checkpoint'
+                lines.append(json.dumps({'checkpoints': [cp], 'id': row['id']}, sort_keys=True, separators=(',', ':')))
+            out_bytes = ('\\n'.join(lines) + '\\n').encode('utf-8')
+            Path(o_path).write_bytes(out_bytes)
+            meta = {
+                'contract_sha': c_sha,
+                'inputs_sha': in_sha,
+                'output_sha': hashlib.sha256(out_bytes).hexdigest(),
+                'records': len(lines),
+                'tool': tool_name,
+                'verify_stamp_sha': stamp_sha,
+            }
+            if isolated:
+                meta['isolated'] = True
+                meta['isolated_from_sha'] = hashlib.sha256(Path(o_path).with_name('old.jsonl').read_bytes()).hexdigest()
+                meta['not_isolated'] = [{'name': 's1', 'reason': 'no earlier checkpoint'}]
+            else:
+                meta['entry_check'] = {'checked': len(lines), 'disagreements': []}
+            if perturb:
+                meta['perturb_mode'] = 'live'
+            Path(o_path + '.meta.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\\n', encoding='utf-8')
+        '''), encoding='utf-8')
+
+        def build_sweep(sweep_dir: Path, tool_name: str, rows: list[dict], *, isolated: bool = False) -> None:
+            sweep_dir.mkdir(parents=True, exist_ok=True)
+            c_p = sweep_dir / 'checkpoints.json'
+            c_p.write_text(json.dumps(contract_obj), encoding='utf-8')
+            i_p = self.write_jsonl(str(sweep_dir.relative_to(self.root) / 'inputs.jsonl'), rows)
+            cmd = f'{sys.executable} {fake_drv} {tool_name} {{contract}} {{inputs}} {{out}}'
+            self.assertEqual(self.run_tool('verify.py', str(c_p), str(i_p), '--cmd', cmd).returncode, 0)
+            self.assertEqual(subprocess.run([sys.executable, str(fake_drv), tool_name, str(c_p), str(i_p), str(sweep_dir / 'old.jsonl')], check=True).returncode, 0)
+            new_args = [sys.executable, str(fake_drv), tool_name, str(c_p), str(i_p), str(sweep_dir / 'new.jsonl')]
+            if isolated:
+                new_args.append('--isolated')
+            self.assertEqual(subprocess.run(new_args, check=True).returncode, 0)
+            join_args = [str(sweep_dir / 'old.jsonl'), str(sweep_dir / 'new.jsonl'), '--contract', str(c_p), '--inputs', str(i_p), '-o', str(sweep_dir / 'sweep.jsonl')]
+            if isolated:
+                join_args.append('--split-stages')
+            self.assertEqual(self.run_tool('join.py', *join_args).returncode, 0)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep_dir}/sweep.jsonl.meta.json',
+                                 str(sweep_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (sweep_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self._write_groups_from_fp(json.loads(fp.stdout), sweep_dir / 'groups.json')
+
+        # (a) Spoofed tool="record.ts" from a Python script must FAIL audit.
+        spoof_dir = self.root / 'spoof_ts_run'
+        build_sweep(spoof_dir, 'record.ts', [{'id': 'a1', 'x': 1}])
+        spoof_aud = self.run_tool('audit.py', str(spoof_dir), '--json')
+        self.assertEqual(spoof_aud.returncode, 1, spoof_aud.stdout)
+        spoof_chk = next(c for c in json.loads(spoof_aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(spoof_chk['status'], 'FAIL', spoof_chk)
+
+        # (b) Custom recorder with --allow-no-coverage-tool must pass and be visible in text, --handback, and --json.
+        hb_root = self.root / 'custom_hb'
+        build_sweep(hb_root / 'run', 'record.custom', [{'id': 'r1', 'x': 1}])
+        build_sweep(hb_root / 'isolated', 'record.custom', [{'id': 'r1', 'x': 1}], isolated=True)
+        build_sweep(hb_root / 'directed', 'record.custom', [{'id': 'd1', 'x': 2}])
+        # Without flag -> FAIL
+        self.assertEqual(self.run_tool('audit.py', str(hb_root / 'run')).returncode, 1)
+        # Single-run text + json
+        sr_txt = self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom')
+        self.assertEqual(sr_txt.returncode, 0, sr_txt.stdout + sr_txt.stderr)
+        pass_line = sr_txt.stdout.strip().splitlines()[-1]
+        self.assertIn('AUDIT PASS', pass_line)
+        self.assertIn('record.custom', pass_line)
+        self.assertIn('run', pass_line)
+        self.assertIn('--allow-no-coverage-tool', pass_line)
+        sr_js = self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom', '--json')
+        self.assertEqual(sr_js.returncode, 0, sr_js.stdout)
+        sr_data = json.loads(sr_js.stdout)
+        self.assertEqual(len(sr_data.get('coverage_exemptions', [])), 1, sr_data)
+        self.assertEqual(sr_data['coverage_exemptions'][0]['tool'], 'record.custom')
+        self.assertEqual(sr_data['coverage_exemptions'][0]['sweeps'], ['run'])
+        self.assertIn('--allow-no-coverage-tool', sr_data['coverage_exemptions'][0]['source'])
+        # --handback text + json
+        hb_txt = self.run_tool('audit.py', '--handback', str(hb_root), '--allow-no-coverage-tool', 'record.custom')
+        self.assertEqual(hb_txt.returncode, 0, hb_txt.stdout + hb_txt.stderr)
+        hb_pass = hb_txt.stdout.strip().splitlines()[-1]
+        self.assertIn('AUDIT PASS', hb_pass)
+        self.assertIn('record.custom', hb_pass)
+        for sw in ('run', 'isolated', 'directed'):
+            self.assertIn(sw, hb_pass)
+        self.assertIn('--allow-no-coverage-tool', hb_pass)
+        hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--allow-no-coverage-tool', 'record.custom', '--json')
+        self.assertEqual(hb_js.returncode, 0, hb_js.stdout)
+        hb_data = json.loads(hb_js.stdout)
+        self.assertEqual(len(hb_data.get('coverage_exemptions', [])), 1, hb_data)
+        self.assertEqual(hb_data['coverage_exemptions'][0]['tool'], 'record.custom')
+        self.assertEqual(hb_data['coverage_exemptions'][0]['sweeps'], ['run', 'isolated', 'directed'])
+        self.assertIn('--allow-no-coverage-tool', hb_data['coverage_exemptions'][0]['source'])
+
+    def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
+        # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
+        # dirA/capture.jsonl, NOT outer/capture.jsonl; stale row in dirA/capture.jsonl must be truncated.
+        node = pinned_node()
+        dir_a = self.root / 'dirA'
+        real_dir = dir_a / 'real_dir'
+        real_dir.mkdir(parents=True)
+        outer = self.root / 'outer'
+        outer.mkdir()
+        (outer / 'link').symlink_to(real_dir)
+        stale_target = dir_a / 'capture.jsonl'
+        stale_target.write_text('{"checkpoints":[],"id":"stale"}\n', encoding='utf-8')
+        drv = self.root / 'sym_drv.ts'
+        drv.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            setOutput("outer/capture.jsonl");
+            begin("a"); checkpoint("s", 1); end();
+            begin("b"); checkpoint("s", 2); end("outer/link/../capture.jsonl");
+        '''), encoding='utf-8')
+        proc = subprocess.run([node, str(drv)], cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        outer_ids = [json.loads(l)['id'] for l in (outer / 'capture.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()]
+        dir_a_ids = [json.loads(l)['id'] for l in stale_target.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(outer_ids, ['a'])
+        self.assertEqual(dir_a_ids, ['b'])
+
+    def test_join_split_stages_skips_absent_stages_and_warns(self) -> None:
+        # Round 6 Item 5: absent later stage on one side must NOT be emitted as null (10 vs null or false-match null vs null).
+        c_sha = 'c' * 64
+        old_p = self.write_jsonl('iso_abs_old.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None}, {'name': 'totals', 'value': 10, 'error': None}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': 2, 'error': None}, {'name': 'totals', 'value': None, 'error': None}]},
+        ], contract_sha=c_sha)
+        new_p = self.write_jsonl('iso_abs_new.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: a'}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: b'}]},
+        ], contract_sha=c_sha)
+        out_p = self.root / 'iso_abs_sweep.jsonl'
+        proc = self.run_tool('join.py', str(old_p), str(new_p), '--split-stages', '-o', str(out_p))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-002@parse'])
+        self.assertIn('t-001@totals', proc.stderr)
+        self.assertIn('t-002@totals', proc.stderr)
+        self.assertIn('uncompared', proc.stderr.lower())
 
 if __name__ == '__main__':
     unittest.main()

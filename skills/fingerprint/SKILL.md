@@ -132,7 +132,7 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 
 ### The hand-back
 
-Take every number and every "matches" claim from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
+Take every number and every "matches" claim from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Include both the items below and the [checkpoints hand-back checklist](../checkpoints/SKILL.md#hand-back-checklist-items-audit-pass-does-not-check) (shipped-tool counts, non-Python old-side coverage, recorded-only stages, and directed rule-to-case list) alongside the groups:
 
 - **Masking & isolated sweep:** for each group, name the later groups it can hide, with a count per pair from the isolated sweep (of the inputs that first fail on A, how many also fail on B), and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated, and any input whose old value couldn't reach the new side exactly, such as a number the new language rounds when it parses; leave those out of isolated counts). Say which inputs never reach the later stages (the old code rejects them first), so the later stages' clean results only cover the rest.
 - **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json` (for Python old sides) or from the old language's coverage tool (for non-Python old sides; see [checkpoints](../checkpoints/SKILL.md)).
