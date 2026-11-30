@@ -20,6 +20,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -120,58 +121,82 @@ def _is_valid_coverage(cov: Any) -> bool:
     return isinstance(cov.get('uncovered'), list)
 
 
+_JS_RUNNERS = frozenset({'node', 'bun', 'deno', 'tsx', 'ts-node'})
+_TS_SUFFIXES = frozenset({'.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'})
+_IMPORTS_RECORD_TS = re.compile(
+    r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](?:[^"']*/)?record(?:\.ts|\.js)?["']""")
+_BINARY_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xce',
+                  b'\xca\xfe\xba\xbe', b'\x7fELF')
+
+
+def _program_and_script(tokens: list[str], runners: frozenset[str]) -> tuple[str | None, str | None]:
+    """The program a command runs and, when that program is an interpreter in `runners`, its script argument.
+    Leading VAR=value assignments and `env` are skipped; flags before the script are skipped."""
+    i = 0
+    while i < len(tokens) and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tokens[i]) or Path(tokens[i]).name == 'env'):
+        i += 1
+    if i >= len(tokens):
+        return None, None
+    prog = tokens[i]
+    if Path(prog).name not in runners:
+        return prog, None
+    for tok in tokens[i + 1:]:
+        if tok.startswith('-') or tok == 'run':
+            continue
+        return prog, tok
+    return prog, None
+
+
 def _cmd_matches_builtin_tool(tool: str, cmd_str: str | None, cmd_cwd: str | None) -> bool:
-    """Verify that a stamped --cmd claiming a built-in non-Python recorder actually references it."""
+    """Whether the stamped --cmd runs the built-in recorder it claims: the program it starts (or the script its
+    interpreter runs) must be that recorder or a harness that imports it. A file merely named elsewhere in the
+    command does not count. This is a check against a mislabeled sidecar, not proof of what the harness does;
+    a reviewer still reads the stamped command."""
     if not isinstance(cmd_str, str) or not cmd_str.strip():
         return False
     try:
         tokens = shlex.split(cmd_str)
     except ValueError:
-        tokens = cmd_str.split()
+        return False
     base_dir = Path(cmd_cwd) if isinstance(cmd_cwd, str) and Path(cmd_cwd).is_dir() else Path.cwd()
 
-    def _resolve(tok: str) -> Path:
+    def _file(tok: str | None) -> Path | None:
+        if not tok:
+            return None
         p = Path(tok)
-        return p if p.is_absolute() else (base_dir / p)
+        p = p if p.is_absolute() else base_dir / p
+        return p if p.is_file() else None
+
+    def _text(p: Path) -> str:
+        try:
+            return p.read_text(encoding='utf-8', errors='ignore')
+        except OSError:
+            return ''
 
     if tool == 'record.ts':
-        for tok in tokens:
-            p = _resolve(tok)
-            if not p.is_file():
-                continue
-            if p.name == 'record.ts':
-                return True
-            if p.suffix.lower() in {'.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'}:
-                try:
-                    if 'record.ts' in p.read_text(encoding='utf-8', errors='ignore'):
-                        return True
-                except OSError:
-                    pass
-        return False
+        prog, script = _program_and_script(tokens, _JS_RUNNERS)
+        target = _file(script if script is not None else prog)
+        if target is None:
+            return False
+        if target.name == 'record.ts':
+            return True
+        return target.suffix.lower() in _TS_SUFFIXES and bool(_IMPORTS_RECORD_TS.search(_text(target)))
 
     if tool == 'record.swift':
-        binary_magics = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xce', b'\xca\xfe\xba\xbe', b'\x7fELF')
-        for tok in tokens:
-            p = _resolve(tok)
-            if not p.is_file():
-                continue
-            if p.name == 'record.swift':
-                return True
-            if p.suffix.lower() == '.swift':
-                try:
-                    text = p.read_text(encoding='utf-8', errors='ignore')
-                    if 'CheckpointRecorder' in text or 'record.swift' in text:
-                        return True
-                except OSError:
-                    pass
-            else:
-                try:
-                    data = p.read_bytes()
-                    if data[:4] in binary_magics and b'CheckpointRecorder' in data and (b'libswiftCore' in data or b'record.swift' in data):
-                        return True
-                except OSError:
-                    pass
-        return False
+        prog, script = _program_and_script(tokens, frozenset({'swift'}))
+        if script is not None:
+            target = _file(script)
+            return target is not None and target.suffix == '.swift' and (
+                target.name == 'record.swift' or 'CheckpointRecorder' in _text(target))
+        target = _file(prog)
+        if target is None:
+            return False
+        try:
+            data = target.read_bytes()
+        except OSError:
+            return False
+        return data[:4] in _BINARY_MAGICS and b'CheckpointRecorder' in data and (
+            b'libswiftCore' in data or b'record.swift' in data)
 
     return False
 
