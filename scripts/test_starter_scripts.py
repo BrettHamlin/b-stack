@@ -5137,8 +5137,11 @@ class CheckpointsTests(unittest.TestCase):
         bad_cmd = f'{sys.executable} {broken} {pinned_node()} {CHECKPOINTS / "conformance" / "driver_ts.ts"} {{contract}} {{inputs}} {{out}}'
         bad_proc = subprocess.run([sys.executable, str(runner), '--cmd', bad_cmd], capture_output=True, text=True)
         self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout + bad_proc.stderr)
-        self.assertIn('FAIL cmd-0:', bad_proc.stdout)
-        self.assertIn('perturb ', bad_proc.stdout)
+        fixtures = json.loads((CHECKPOINTS / 'conformance' / 'fixtures.json').read_text(encoding='utf-8'))
+        self.assertIn(f'FAIL cmd-0: {len(fixtures["perturb_cases"])} error(s)', bad_proc.stdout)
+        for pcase in fixtures['perturb_cases']:
+            expected_diag = f'cmd-0: perturb {pcase["spec"]!r} ({pcase["description"]}) mismatch:'
+            self.assertIn(expected_diag, bad_proc.stdout)
 
     def test_checkpoints_conformance_kotlin(self) -> None:
         runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
@@ -6138,6 +6141,34 @@ class CheckpointsTests(unittest.TestCase):
         ids_fresh = [json.loads(l)['id'] for l in (sub / 'out1.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertEqual(ids_fresh, ['r-fresh'])
 
+        # 4. Symlinked parent directory: writing via real dir then symlink dir must append, not overwrite
+        link_sub = self.root / 'link_sub'
+        link_sub.symlink_to(sub, target_is_directory=True)
+        _, sym_jar = self._compile_kotlin_harness('kotlin_symlink_key', '''
+            fun main(args: Array<String>) {
+                val rec = CheckpointRecorder.shared
+                rec.setContract(args[0])
+                rec.setInputs(args[1])
+                rec.setOutput(args[2])
+                rec.begin("s-1")
+                rec.checkpoint("s", 1)
+                rec.confirmEntry(true)
+                rec.end(args[2])
+                rec.begin("s-2")
+                rec.checkpoint("s", 2)
+                rec.confirmEntry(true)
+                rec.end(args[3])
+                rec.finish()
+            }
+        ''')
+        sym_p = subprocess.run(
+            [java_bin, '-jar', str(sym_jar), str(contract), str(inp), 'sub/sym_out.jsonl', 'link_sub/sym_out.jsonl'],
+            cwd=str(self.root), capture_output=True, text=True,
+        )
+        self.assertEqual(sym_p.returncode, 0, sym_p.stdout + sym_p.stderr)
+        sym_ids = [json.loads(l)['id'] for l in (sub / 'sym_out.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(sym_ids, ['s-1', 's-2'])
+
     def test_audit_requires_coverage_on_path_verify_even_when_tool_edited(self) -> None:
         # R1 regression: a Python --path capture without coverage must fail audit even if its
         # sidecar's "tool" field is removed or changed to "record.ts".
@@ -6720,7 +6751,66 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(chk['status'], 'FAIL', chk)
         self.assertIn('coverage', chk['detail'])
 
-        # (ii) Wrapper --cmd relabels sidecar tool to "record.ts" while submitted old.jsonl.meta.json has "capture_py" without coverage
+        # (ii) capture_py via --cmd with fabricated 99/99 coverage must ALSO fail against fresh measurement.
+        cmd_fab_dir = self.root / 'cb_cmd_fabricated'
+        shutil.copytree(run_dir, cmd_fab_dir)
+        py_cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {pkg} --unverified -o {{out}}'
+        self.assertEqual(self.run_tool('verify.py', str(cmd_fab_dir / 'checkpoints.json'), str(cmd_fab_dir / 'inputs.jsonl'), '--cmd', py_cmd).returncode, 0)
+        # Recapture with valid stamp provenance so stamp hashes are fresh, then fabricate coverage.
+        self.assertEqual(self.run_tool('capture_py.py', str(cmd_fab_dir / 'checkpoints.json'), str(cmd_fab_dir / 'inputs.jsonl'), '--path', str(pkg), '-o', str(cmd_fab_dir / 'old.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(cmd_fab_dir / 'checkpoints.json'), str(cmd_fab_dir / 'inputs.jsonl'), '--path', str(pkg), '-o', str(cmd_fab_dir / 'new.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(cmd_fab_dir / 'old.jsonl'), str(cmd_fab_dir / 'new.jsonl'),
+                                       '--contract', str(cmd_fab_dir / 'checkpoints.json'), '--inputs', str(cmd_fab_dir / 'inputs.jsonl'),
+                                       '-o', str(cmd_fab_dir / 'sweep.jsonl')).returncode, 0)
+        cfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{cmd_fab_dir}/sweep.jsonl.meta.json',
+                              str(cmd_fab_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (cmd_fab_dir / 'fingerprint.json').write_text(cfp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(cfp.stdout), cmd_fab_dir / 'groups.json')
+        # Honest capture_py --cmd baseline passes
+        self.assertEqual(self.run_tool('audit.py', str(cmd_fab_dir)).returncode, 0)
+        # Now fabricate 99/99 coverage on capture_py --cmd -> must FAIL
+        cmp = cmd_fab_dir / 'old.jsonl.meta.json'
+        cm = json.loads(cmp.read_text(encoding='utf-8'))
+        cm['coverage'] = {'lines_hit': 99, 'lines_total': 99, 'branches_hit': 99, 'branches_total': 99, 'uncovered': []}
+        cmp.write_text(json.dumps(cm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        cfab_aud = self.run_tool('audit.py', str(cmd_fab_dir), '--json')
+        self.assertEqual(cfab_aud.returncode, 1, cfab_aud.stdout)
+        cfab_chk = next(c for c in json.loads(cfab_aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(cfab_chk['status'], 'FAIL', cfab_chk)
+        self.assertIn('fresh measurement', cfab_chk['detail'])
+        self.assertIn('reproducible', cfab_chk['detail'])
+        self.assertIn('--allow-no-coverage-tool', cfab_chk['detail'])
+
+        # (ii-b) Stamped capture_py --no-coverage --cmd with fabricated 99/99 coverage in old.jsonl.meta.json
+        # must ALSO fail (fresh rerun coverage is required for every non-exempt old capture).
+        nocov_fab_dir = self.root / 'cb_cmd_nocov_fabricated'
+        shutil.copytree(run_dir, nocov_fab_dir)
+        py_nocov_cmd = (
+            f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} '
+            f'--path {pkg} --no-coverage --unverified -o {{out}}'
+        )
+        self.assertEqual(self.run_tool('verify.py', str(nocov_fab_dir / 'checkpoints.json'), str(nocov_fab_dir / 'inputs.jsonl'), '--cmd', py_nocov_cmd).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(nocov_fab_dir / 'checkpoints.json'), str(nocov_fab_dir / 'inputs.jsonl'), '--path', str(pkg), '--no-coverage', '-o', str(nocov_fab_dir / 'old.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(nocov_fab_dir / 'checkpoints.json'), str(nocov_fab_dir / 'inputs.jsonl'), '--path', str(pkg), '-o', str(nocov_fab_dir / 'new.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(nocov_fab_dir / 'old.jsonl'), str(nocov_fab_dir / 'new.jsonl'),
+                                       '--contract', str(nocov_fab_dir / 'checkpoints.json'), '--inputs', str(nocov_fab_dir / 'inputs.jsonl'),
+                                       '-o', str(nocov_fab_dir / 'sweep.jsonl')).returncode, 0)
+        nfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{nocov_fab_dir}/sweep.jsonl.meta.json',
+                              str(nocov_fab_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (nocov_fab_dir / 'fingerprint.json').write_text(nfp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(nfp.stdout), nocov_fab_dir / 'groups.json')
+        ncmp = nocov_fab_dir / 'old.jsonl.meta.json'
+        ncm = json.loads(ncmp.read_text(encoding='utf-8'))
+        ncm['coverage'] = {'lines_hit': 99, 'lines_total': 99, 'branches_hit': 99, 'branches_total': 99, 'uncovered': []}
+        ncmp.write_text(json.dumps(ncm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        nc_aud = self.run_tool('audit.py', str(nocov_fab_dir), '--json')
+        self.assertEqual(nc_aud.returncode, 1, nc_aud.stdout)
+        nc_chk = next(c for c in json.loads(nc_aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(nc_chk['status'], 'FAIL', nc_chk)
+        self.assertIn('fresh coverage', nc_chk['detail'])
+
+        # (iii) Wrapper --cmd relabels sidecar tool to "record.ts" while submitted old.jsonl.meta.json
+        # has valid provenance + honest coverage + tool="capture_py": must fail specifically on recorder identity!
         relabel_dir = self.root / 'cb_relabel'
         shutil.copytree(run_dir, relabel_dir)
         wrapper = self.root / 'relabel_wrap.py'
@@ -6728,7 +6818,7 @@ class CheckpointsTests(unittest.TestCase):
             import json, subprocess, sys
             from pathlib import Path
             rc = subprocess.run([sys.executable, {str(CHECKPOINTS / "capture_py.py")!r}, sys.argv[1], sys.argv[2],
-                                 "--path", {str(pkg)!r}, "--no-coverage", "--unverified", "-o", sys.argv[3]]).returncode
+                                 "--path", {str(pkg)!r}, "--unverified", "-o", sys.argv[3]]).returncode
             mp = Path(sys.argv[3] + ".meta.json")
             m = json.loads(mp.read_text(encoding="utf-8"))
             m["tool"] = "record.ts"
@@ -6737,13 +6827,59 @@ class CheckpointsTests(unittest.TestCase):
         '''), encoding='utf-8')
         w_cmd = f'{sys.executable} {wrapper} {{contract}} {{inputs}} {{out}}'
         self.assertEqual(self.run_tool('verify.py', str(relabel_dir / 'checkpoints.json'), str(relabel_dir / 'inputs.jsonl'), '--cmd', w_cmd).returncode, 0)
-        # Drop coverage from submitted capture (still says tool="capture_py")
-        rmp = relabel_dir / 'old.jsonl.meta.json'
-        rm = json.loads(rmp.read_text(encoding='utf-8'))
-        rm.pop('coverage', None)
-        rmp.write_text(json.dumps(rm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        # Recapture with current stamp so verify_stamp_sha is valid and coverage is honest
+        self.assertEqual(self.run_tool('capture_py.py', str(relabel_dir / 'checkpoints.json'), str(relabel_dir / 'inputs.jsonl'), '--path', str(pkg), '-o', str(relabel_dir / 'old.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(relabel_dir / 'checkpoints.json'), str(relabel_dir / 'inputs.jsonl'), '--path', str(pkg), '-o', str(relabel_dir / 'new.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(relabel_dir / 'old.jsonl'), str(relabel_dir / 'new.jsonl'),
+                                       '--contract', str(relabel_dir / 'checkpoints.json'), '--inputs', str(relabel_dir / 'inputs.jsonl'),
+                                       '-o', str(relabel_dir / 'sweep.jsonl')).returncode, 0)
+        rfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{relabel_dir}/sweep.jsonl.meta.json',
+                              str(relabel_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (relabel_dir / 'fingerprint.json').write_text(rfp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(rfp.stdout), relabel_dir / 'groups.json')
         rel_aud = self.run_tool('audit.py', str(relabel_dir), '--json')
         self.assertEqual(rel_aud.returncode, 1, rel_aud.stdout)
+        rel_chk = next(c for c in json.loads(rel_aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(rel_chk['status'], 'FAIL', rel_chk)
+        self.assertIn('does not match verify.py --cmd rerun tool', rel_chk['detail'])
+
+        # (iv) Passing non-Python control (record.ts) passes audit AND emits old_coverage: NOTE.
+        node = pinned_node()
+        ts_dir = self.root / 'cb_ts_control'
+        ts_dir.mkdir()
+        ts_inp = self.write_jsonl('cb_ts_control/inputs.jsonl', [{'id': 'c1', 'x': 1}])
+        ts_c = ts_dir / 'checkpoints.json'
+        ts_c.write_text((run_dir / 'checkpoints.json').read_text(encoding='utf-8'), encoding='utf-8')
+        ts_drv = self.root / 'cb_ts_drv.ts'
+        ts_drv.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!); setInputs(iPath!); setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              checkpoint("s1", row.x > 5 ? row.x + 1 : row.x + 2);
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        t_cmd = f'{node} {ts_drv} {{contract}} {{inputs}} {{out}}'
+        self.assertEqual(self.run_tool('verify.py', str(ts_c), str(ts_inp), '--cmd', t_cmd).returncode, 0)
+        self.assertEqual(subprocess.run([node, str(ts_drv), str(ts_c), str(ts_inp), str(ts_dir / 'old.jsonl')], capture_output=True, text=True).returncode, 0)
+        self.assertEqual(subprocess.run([node, str(ts_drv), str(ts_c), str(ts_inp), str(ts_dir / 'new.jsonl')], capture_output=True, text=True).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(ts_dir / 'old.jsonl'), str(ts_dir / 'new.jsonl'),
+                                       '--contract', str(ts_c), '--inputs', str(ts_inp), '-o', str(ts_dir / 'sweep.jsonl')).returncode, 0)
+        tfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{ts_dir}/sweep.jsonl.meta.json',
+                              str(ts_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (ts_dir / 'fingerprint.json').write_text(tfp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(tfp.stdout), ts_dir / 'groups.json')
+        ts_aud = self.run_tool('audit.py', str(ts_dir), '--json')
+        self.assertEqual(ts_aud.returncode, 0, ts_aud.stdout)
+        cov_notes = [c for c in json.loads(ts_aud.stdout)['checks'] if c['name'] == 'old_coverage']
+        self.assertEqual(len(cov_notes), 1, ts_aud.stdout)
+        self.assertEqual(cov_notes[0]['status'], 'NOTE')
 
     def test_swift_enum_error_text_and_undeclared_view_load_guard(self) -> None:
         # Blockers 5 & 7:
@@ -6866,6 +7002,264 @@ class CheckpointsTests(unittest.TestCase):
         # TS and Swift examples must produce identical JSONL bytes!
         self.assertEqual(ts_out.read_bytes(), sw_out.read_bytes())
 
+        # Swift example must survive a malformed row (valid id, missing payload key) and still record later good rows.
+        bad_inp = self.write_jsonl('ex_bad_in.jsonl', [
+            {'id': 'bad-1', 'record': {'hours': 40}},
+            {'id': 'good-2', 'record': {'hours': 10, 'rate': 25}},
+        ])
+        sw_bad_out = self.root / 'ex_sw_bad.jsonl'
+        sp_bad = subprocess.run([str(sw_bin), str(contract), str(bad_inp), str(sw_bad_out)], capture_output=True, text=True)
+        self.assertEqual(sp_bad.returncode, 0, sp_bad.stderr)
+        sw_bad_recs = [json.loads(l) for l in sw_bad_out.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in sw_bad_recs], ['bad-1', 'good-2'])
+        self.assertEqual(sw_bad_recs[0]['checkpoints'][0]['name'], '__entry__')
+        self.assertIsNotNone(sw_bad_recs[0]['checkpoints'][0]['error'])
+        self.assertEqual(sw_bad_recs[1]['checkpoints'][-1]['value'], {'pay': 250})
+        sw_bad_meta = json.loads(Path(f'{sw_bad_out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(sw_bad_meta['entry_check'], {'checked': 2, 'disagreements': []})
+
+        # coverage_v8.py --include matching nothing must fail (exit 2), not print 0/0.
+        empty_cov = self.run_tool('coverage_v8.py', str(cov_dir), '--include', str(self.root / 'does_not_exist.ts'))
+        self.assertEqual(empty_cov.returncode, 2, empty_cov.stdout + empty_cov.stderr)
+
+    def test_record_ts_mixed_relative_and_absolute_paths_preserve_all_records(self) -> None:
+        # Item 3: setOutput(relative) + end() + end(absolute) to the same file must preserve ['a', 'b'].
+        node = pinned_node()
+        out_abs = (self.root / 'mixed.jsonl').resolve()
+        drv = self.root / 'mixed.ts'
+        drv.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            setOutput("mixed.jsonl");
+            begin("a"); checkpoint("s", 1); end();
+            begin("b"); checkpoint("s", 2); end({json.dumps(str(out_abs))});
+        '''), encoding='utf-8')
+        proc = subprocess.run([node, str(drv)], cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ids = [json.loads(l)['id'] for l in out_abs.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(ids, ['a', 'b'])
+
+    def test_join_split_stages_keeps_later_isolated_stages_after_early_error(self) -> None:
+        # Blocker 8: in an isolated sweep, if new errors on stage 1 (parse) and still records
+        # stage 2 (totals, fed from old.jsonl), join.py --split-stages must emit both t-003@parse
+        # and t-003@totals (never silently drop later stages).
+        c_sha = 'a' * 64
+        old_p = self.write_jsonl('iso_err_old.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None}, {'name': 'totals', 'value': 10, 'error': None}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': 2, 'error': None}, {'name': 'totals', 'value': 20, 'error': None}]},
+        ], contract_sha=c_sha)
+        new_p = self.write_jsonl('iso_err_new.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: boom'}, {'name': 'totals', 'value': 10, 'error': None, 'isolated': True}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': 2, 'error': None}, {'name': 'totals', 'value': 99, 'error': None, 'isolated': True}]},
+        ], contract_sha=c_sha)
+        out_p = self.root / 'iso_err_sweep.jsonl'
+        proc = self.run_tool('join.py', str(old_p), str(new_p), '--split-stages', '-o', str(out_p))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
+
+
+    def test_record_ts_end_tracks_resolved_path_without_set_output(self) -> None:
+        # end(relative) then end(absolute) to the same file, with no setOutput: the second must append.
+        node = pinned_node()
+        out_abs = (self.root / 'mixed2.jsonl').resolve()
+        drv = self.root / 'mixed2.ts'
+        drv.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            begin("a"); checkpoint("s", 1); end("mixed2.jsonl");
+            begin("b"); checkpoint("s", 2); end({json.dumps(str(out_abs))});
+        '''), encoding='utf-8')
+        proc = subprocess.run([node, str(drv)], cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ids = [json.loads(l)['id'] for l in out_abs.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(ids, ['a', 'b'])
+
+    def test_join_split_stages_keeps_later_stages_after_old_or_shared_error(self) -> None:
+        # The other two error branches: old errors alone (t-001), and both sides error (t-002).
+        c_sha = 'b' * 64
+        old_p = self.write_jsonl('iso_err2_old.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: x'}, {'name': 'totals', 'value': 10, 'error': None}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: y'}, {'name': 'totals', 'value': 20, 'error': None}]},
+        ], contract_sha=c_sha)
+        new_p = self.write_jsonl('iso_err2_new.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None}, {'name': 'totals', 'value': 10, 'error': None, 'isolated': True}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: y'}, {'name': 'totals', 'value': 21, 'error': None, 'isolated': True}]},
+        ], contract_sha=c_sha)
+        out_p = self.root / 'iso_err2_sweep.jsonl'
+        proc = self.run_tool('join.py', str(old_p), str(new_p), '--split-stages', '-o', str(out_p))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
+
+    def test_audit_cli_exemption_visibility_and_spoofed_builtin_tool(self) -> None:
+        # Round 6 Item 2:
+        # (a) A non-TS command claiming tool="record.ts" without referencing record.ts must NOT get the built-in exemption.
+        # (b) --allow-no-coverage-tool must be visibly reported in AUDIT PASS text, --handback text, and --json
+        #     with the recorder tool, applied sweeps, and reviewer-authorized CLI flag attribution.
+        contract_obj = {
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [{'name': 's1', 'target': 'demo.s1', 'why': 'Adds one'}],
+        }
+        fake_drv = self.root / 'fake_custom_drv.py'
+        fake_drv.write_text(textwrap.dedent('''
+            import hashlib, json, os, sys
+            from pathlib import Path
+            tool_name, c_path, i_path, o_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+            isolated = len(sys.argv) > 5 and sys.argv[5] == '--isolated'
+            contract = json.loads(Path(c_path).read_text(encoding='utf-8'))
+            c_sha = hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()
+            in_bytes = Path(i_path).read_bytes()
+            in_sha = hashlib.sha256(in_bytes).hexdigest()
+            stamp_p = Path(c_path + '.verified.json')
+            stamp_sha = hashlib.sha256(stamp_p.read_bytes()).hexdigest() if stamp_p.is_file() else None
+            perturb = os.environ.get('CHECKPOINTS_PERTURB', '').strip()
+            lines = []
+            for raw in in_bytes.decode('utf-8').splitlines():
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                val = row['x'] + 1
+                if perturb == 's1':
+                    val += 1
+                cp = {'error': None, 'name': 's1', 'value': val}
+                if isolated:
+                    cp['isolated'] = False
+                    cp['isolated_reason'] = 'no earlier checkpoint'
+                lines.append(json.dumps({'checkpoints': [cp], 'id': row['id']}, sort_keys=True, separators=(',', ':')))
+            out_bytes = ('\\n'.join(lines) + '\\n').encode('utf-8')
+            Path(o_path).write_bytes(out_bytes)
+            meta = {
+                'contract_sha': c_sha,
+                'inputs_sha': in_sha,
+                'output_sha': hashlib.sha256(out_bytes).hexdigest(),
+                'records': len(lines),
+                'tool': tool_name,
+                'verify_stamp_sha': stamp_sha,
+            }
+            if isolated:
+                meta['isolated'] = True
+                meta['isolated_from_sha'] = hashlib.sha256(Path(o_path).with_name('old.jsonl').read_bytes()).hexdigest()
+                meta['not_isolated'] = [{'name': 's1', 'reason': 'no earlier checkpoint'}]
+            else:
+                meta['entry_check'] = {'checked': len(lines), 'disagreements': []}
+            if perturb:
+                meta['perturb_mode'] = 'live'
+            Path(o_path + '.meta.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\\n', encoding='utf-8')
+        '''), encoding='utf-8')
+
+        def build_sweep(sweep_dir: Path, tool_name: str, rows: list[dict], *, isolated: bool = False) -> None:
+            sweep_dir.mkdir(parents=True, exist_ok=True)
+            c_p = sweep_dir / 'checkpoints.json'
+            c_p.write_text(json.dumps(contract_obj), encoding='utf-8')
+            i_p = self.write_jsonl(str(sweep_dir.relative_to(self.root) / 'inputs.jsonl'), rows)
+            cmd = f'{sys.executable} {fake_drv} {tool_name} {{contract}} {{inputs}} {{out}}'
+            self.assertEqual(self.run_tool('verify.py', str(c_p), str(i_p), '--cmd', cmd).returncode, 0)
+            self.assertEqual(subprocess.run([sys.executable, str(fake_drv), tool_name, str(c_p), str(i_p), str(sweep_dir / 'old.jsonl')], check=True).returncode, 0)
+            new_args = [sys.executable, str(fake_drv), tool_name, str(c_p), str(i_p), str(sweep_dir / 'new.jsonl')]
+            if isolated:
+                new_args.append('--isolated')
+            self.assertEqual(subprocess.run(new_args, check=True).returncode, 0)
+            join_args = [str(sweep_dir / 'old.jsonl'), str(sweep_dir / 'new.jsonl'), '--contract', str(c_p), '--inputs', str(i_p), '-o', str(sweep_dir / 'sweep.jsonl')]
+            if isolated:
+                join_args.append('--split-stages')
+            self.assertEqual(self.run_tool('join.py', *join_args).returncode, 0)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep_dir}/sweep.jsonl.meta.json',
+                                 str(sweep_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (sweep_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self._write_groups_from_fp(json.loads(fp.stdout), sweep_dir / 'groups.json')
+
+        # (a) Spoofed tool="record.ts" from a Python script must FAIL audit.
+        spoof_dir = self.root / 'spoof_ts_run'
+        build_sweep(spoof_dir, 'record.ts', [{'id': 'a1', 'x': 1}])
+        spoof_aud = self.run_tool('audit.py', str(spoof_dir), '--json')
+        self.assertEqual(spoof_aud.returncode, 1, spoof_aud.stdout)
+        spoof_chk = next(c for c in json.loads(spoof_aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(spoof_chk['status'], 'FAIL', spoof_chk)
+
+        # (b) Custom recorder with --allow-no-coverage-tool must pass and be visible in text, --handback, and --json.
+        hb_root = self.root / 'custom_hb'
+        build_sweep(hb_root / 'run', 'record.custom', [{'id': 'r1', 'x': 1}])
+        build_sweep(hb_root / 'isolated', 'record.custom', [{'id': 'r1', 'x': 1}], isolated=True)
+        build_sweep(hb_root / 'directed', 'record.custom', [{'id': 'd1', 'x': 2}])
+        # Without flag -> FAIL
+        self.assertEqual(self.run_tool('audit.py', str(hb_root / 'run')).returncode, 1)
+        # Single-run text + json
+        sr_txt = self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom')
+        self.assertEqual(sr_txt.returncode, 0, sr_txt.stdout + sr_txt.stderr)
+        pass_line = sr_txt.stdout.strip().splitlines()[-1]
+        self.assertIn('AUDIT PASS', pass_line)
+        self.assertIn('record.custom', pass_line)
+        self.assertIn('run', pass_line)
+        self.assertIn('--allow-no-coverage-tool', pass_line)
+        sr_js = self.run_tool('audit.py', str(hb_root / 'run'), '--allow-no-coverage-tool', 'record.custom', '--json')
+        self.assertEqual(sr_js.returncode, 0, sr_js.stdout)
+        sr_data = json.loads(sr_js.stdout)
+        self.assertEqual(len(sr_data.get('coverage_exemptions', [])), 1, sr_data)
+        self.assertEqual(sr_data['coverage_exemptions'][0]['tool'], 'record.custom')
+        self.assertEqual(sr_data['coverage_exemptions'][0]['sweeps'], ['run'])
+        self.assertIn('--allow-no-coverage-tool', sr_data['coverage_exemptions'][0]['source'])
+        # --handback text + json
+        hb_txt = self.run_tool('audit.py', '--handback', str(hb_root), '--allow-no-coverage-tool', 'record.custom')
+        self.assertEqual(hb_txt.returncode, 0, hb_txt.stdout + hb_txt.stderr)
+        hb_pass = hb_txt.stdout.strip().splitlines()[-1]
+        self.assertIn('AUDIT PASS', hb_pass)
+        self.assertIn('record.custom', hb_pass)
+        for sw in ('run', 'isolated', 'directed'):
+            self.assertIn(sw, hb_pass)
+        self.assertIn('--allow-no-coverage-tool', hb_pass)
+        hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--allow-no-coverage-tool', 'record.custom', '--json')
+        self.assertEqual(hb_js.returncode, 0, hb_js.stdout)
+        hb_data = json.loads(hb_js.stdout)
+        self.assertEqual(len(hb_data.get('coverage_exemptions', [])), 1, hb_data)
+        self.assertEqual(hb_data['coverage_exemptions'][0]['tool'], 'record.custom')
+        self.assertEqual(hb_data['coverage_exemptions'][0]['sweeps'], ['run', 'isolated', 'directed'])
+        self.assertIn('--allow-no-coverage-tool', hb_data['coverage_exemptions'][0]['source'])
+
+    def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
+        # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
+        # dirA/capture.jsonl, NOT outer/capture.jsonl; stale row in dirA/capture.jsonl must be truncated.
+        node = pinned_node()
+        dir_a = self.root / 'dirA'
+        real_dir = dir_a / 'real_dir'
+        real_dir.mkdir(parents=True)
+        outer = self.root / 'outer'
+        outer.mkdir()
+        (outer / 'link').symlink_to(real_dir)
+        stale_target = dir_a / 'capture.jsonl'
+        stale_target.write_text('{"checkpoints":[],"id":"stale"}\n', encoding='utf-8')
+        drv = self.root / 'sym_drv.ts'
+        drv.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            setOutput("outer/capture.jsonl");
+            begin("a"); checkpoint("s", 1); end();
+            begin("b"); checkpoint("s", 2); end("outer/link/../capture.jsonl");
+        '''), encoding='utf-8')
+        proc = subprocess.run([node, str(drv)], cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        outer_ids = [json.loads(l)['id'] for l in (outer / 'capture.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()]
+        dir_a_ids = [json.loads(l)['id'] for l in stale_target.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(outer_ids, ['a'])
+        self.assertEqual(dir_a_ids, ['b'])
+
+    def test_join_split_stages_skips_absent_stages_and_warns(self) -> None:
+        # Round 6 Item 5: absent later stage on one side must NOT be emitted as null (10 vs null or false-match null vs null).
+        c_sha = 'c' * 64
+        old_p = self.write_jsonl('iso_abs_old.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None}, {'name': 'totals', 'value': 10, 'error': None}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': 2, 'error': None}, {'name': 'totals', 'value': None, 'error': None}]},
+        ], contract_sha=c_sha)
+        new_p = self.write_jsonl('iso_abs_new.jsonl', [
+            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: a'}]},
+            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: b'}]},
+        ], contract_sha=c_sha)
+        out_p = self.root / 'iso_abs_sweep.jsonl'
+        proc = self.run_tool('join.py', str(old_p), str(new_p), '--split-stages', '-o', str(out_p))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-002@parse'])
+        self.assertIn('t-001@totals', proc.stderr)
+        self.assertIn('t-002@totals', proc.stderr)
+        self.assertIn('uncompared', proc.stderr.lower())
+
     def test_skill_md_kotlin_example(self) -> None:
         node = pinned_node()
         md = (CHECKPOINTS / 'SKILL.md').read_text(encoding='utf-8')
@@ -6968,6 +7362,73 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
         meta2 = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
         self.assertEqual(meta2.get('perturb_mode'), 'recorded')
+
+    def test_audit_rejects_spoofed_record_kt_tool(self) -> None:
+        # A non-Kotlin command whose sidecar claims tool="record.kt" and omits coverage must fail audit.py.
+        run_dir = self.root / 'spoof_kt_run'
+        run_dir.mkdir()
+        inp = self.write_jsonl('spoof_kt_run/inputs.jsonl', [
+            {'id': 'a-1', 'x': 10},
+            {'id': 'a-2', 'x': 20},
+        ])
+        contract = run_dir / 'checkpoints.json'
+        contract.write_text(json.dumps({
+            'entry': 'spoof.run', 'input': 'x',
+            'checkpoints': [{'name': 'calc', 'target': 'spoof.calc', 'why': 'Doubles x'}],
+        }), encoding='utf-8')
+        spoof_py = self.root / 'spoof_kt.py'
+        spoof_py.write_text(textwrap.dedent('''
+            import hashlib, json, os, sys
+            from pathlib import Path
+            c_path, i_path, o_path = sys.argv[1], sys.argv[2], sys.argv[3]
+            c_raw = json.loads(Path(c_path).read_text(encoding="utf-8"))
+            c_sha = hashlib.sha256(json.dumps(c_raw, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            in_sha = hashlib.sha256(Path(i_path).read_bytes()).hexdigest()
+            perturb = os.environ.get("CHECKPOINTS_PERTURB")
+            lines = []
+            for raw in Path(i_path).read_text(encoding="utf-8").splitlines():
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                val = row["x"] * 2
+                if perturb == "calc":
+                    val += 1
+                lines.append(json.dumps({"checkpoints": [{"error": None, "name": "calc", "value": val}], "id": row["id"]},
+                                        sort_keys=True, separators=(",", ":")))
+            out_bytes = ("\\n".join(lines) + "\\n").encode("utf-8")
+            Path(o_path).write_bytes(out_bytes)
+            stamp = Path(f"{c_path}.verified.json")
+            meta = {
+                "contract_sha": c_sha,
+                "entry_check": {"checked": len(lines), "disagreements": []},
+                "inputs_sha": in_sha,
+                "output_sha": hashlib.sha256(out_bytes).hexdigest(),
+                "records": len(lines),
+                "tool": "record.kt",
+                "verify_stamp_sha": hashlib.sha256(stamp.read_bytes()).hexdigest() if stamp.is_file() else None,
+            }
+            if perturb == "calc":
+                meta["perturb_mode"] = "live"
+            Path(f"{o_path}.meta.json").write_text(json.dumps(meta, indent=2) + "\\n", encoding="utf-8")
+        '''), encoding='utf-8')
+        cmd = f'{sys.executable} {spoof_py} {{contract}} {{inputs}} {{out}}'
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inp), '--cmd', cmd).returncode, 0)
+        old_out = run_dir / 'old.jsonl'
+        new_out = run_dir / 'new.jsonl'
+        subprocess.run([sys.executable, str(spoof_py), str(contract), str(inp), str(old_out)], check=True)
+        subprocess.run([sys.executable, str(spoof_py), str(contract), str(inp), str(new_out)], check=True)
+        sweep = run_dir / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract), '--inputs', str(inp), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                            capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(fp.stdout), run_dir / 'groups.json')
+
+        aud = self.run_tool('audit.py', str(run_dir), '--json')
+        self.assertEqual(aud.returncode, 1, aud.stdout + aud.stderr)
+        old_chk = next(c for c in json.loads(aud.stdout)['checks'] if c['name'] == 'old_capture')
+        self.assertEqual(old_chk['status'], 'FAIL')
+        self.assertIn('does not reference record.kt', old_chk['detail'])
 
 
 if __name__ == '__main__':

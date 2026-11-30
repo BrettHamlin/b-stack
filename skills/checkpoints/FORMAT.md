@@ -60,7 +60,7 @@ Rules:
   - `isolated` / `isolated_reason` (isolated sweeps): every stage occurrence actually fed from `old.jsonl` must carry explicit `isolated: true` in the JSONL; both `isolated: false` (with `isolated_reason`) and absent markers count as unisolated in `audit.py`.
   - `view` (optional): `true` when the checkpoint was recorded via a `view` callback (`opts.view` / `view:`), so `loadOldCapture` refuses to feed it as a real value even if `checkpoints.json` omitted `"view"`.
 - **Repeated checkpoint numbering (`name#n`)**: within one input record, if a checkpoint name is recorded once, keep `name`. If it is recorded more than once, number all occurrences in call order as `name#1`, `name#2`, ... (1-based).
-- **Errors**: if a checkpoint raises/throws, record `value: null` and `error: "<Type>: <message>"` with leading/trailing whitespace trimmed from `<message>`, or `"<Type>"` alone when the message is empty. Stop recording further checkpoints for that input. If the entry fails outside any checkpoint, record the error on `"__entry__"`. Errors match across sides only when the error strings are identical, so the new side must emit the **old side's** error type names (whatever language the old side is written in).
+- **Errors**: if a checkpoint raises/throws, record `value: null` and `error: "<Type>: <message>"` with leading/trailing whitespace trimmed from `<message>`, or `"<Type>"` alone when the message is empty. On a normal sweep (`run/` and `directed/`), stop recording further checkpoints for that input; if the entry fails outside any checkpoint, record the error on `"__entry__"`. On an isolated sweep (`isolated/`), a harness may continue recording later stages fed from `old.jsonl` after an earlier new-side error, and `join.py --split-stages` evaluates every stage present on both sides independently (stages absent on one side are skipped and reported as uncompared on stderr, never compared as `null`). Errors match across sides only when the error strings are identical, so the new side must emit the **old side's** error type names (whatever language the old side is written in).
 - **Output file reset**: starting a capture to a file path truncates the file so reruns never append duplicate ids (`join.py` rejects duplicate ids).
 
 ## 3. Serialization rules
@@ -141,7 +141,7 @@ Every capture written to a file path `<out>` must also write `<out>.meta.json` c
 | `isolated_from_sha` | isolated runs (required from **every** recorder) | SHA-256 of the `old.jsonl` file that fed the isolated stages. `audit.py` fails if missing or mismatched. |
 | `not_isolated` | isolated runs (informational) | List of `{"name": <str>, "reason": <str>}` for stages that ran unisolated. `audit.py` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL, never from the sidecar. |
 | `perturb_mode` | when `CHECKPOINTS_PERTURB` matched | `"live"` if every matched occurrence was perturbed live and returned to the caller, else `"recorded"`. Read by `verify.py --cmd` to report and stamp `perturbation` per checkpoint. |
-| `coverage` | required for `--path` verifies (checked against a fresh measurement by `audit.py`) and for `--cmd` verifies unless the recorder is a trusted non-Python recorder (`record.ts`, `record.swift`) confirmed by the rerun | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
+| `coverage` | required for every non-exempt old capture in both `--path` and `--cmd` modes (must match fresh `verify.py` rerun coverage exactly), unless the recorder is a built-in non-Python recorder (`record.ts`, `record.swift`, or `record.kt`, confirmed by the rerun and run by `--cmd`) or a reviewer-authorized `--allow-no-coverage-tool` exemption | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
 
 ## 6. Conformance driver contract (`conformance/check_conformance.py --cmd`)
 
@@ -161,4 +161,15 @@ For each line in `{inputs}`, read `id` and `case`:
 - `"err_msg"`: emit `err` with `OrderError` message `"  bad input  "`.
 - `"err_empty"`: emit `err` with `OrderError` message `""`.
 
-Call `confirmEntry(true)` on non-isolated runs and `end()` after every input, then `finish()`. See `conformance/driver_ts.ts` and `conformance/driver_swift.swift` for reference drivers.
+Call `confirmEntry(true)` on non-isolated runs and `end()` after every input, then `finish()`. See `conformance/driver_ts.ts`, `conformance/driver_swift.swift`, and `conformance/driver_kotlin.kt` for reference drivers.
+
+## 7. Feeding a stage from `old.jsonl`
+
+In an isolated-stage sweep (`isolated/`), a new-side stage may be fed the old capture's previous-stage value (`isolated: true`) only if **all** of the following hold:
+
+- The previous stage's contract entry has no `view` or `ignore`.
+- The contract has no top-level `ignore`.
+- The old occurrence has `error: null` and does not have `view: true`.
+- Its serialized value contains no `"__type__"`, `"<cycle:"`, or `"<max_depth:"` markers (it is plain JSON data).
+
+Otherwise, pass the new side's own previous value and mark the checkpoint `isolated: false` with a non-empty `isolated_reason`.
