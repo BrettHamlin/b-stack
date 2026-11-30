@@ -76,6 +76,12 @@ def _is_plain_json_value(value: Any) -> bool:
     return False
 
 
+def _recorded_through_view_or_ignore(spec_by_name: dict[str, dict[str, Any]], cp: dict[str, Any]) -> bool:
+    """True when a recorded checkpoint value is a view or has ignored paths, so it is not the real value."""
+    spec = spec_by_name.get(str(cp.get('name', '')).split('#')[0], {})
+    return bool(spec.get('view') or spec.get('ignore'))
+
+
 def _replace_input_arg(
     fn: Any,
     capture_spec: str,
@@ -332,9 +338,7 @@ def capture_records(
                         prev_cp = state.old_checkpoints[pos - 1]
                         if prev_cp.get('error'):
                             iso_flag, iso_reason = False, 'previous checkpoint errored'
-                        elif (lambda sp: bool(sp.get('view') or sp.get('ignore')))(
-                            spec_by_name.get(str(prev_cp.get('name', '')).split('#')[0], {})
-                        ):
+                        elif _recorded_through_view_or_ignore(spec_by_name, prev_cp):
                             iso_flag, iso_reason = False, 'previous checkpoint is recorded through a view or ignore, not its real value'
                         elif not _is_plain_json_value(prev_cp.get('value')):
                             iso_flag, iso_reason = False, 'previous value is not plain JSON data'
