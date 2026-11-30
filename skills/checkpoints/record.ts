@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 export interface CheckpointEvent {
   name: string;
@@ -73,10 +74,13 @@ export function setMaxDepth(depth: number): void {
 
 const startedTargets = new Set<string>();
 
-export function setOutput(path: string | null): void {
-  defaultOutputPath = path;
+export function setOutput(outPath: string | null): void {
+  defaultOutputPath = outPath;
   // Start the file empty: end() appends, so rerunning a harness would otherwise duplicate every record.
-  if (path) fs.writeFileSync(path, "", "utf8");
+  if (outPath) {
+    fs.writeFileSync(outPath, "", "utf8");
+    startedTargets.add(path.resolve(outPath));
+  }
   recordCount = 0;
   entryChecked = 0;
   entryDisagreements = [];
@@ -673,11 +677,12 @@ export function end(outputPath?: string): string {
   recordCount += 1;
   if (target) {
     // The first record this process writes to a file replaces it, so a rerun never mixes in an old capture.
-    if (startedTargets.has(target)) {
+    const resolvedTarget = path.resolve(target);
+    if (startedTargets.has(resolvedTarget)) {
       fs.appendFileSync(target, line, "utf8");
     } else {
       fs.writeFileSync(target, line, "utf8");
-      startedTargets.add(target);
+      startedTargets.add(resolvedTarget);
     }
     writeMeta(target);
   } else {

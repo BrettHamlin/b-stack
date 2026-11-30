@@ -117,11 +117,12 @@ def _check_coverage(
     cmd_str: str | None = None,
     rerun_tool: Any = None,
     rerun_coverage: dict[str, Any] | None = None,
+    allow_no_coverage_tools: frozenset[str] = TRUSTED_NO_COVERAGE_TOOLS,
 ) -> tuple[str | None, str, bool]:
     """Return (error_or_None, note_suffix, is_exempt_non_python)."""
     cov = m_data.get('coverage')
+    submitted_tool = m_data.get('tool')
     if is_cmd_verify:
-        submitted_tool = m_data.get('tool')
         if rerun_tool is not None and submitted_tool != rerun_tool:
             return (
                 f'old capture sidecar tool ({submitted_tool!r}) does not match verify.py --cmd rerun tool ({rerun_tool!r})',
@@ -131,13 +132,20 @@ def _check_coverage(
         cmd_lower = (cmd_str or '').lower()
         trusted_non_py = (
             isinstance(rerun_tool, str)
-            and rerun_tool in TRUSTED_NO_COVERAGE_TOOLS
+            and rerun_tool in allow_no_coverage_tools
             and submitted_tool == rerun_tool
             and 'capture_py' not in cmd_lower
         )
         if cov is None and trusted_non_py:
             return None, '', True
     if not isinstance(cov, dict):
+        if is_cmd_verify and submitted_tool != 'capture_py':
+            return (
+                f'old capture sidecar ({submitted_tool!r}) missing "coverage" '
+                '(record coverage in old.jsonl.meta.json, or exempt a trusted custom recorder via --allow-no-coverage-tool)',
+                '',
+                False,
+            )
         return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', '', False
     for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
         if not _is_int(cov.get(field)):
@@ -324,7 +332,8 @@ def audit_run(
     groups_path: Path,
     main_paths: dict[str, Path] | None = None,
     no_recheck: bool = False,
-    _verify_cache: dict[tuple[str, str], tuple[str, str]] | None = None,
+    allow_no_coverage_tools: frozenset[str] = TRUSTED_NO_COVERAGE_TOOLS,
+    _verify_cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
     saw_isolated = False
@@ -405,7 +414,8 @@ def audit_run(
                 is_cmd_verify=is_cmd_verify,
                 cmd_str=(stamp_data or {}).get('cmd'),
                 rerun_tool=rerun_info.get('clean_tool'),
-                rerun_coverage=rerun_info.get('clean_coverage') if not is_cmd_verify else None,
+                rerun_coverage=rerun_info.get('clean_coverage'),
+                allow_no_coverage_tools=allow_no_coverage_tools,
             )
         else:
             cov_err, cov_note, cov_exempt = None, '', False
@@ -442,7 +452,12 @@ def audit_run(
         if main_paths is None:
             add('isolated', 'FAIL', 'isolated-stage sweep: pass --main DIR, the normal sweep of the same inputs, so its entry check is audited')
         else:
-            main_result = audit_run(**main_paths, no_recheck=no_recheck, _verify_cache=verify_cache)
+            main_result = audit_run(
+                **main_paths,
+                no_recheck=no_recheck,
+                allow_no_coverage_tools=allow_no_coverage_tools,
+                _verify_cache=verify_cache,
+            )
             main_new, _ = _read_json(meta_path(main_paths['new_path']))
             new_meta = cap_metas.get('new') or {}
             if not main_result['ok']:
@@ -728,7 +743,12 @@ def _same_input_stages(run_dir: Path) -> set[str]:
     return out
 
 
-def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
+def audit_handback(
+    root: Path,
+    *,
+    no_recheck: bool = False,
+    allow_no_coverage_tools: frozenset[str] = TRUSTED_NO_COVERAGE_TOOLS,
+) -> dict[str, Any]:
     """Audit a complete hand-back work folder containing run/, isolated/, and directed/."""
     checks: list[dict[str, str]] = []
     sub_results: dict[str, Any] = {}
@@ -746,7 +766,12 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
     if not run_dir.is_dir():
         add('run', 'FAIL', f'missing required run folder {run_dir}')
     else:
-        run_res = audit_run(**_dir_paths(run_dir), no_recheck=no_recheck, _verify_cache=verify_cache)
+        run_res = audit_run(
+            **_dir_paths(run_dir),
+            no_recheck=no_recheck,
+            allow_no_coverage_tools=allow_no_coverage_tools,
+            _verify_cache=verify_cache,
+        )
         sub_results['run'] = run_res
         run_old_meta, _ = _read_json(meta_path(run_dir / 'old.jsonl'))
         run_in_sha = run_old_meta.get('inputs_sha') if run_old_meta else None
@@ -763,6 +788,7 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
             **_dir_paths(iso_dir),
             main_paths=_dir_paths(run_dir),
             no_recheck=no_recheck,
+            allow_no_coverage_tools=allow_no_coverage_tools,
             _verify_cache=verify_cache,
         )
         sub_results['isolated'] = iso_res
@@ -787,7 +813,12 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
     if not dir_dir.is_dir():
         add('directed', 'FAIL', f'missing required directed folder {dir_dir}')
     else:
-        dir_res = audit_run(**_dir_paths(dir_dir), no_recheck=no_recheck, _verify_cache=verify_cache)
+        dir_res = audit_run(
+            **_dir_paths(dir_dir),
+            no_recheck=no_recheck,
+            allow_no_coverage_tools=allow_no_coverage_tools,
+            _verify_cache=verify_cache,
+        )
         sub_results['directed'] = dir_res
         dir_old_meta, _ = _read_json(meta_path(dir_dir / 'old.jsonl'))
         dir_in_sha = dir_old_meta.get('inputs_sha') if dir_old_meta else None
@@ -822,11 +853,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--main', metavar='DIR', help='For an isolated-stage sweep: the normal sweep run dir of the same inputs')
     parser.add_argument('--no-recheck', action='store_true', dest='no_recheck',
                         help='Skip rerunning verify.py (marks verify_recheck as FAIL/SKIPPED)')
+    parser.add_argument('--allow-no-coverage-tool', action='append', default=[], metavar='TOOL',
+                        help='Authorize an additional trusted non-Python recorder tool to omit coverage in old.jsonl.meta.json')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of lines')
     args = parser.parse_args(argv)
+    allowed_tools = TRUSTED_NO_COVERAGE_TOOLS | frozenset(t.strip() for t in args.allow_no_coverage_tool if t.strip() and t.strip() != 'capture_py')
 
     if args.handback:
-        result = audit_handback(Path(args.handback), no_recheck=args.no_recheck)
+        result = audit_handback(Path(args.handback), no_recheck=args.no_recheck, allow_no_coverage_tools=allowed_tools)
         if args.as_json:
             print(json.dumps(result, indent=2))
         else:
@@ -866,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         groups_path=groups_p,
         main_paths=None if not args.main else _dir_paths(Path(args.main)),
         no_recheck=args.no_recheck,
+        allow_no_coverage_tools=allowed_tools,
     )
 
     if args.as_json:

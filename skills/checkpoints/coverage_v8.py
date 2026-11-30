@@ -57,6 +57,9 @@ def summarize_v8_coverage(cov_dir: Path, includes: list[Path] | None = None) -> 
                 continue
             by_file.setdefault(path, []).extend(script.get('functions', []))
 
+    if includes and not by_file:
+        raise ValueError(f'--include matched no files in {cov_dir}')
+
     lines_total = 0
     lines_hit = 0
     branches_total = 0
@@ -122,7 +125,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f'coverage_v8.py: directory not found: {cov_path}', file=sys.stderr)
         return 2
     includes = [Path(p).resolve() for p in args.include] if args.include else None
-    summary = summarize_v8_coverage(cov_path, includes)
+    try:
+        summary = summarize_v8_coverage(cov_path, includes)
+    except ValueError as exc:
+        print(f'coverage_v8.py: {exc}', file=sys.stderr)
+        return 2
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 

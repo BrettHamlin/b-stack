@@ -154,6 +154,7 @@ def join_pair(
     new_rec: dict[str, Any],
     *,
     tags: list[str] | None = None,
+    split_stages: bool = False,
 ) -> dict[str, Any]:
     old_cps = old_rec['checkpoints']
     new_cps = new_rec['checkpoints']
@@ -182,7 +183,9 @@ def join_pair(
                     'actual': {'__error__': n_err},
                     'error': n_err,
                 })
-            break
+            if not split_stages:
+                break
+            continue
         if n_err is not None:
             stages.append({
                 'name': name,
@@ -190,7 +193,9 @@ def join_pair(
                 'actual': None,
                 'error': n_err,
             })
-            break
+            if not split_stages:
+                break
+            continue
         if o_err is not None:
             stages.append({
                 'name': name,
@@ -198,7 +203,9 @@ def join_pair(
                 'actual': n.get('value') if n else None,
                 'error': None,
             })
-            break
+            if not split_stages:
+                break
+            continue
 
         stages.append({
             'name': name,
@@ -220,6 +227,7 @@ def join_captures(
     *,
     contract: dict[str, Any] | None = None,
     tags_by_id: dict[str, list[str]] | None = None,
+    split_stages: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     old_map = _validate_capture(old_records, 'old')
     new_map = _validate_capture(new_records, 'new')
@@ -252,6 +260,7 @@ def join_captures(
             old_rec,
             new_rec,
             tags=tags_lookup.get(rec_id, []),
+            split_stages=split_stages,
         ))
 
     if unknown_names:
@@ -419,7 +428,13 @@ def _run_join(argv: list[str]) -> int:
         old_sha = sha256_file(args.old)
         new_sha = sha256_file(args.new)
         tags_by_id = _load_tags(args.inputs)
-        joined, warnings = join_captures(old_records, new_records, contract=contract, tags_by_id=tags_by_id)
+        joined, warnings = join_captures(
+            old_records,
+            new_records,
+            contract=contract,
+            tags_by_id=tags_by_id,
+            split_stages=bool(args.split_stages),
+        )
         if args.split_stages:
             joined = split_by_stage(joined)
     except CheckpointsError as exc:
