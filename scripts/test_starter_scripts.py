@@ -6766,6 +6766,30 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(hb_data['coverage_exemptions'][0]['sweeps'], ['run', 'isolated', 'directed'])
         self.assertIn('--allow-no-coverage-tool', hb_data['coverage_exemptions'][0]['source'])
 
+    def test_builtin_tool_check_reads_only_the_program_that_runs(self) -> None:
+        # A built-in exemption needs the stamped command to run the recorder, not merely to mention a file that does.
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import audit as audit_mod
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        d = self.root / 'prog_check'
+        d.mkdir()
+        (d / 'h.py').write_text('print(1)\n', encoding='utf-8')
+        (d / 'decoy.ts').write_text('// uses record.ts\n', encoding='utf-8')
+        (d / 'drv.ts').write_text(f'import {{ begin }} from {json.dumps(str(CHECKPOINTS / "record.ts"))};\nbegin("a");\n', encoding='utf-8')
+        (d / 'decoy.swift').write_text('// CheckpointRecorder\n', encoding='utf-8')
+        check = audit_mod._cmd_matches_builtin_tool
+        cwd = str(d)
+        self.assertFalse(check('record.ts', 'python3 h.py --notes decoy.ts {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.ts', 'python3 h.py drv.ts {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.ts', 'node decoy.ts {contract} {inputs} {out}', cwd))
+        self.assertFalse(check('record.swift', 'python3 h.py decoy.swift {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.ts', 'node drv.ts {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.ts', 'FOO=1 node --experimental-strip-types drv.ts {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.ts', 'bun drv.ts {contract} {inputs} {out}', cwd))
+        self.assertTrue(check('record.ts', f'node {CHECKPOINTS / "record.ts"}', cwd))
+
     def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
         # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
         # dirA/capture.jsonl, NOT outer/capture.jsonl; stale row in dirA/capture.jsonl must be truncated.
