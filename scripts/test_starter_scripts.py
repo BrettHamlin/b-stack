@@ -6539,7 +6539,8 @@ class CheckpointsTests(unittest.TestCase):
         self._write_groups_from_fp(json.loads(fp_cmd.stdout), cmd_dir / 'groups.json')
 
         for mode, base_dir in (('path', py_dir), ('cmd', cmd_dir)):
-            baseline = self.run_tool('audit.py', str(base_dir), '--json')
+            extra = ['--allow-no-coverage-tool', 'record.ts'] if mode == 'cmd' else []
+            baseline = self.run_tool('audit.py', str(base_dir), *extra, '--json')
             self.assertEqual(baseline.returncode, 0, f'{mode} baseline failed:\n{baseline.stdout}')
             for label, mutate in (
                 ('deleted_perturbation', lambda c: c.pop('perturbation', None)),
@@ -6552,7 +6553,7 @@ class CheckpointsTests(unittest.TestCase):
                 for cp in stamp['checkpoints']:
                     mutate(cp)
                 stamp_p.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-                aud = self.run_tool('audit.py', str(copy_dir), '--json')
+                aud = self.run_tool('audit.py', str(copy_dir), *extra, '--json')
                 self.assertEqual(aud.returncode, 1, f'{mode}/{label} unexpectedly passed:\n{aud.stdout}')
                 chk = next(c for c in json.loads(aud.stdout)['checks'] if c['name'] == 'verify_recheck')
                 self.assertEqual(chk['status'], 'FAIL', chk)
