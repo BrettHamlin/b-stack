@@ -221,6 +221,11 @@ def format_only_detail(expected: Any, actual: Any) -> str | None:
             return 'whitespace'
         if norm_whitespace(norm_utc(expected)) == norm_whitespace(norm_utc(actual)):
             return 'utc-suffix+whitespace'
+    # Same number written differently ("1.50" vs 1.5, "42" vs 42). Two numbers that already compare
+    # unequal are different values, even when their float forms match: 2**60 and 1152921504606847000
+    # are both 1.152921504606847e18 as floats, but the second is a precision bug, not a format.
+    if is_number(expected) and is_number(actual):
+        return None
     exp_num = try_parse_float(expected)
     act_num = try_parse_float(actual)
     if exp_num is not None and act_num is not None and exp_num == act_num:

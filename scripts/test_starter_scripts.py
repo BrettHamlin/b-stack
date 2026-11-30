@@ -2699,6 +2699,14 @@ class FingerprintTests(unittest.TestCase):
         self.assertIn('NEW (masking: 2, regression: 0)', table.stdout)
         self.assertIn('NEW (masking: 0, regression: 1)', table.stdout)
 
+    def test_unequal_integers_are_never_format_only(self) -> None:
+        # 2**60 survives a JavaScript round trip as 1152921504606847000: equal as floats, different values.
+        rows = [{'id': 'p', 'tags': [], 'stages': [{'name': 'parse', 'expected': {'n': 2 ** 60}, 'actual': {'n': 1152921504606847000}, 'error': None}]},
+                {'id': 'f', 'tags': [], 'stages': [{'name': 'parse', 'expected': {'n': '42'}, 'actual': {'n': 42}, 'error': None}]}]
+        keys = {g['ids'][0]: g['key'] for g in self.run_json(rows)['groups']}
+        self.assertEqual(keys['p'], 'parse | n | changed | +20')
+        self.assertEqual(keys['f'], 'parse | n | format-only | numeric-format')
+
     def test_integers_beyond_float_range_key_without_crashing(self) -> None:
         big = 10 ** 400
         rows = [{'id': 'h', 'tags': [], 'stages': [{'name': 'calc', 'expected': {'n': big}, 'actual': {'n': big + 5}, 'error': None}]},
@@ -3818,6 +3826,27 @@ class CheckpointsTests(unittest.TestCase):
             'items': [{'val': 1}, {'val': 2}],
             'meta': {'version': '1.0'},
         })
+
+    def test_join_split_stages_counts_each_stage_on_its_own(self) -> None:
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import join
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        joined = [{'id': 'o1', 'tags': ['t'], 'stages': [
+            {'name': 'parse', 'expected': 1, 'actual': 2, 'error': None},
+            {'name': 'tax', 'expected': 5, 'actual': 6, 'error': None}]}]
+        split = join.split_by_stage(joined)
+        self.assertEqual([r['id'] for r in split], ['o1@parse', 'o1@tax'])
+        # Fingerprinted, the later stage's difference is its own group instead of hidden behind parse.
+        keys = sorted(g['key'] for g in self.run_tool_fp(split)['groups'])
+        self.assertEqual(keys, ['parse | - | changed | +1', 'tax | - | changed | +1'])
+
+    def run_tool_fp(self, records: list[dict]) -> dict:
+        proc = subprocess.run([sys.executable, str(FINGERPRINT), '--json'],
+                              input=''.join(json.dumps(r) + '\n' for r in records), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
 
     def test_join_four_error_cases_and_interleaved_call_order(self) -> None:
         old_p = self.write_jsonl('e4_old.jsonl', [

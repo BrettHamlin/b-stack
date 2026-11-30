@@ -361,6 +361,17 @@ def _load_capture_meta(capture_path: str | Path, label: str) -> dict[str, Any]:
     return data
 
 
+def split_by_stage(joined: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One record per stage, id `<input id>@<stage>`. fingerprint.py keys each record by its first
+    differing stage, so in a normal sweep an early bug hides later ones; in an isolated-stage sweep each
+    stage got correct input, and splitting lets every stage's difference count on its own."""
+    out: list[dict[str, Any]] = []
+    for rec in joined:
+        for stage in rec['stages']:
+            out.append({'id': f'{rec["id"]}@{stage["name"]}', 'tags': rec.get('tags', []), 'stages': [stage]})
+    return out
+
+
 def _run_join(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog='join.py', description='Join old and new captures into fingerprint JSONL.',
@@ -370,6 +381,9 @@ def _run_join(argv: list[str]) -> int:
     parser.add_argument('--contract', help='Optional checkpoints.json for validation')
     parser.add_argument('--inputs', help='Optional inputs JSONL to carry over tags')
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
+    parser.add_argument('--split-stages', action='store_true',
+                        help='One record per stage (id@stage) instead of per input: for an isolated-stage sweep, '
+                             'where every stage is its own comparison and none should hide another')
     args = parser.parse_args(argv)
 
     try:
@@ -396,6 +410,8 @@ def _run_join(argv: list[str]) -> int:
         new_sha = sha256_file(args.new)
         tags_by_id = _load_tags(args.inputs)
         joined, warnings = join_captures(old_records, new_records, contract=contract, tags_by_id=tags_by_id)
+        if args.split_stages:
+            joined = split_by_stage(joined)
     except CheckpointsError as exc:
         print(f'join.py: {exc}', file=sys.stderr)
         return 2
@@ -413,6 +429,7 @@ def _run_join(argv: list[str]) -> int:
                 'contract_sha': c_sha,
                 'old_sha': old_sha,
                 'new_sha': new_sha,
+                'split_stages': bool(args.split_stages),
             }
             meta_path(args.out).write_text(json.dumps(join_meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         except OSError as exc:
