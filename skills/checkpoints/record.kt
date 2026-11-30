@@ -607,8 +607,15 @@ private data class LivePerturbResult<out T>(val ok: Boolean, val value: T)
 
 private fun <T : Any> checkedLive(value: T, next: Any): LivePerturbResult<T> {
     if (next.javaClass != value.javaClass) return LivePerturbResult(false, value)
-    @Suppress("UNCHECKED_CAST") // Verified next.javaClass == value.javaClass above.
-    return LivePerturbResult(true, next as T)
+    return LivePerturbResult(true, value.javaClass.cast(next))
+}
+
+private fun <K, V> copyTreeMapWithout(orig: TreeMap<K, V>, dropKey: Any?): TreeMap<K, V> {
+    val copy = TreeMap<K, V>(orig.comparator())
+    for ((k, v) in orig) {
+        if (k != dropKey) copy[k] = v
+    }
+    return copy
 }
 
 private fun <T> perturbLive(value: T): LivePerturbResult<T> {
@@ -634,10 +641,6 @@ private fun <T> perturbLive(value: T): LivePerturbResult<T> {
                 cls == LinkedList::class.java -> checkedLive(value, LinkedList(value.dropLast(1)))
                 cls.name == "java.util.Arrays\$ArrayList" ->
                     checkedLive(value, Arrays.asList(*value.dropLast(1).toTypedArray()))
-                cls.name == "java.util.Collections\$SingletonList" -> {
-                    @Suppress("UNCHECKED_CAST") // Package-private immutable 1-element List (listOf(x)); empty List has the same read-only contract.
-                    LivePerturbResult(true, java.util.Collections.emptyList<Any?>() as T)
-                }
                 else -> LivePerturbResult(false, value)
             }
         }
@@ -657,17 +660,7 @@ private fun <T> perturbLive(value: T): LivePerturbResult<T> {
                     for ((k, v) in value) if (k != dropKey) copy[k] = v
                     checkedLive(value, copy)
                 }
-                cls == TreeMap::class.java -> {
-                    val orig = value as TreeMap<*, *>
-                    @Suppress("UNCHECKED_CAST") // TreeMap comparator matches its own key type.
-                    val copy = TreeMap<Any?, Any?>(orig.comparator() as Comparator<in Any?>?)
-                    for ((k, v) in value) if (k != dropKey) copy[k] = v
-                    checkedLive(value, copy)
-                }
-                cls.name == "java.util.Collections\$SingletonMap" -> {
-                    @Suppress("UNCHECKED_CAST") // Package-private immutable 1-entry Map (mapOf(k to v)); empty Map has the same read-only contract.
-                    LivePerturbResult(true, java.util.Collections.emptyMap<Any?, Any?>() as T)
-                }
+                cls == TreeMap::class.java -> checkedLive(value, copyTreeMapWithout(value as TreeMap<*, *>, dropKey))
                 else -> LivePerturbResult(false, value)
             }
         }
@@ -841,7 +834,7 @@ class CheckpointRecorder {
 
     private fun resolveTarget(path: String): String {
         var cur = Path.of(path).toAbsolutePath()
-        for (hop in 0 until 16) {
+        for (hop in 0..16) {
             val parent = cur.parent
             val base = cur.fileName
             val candidate = if (parent != null && base != null) {

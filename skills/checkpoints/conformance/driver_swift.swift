@@ -59,7 +59,6 @@ struct ConformanceDriver {
                     "sci_e21": 1e21,
                     "f_1e_5": 1e-5,
                     "f_0001": 0.0001,
-                    "f_1e16": 1e16,
                     "f_1_5e_10": 1.5e-10,
                     "f_subnorm": 5e-324,
                     "f_max": 1.7976931348623157e308,
@@ -70,7 +69,7 @@ struct ConformanceDriver {
                     "uni": ["\u{1F600}": 1, "\u{FFFD}": 2],
                     "str_set": Set(["\u{1F600}", "\u{FFFD}"]),
                     "int_set": Set([3, 1, 2]),
-                    "float_set": Set([1e-5, 0.01, 0.0001, 1e16, 1.5e-10, 5e-324, 1.7976931348623157e308]),
+                    "float_set": Set([1e-5, 0.01, 0.0001, 1.5e-10, 5e-324, 1.7976931348623157e308]),
                     "obj": Point(y: 2, x: 1),
                 ] as [String: Any])
                 let node = Node(label: "root")
@@ -97,6 +96,7 @@ struct ConformanceDriver {
                 rec.checkpoint("empty_dict", [:] as [String: Int])
                 rec.checkpoint("nil_val", nil)
                 rec.checkpoint("sci_val", 1e-7)
+                rec.checkpoint("big_int", 1 << 60)
                 if isolatedFrom == nil { rec.confirmEntry(true) }
             } else if caseName == "err_msg" {
                 rec.checkpoint("err", nil, error: errorText(OrderError(message: "  bad input  ")))

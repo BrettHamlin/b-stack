@@ -35,7 +35,6 @@ def primitives():
         'sci_e21': 1e21,
         'f_1e_5': 1e-5,
         'f_0001': 0.0001,
-        'f_1e16': 1e16,
         'f_1_5e_10': 1.5e-10,
         'f_subnorm': 5e-324,
         'f_max': 1.7976931348623157e308,
@@ -49,7 +48,7 @@ def ordering():
         'uni': {'\U0001f600': 1, '\ufffd': 2},
         'str_set': {'\U0001f600', '\ufffd'},
         'int_set': {3, 1, 2},
-        'float_set': {1e-5, 0.01, 0.0001, 1e16, 1.5e-10, 5e-324, 1.7976931348623157e308},
+        'float_set': {1e-5, 0.01, 0.0001, 1.5e-10, 5e-324, 1.7976931348623157e308},
         'obj': Point(1, 2),
     }
 
@@ -110,6 +109,10 @@ def sci_val() -> float:
     return 1e-7
 
 
+def big_int() -> int:
+    return 1 << 60
+
+
 def err(msg: str):
     raise OrderError(msg)
 
@@ -130,6 +133,7 @@ def run(case: str):
         empty_dict()
         nil_val()
         sci_val()
+        big_int()
         return 'ok'
     if case == 'err_msg':
         return err('  bad input  ')

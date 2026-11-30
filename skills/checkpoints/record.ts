@@ -78,7 +78,7 @@ const startedTargets = new Set<string>();
 function targetKey(filePath: string): string {
   const realpath = fs.realpathSync.native ?? fs.realpathSync;
   let cur = filePath;
-  for (let hop = 0; hop < 16; hop++) {
+  for (let hop = 0; hop <= 16; hop++) {
     const dir = path.dirname(cur);
     const base = path.basename(cur);
     let joined: string;
@@ -345,7 +345,7 @@ function formatJsNumber(n: number): unknown {
   const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
   if (Object.is(n, -0)) return raw ? raw("-0.0") : -0;
   const absN = Math.abs(n);
-  if (Number.isInteger(n) && !Number.isSafeInteger(n) && absN < 1e16 && raw) {
+  if (Number.isInteger(n) && !Number.isSafeInteger(n) && absN < 1e21 && raw) {
     return raw(BigInt(n).toString());
   }
   // Match Python repr(float): shortest round-trip, scientific notation when exp < -4 or exp >= 16, 2-digit padded exponent.

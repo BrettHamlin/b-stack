@@ -416,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
                 'inputs_path': str(Path(args.inputs).resolve()),
                 'inputs_sha': in_sha,
                 'inputs_count': len(inputs),
+                'cmd_cwd': str(Path.cwd().resolve()),
                 'paths': [str(Path(p).resolve()) for p in args.path],
                 'result': 'pass' if result['ok'] else 'fail',
                 'checkpoints': [

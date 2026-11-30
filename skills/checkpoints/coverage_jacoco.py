@@ -24,7 +24,7 @@ def summarize_jacoco_xml(xml_path: Path) -> dict[str, Any]:
     branches_total = 0
     uncovered: list[str] = []
 
-    for pkg in root.findall('package'):
+    for pkg in root.iter('package'):
         pkg_name = (pkg.get('name') or '').strip('/')
         for sf in pkg.findall('sourcefile'):
             sf_name = sf.get('name') or ''
@@ -46,12 +46,16 @@ def summarize_jacoco_xml(xml_path: Path) -> dict[str, Any]:
                 if nr and (mi > 0 or mb > 0):
                     uncovered.append(f'{label}:{nr}')
 
+    def _unc_key(item: str) -> tuple[str, int]:
+        path_part, line_part = item.rsplit(':', 1)
+        return (path_part, int(line_part))
+
     return {
         'lines_hit': lines_hit,
         'lines_total': lines_total,
         'branches_hit': branches_hit,
         'branches_total': branches_total,
-        'uncovered': sorted(uncovered),
+        'uncovered': sorted(uncovered, key=_unc_key),
     }
 
 

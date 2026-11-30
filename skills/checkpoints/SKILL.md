@@ -139,11 +139,11 @@ All recorders obey [FORMAT.md](FORMAT.md): compact canonical JSONL with code-poi
 python3 <this skill's folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
 ```
 
-Refuses to run without a passing `<contract>.verified.json` matching the contract hash (unless `--unverified`, which `audit.py` rejects). Records `entry_check` and line/branch `coverage` (`audit.py` requires `coverage` and checks it against a fresh measurement for both `--path` verifies and `--cmd` runs of `capture_py`). Works for a Python new side as well by pointing `--path` at the new source. Monkeypatches module/class attributes and package-level imports (`from mod import fn`); closures and C extensions cannot be patched.
+Refuses to run without a passing `<contract>.verified.json` matching the contract hash (unless `--unverified`, which `audit.py` rejects). Records `entry_check` and line/branch `coverage` (`audit.py` independently measures and verifies coverage for `verify.py --path` runs; every `--cmd` old side, including one running `capture_py`, is disclosed as command-reported or not recorded). Works for a Python new side as well by pointing `--path` at the new source. Monkeypatches module/class attributes and package-level imports (`from mod import fn`); closures and C extensions cannot be patched.
 
 ### TypeScript (`record.ts`)
 
-Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Works directly with unflagged native type stripping on Node >= 23.6 or >= 22.18 (Node 22.6 to 22.17 need `--experimental-strip-types`; note type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
+Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Use the pinned Node from `starters/typescript/template/tools.toml` in your cache folder (works directly with unflagged native type stripping on Node >= 23.6 or >= 22.18; Node 22.6 to 22.17 need `--experimental-strip-types`; note type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
 
 ```ts
 import * as fs from "node:fs";
@@ -329,11 +329,11 @@ fun main(args: Array<String>) {
 
 ### Coverage on non-Python old sides
 
-`audit.py` requires reproducible `coverage` in `old.jsonl.meta.json` (verified against a fresh rerun) for Python old sides (`capture_py`, whether via `--path` or `--cmd`). For any other `--cmd` old side, `audit.py` cannot independently measure coverage, so recording `coverage` in `old.jsonl.meta.json` is optional. To include it in the sidecar, wrap the harness in `--cmd`, run the language's coverage tool, and write `coverage` into `{out}.meta.json` (when present, `audit.py` checks its shape and reproducibility against the rerun). Either way, `audit.py` emits `NOTE old_coverage`, prints a disclosure on the `AUDIT PASS` line (`old-side coverage reported by the command, not independently measured` or `old-side coverage not recorded; see the hand-back`), and records `coverage_unaudited` in `--json`. Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain; reviewers read the stamped `cmd` and `cmd_cwd` in `run/checkpoints.json.verified.json`:
-- **TypeScript / Node**: run the coverage pass under Node (even when the stamped `--cmd` uses Bun, because Bun writes no V8 coverage) into a scratch output path such as `cov/old.jsonl` so you do not overwrite the audited `run/old.jsonl` (do not install global tools like `c8`), then convert the raw V8 JSON into `{lines_hit, lines_total, branches_hit, branches_total, uncovered}` with `coverage_v8.py` (which exits `2` if `--include` matches no files):
+Only `verify.py --path` runs count as independently measured by `audit.py`. For every `--cmd` old side (including any non-Python old side, and even a `--cmd` that runs `capture_py`), leave `coverage` out of `run/old.jsonl.meta.json` and report the numbers in the hand-back; `audit.py` passes without any flag; it discloses the gap. Include `coverage` in `{out}.meta.json` only if the stamped `--cmd` itself measures and writes it on every run (when present, `audit.py` checks its shape and reproducibility against the rerun). **Never paste coverage into the sidecar by hand**: the rerun has none and the audit fails. Either way, `audit.py` emits `NOTE old_coverage`, prints a disclosure on the `AUDIT PASS` line (`AUDIT PASS (old-side coverage not recorded: <tool> on <sweeps>; see the hand-back)` or `AUDIT PASS (old-side coverage reported by the command, not independently measured: <tool> on <sweeps>)`), and records `coverage_unaudited` in `--json`. Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain; reviewers read the stamped `cmd` and `cmd_cwd` in `run/checkpoints.json.verified.json`:
+- **TypeScript / Node**: run the coverage pass under the pinned Node from `starters/typescript/template/tools.toml` in your cache folder (even when the stamped `--cmd` uses Bun, because Bun writes no V8 coverage) into a scratch output path such as `cov/old.jsonl` so you do not overwrite the audited `run/old.jsonl` (do not install global tools like `c8`), then convert the raw V8 JSON into `{lines_hit, lines_total, branches_hit, branches_total, uncovered}` with `coverage_v8.py` (which exits `2` if `--include` matches no files):
   ```sh
   mkdir -p cov
-  NODE_V8_COVERAGE=v8_cov node old_harness.ts run/checkpoints.json run/inputs.jsonl cov/old.jsonl
+  NODE_V8_COVERAGE=v8_cov <pinned-node> old_harness.ts run/checkpoints.json run/inputs.jsonl cov/old.jsonl
   python3 <this skill's folder>/coverage_v8.py v8_cov --include src
   ```
 - **Swift**: build a **separate** profiling binary (`<cache>/old-harness-cov`, leaving `<cache>/old-harness` untouched for `audit.py`) with `-profile-generate -fcoverage-mapping`, run it on `run/` with `LLVM_PROFILE_FILE=<cache>/cov.profraw`, merge with `xcrun llvm-profdata merge -sparse <cache>/cov.profraw -o <cache>/cov.profdata`, and report with `xcrun llvm-cov report <cache>/old-harness-cov -instr-profile=<cache>/cov.profdata` and `xcrun llvm-cov show` (or `swift test --enable-code-coverage`).
@@ -374,6 +374,8 @@ Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.j
 ```kotlin
 import java.io.File
 
+class BadInput(message: String) : Exception(message)
+
 fun main(args: Array<String>) {
     val (contractPath, inputsPath, oldPath, outPath) = listOf(args[0], args[1], args[2], args[3])
     val rec = CheckpointRecorder.shared
@@ -392,7 +394,7 @@ fun main(args: Array<String>) {
         try {
             val h = payload["hours"]!!.asInt()
             val r = payload["rate"]!!.asInt()
-            if (h < 0) throw IllegalArgumentException("negative hours")
+            if (h < 0) throw BadInput("negative hours")
             parsed = rec.checkpoint("parse", mapOf("hours" to h, "rate" to r), isolated = false, isolatedReason = "no earlier checkpoint")
         } catch (e: Throwable) {
             rec.checkpoint("parse", null, error = errorText(e), isolated = false, isolatedReason = "no earlier checkpoint")

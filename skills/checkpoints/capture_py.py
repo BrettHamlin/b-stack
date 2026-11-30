@@ -601,12 +601,22 @@ def main(argv: list[str] | None = None) -> int:
             isolated_from_map = {r['id']: r.get('checkpoints', []) for r in old_records}
         cov_data: dict[str, Any] | None = None if args.no_coverage else {}
         env_perturb = parse_perturb_spec(os.environ.get('CHECKPOINTS_PERTURB'))
+        cov_base: Path | None = Path(args.path[0]).resolve() if args.path else None
+        if cov_base is None:
+            stamp_file = verify_stamp_path(args.contract)
+            if stamp_file.is_file():
+                try:
+                    stamp_cwd = json.loads(stamp_file.read_text(encoding='utf-8')).get('cmd_cwd')
+                    if isinstance(stamp_cwd, str) and stamp_cwd:
+                        cov_base = Path(stamp_cwd).resolve()
+                except (OSError, json.JSONDecodeError):
+                    pass
         records = capture_records(
             contract,
             inputs,
             perturb_spec=env_perturb,
             coverage_out=cov_data,
-            coverage_base_dir=Path(args.path[0]).resolve() if args.path else None,
+            coverage_base_dir=cov_base,
             isolated_from_map=isolated_from_map,
             not_isolated_out=not_isolated if isolated_from_map is not None else None,
         )

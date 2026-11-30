@@ -71,8 +71,8 @@ Values are converted deterministically to JSON-compatible data before `ignore` i
 |---|---|
 | `null` / `nil` / `undefined` | `null` |
 | boolean | `true` / `false` |
-| integer | JSON integer (for IEEE-754 doubles holding integers above `2^53`, emit the exact integer digits the double holds when the runtime supports it) |
-| finite float | JSON number using Python's `repr(float)` spelling: shortest round-trip decimal, scientific notation when base-10 exponent `< -4` or `>= 16` with lowercase `e`, explicit `+`/`-`, and 2-digit zero-padded exponent (e.g. `1e-05`, `0.0001`, `1e+16`, `5e-324`, `-0.0`) |
+| integer | JSON integer (for IEEE-754 doubles holding integers above `2^53` and below `1e21`, emit the exact integer digits the double holds when the runtime supports it) |
+| finite float | JSON number using Python's `repr(float)` spelling: shortest round-trip decimal, scientific notation when base-10 exponent `< -4` or `>= 16` with lowercase `e`, explicit `+`/`-`, and at least two exponent digits (e.g. `3.0`, `1e-05`, `0.0001`, `1e+16`, `5e-324`, `-0.0`); whole floats (`3.0`) and ints (`3`) compare equal across sides |
 | non-finite float (`NaN`, `+Inf`, `-Inf`) | `"nan"`, `"inf"`, `"-inf"` |
 | string | JSON string (UTF-8, unescaped non-ASCII; standard escapes for `"`, `\`, and control chars `< U+0020`) |
 | bytes (`bytes`/`bytearray`, `Uint8Array`, `Data`) | `{"__type__":"bytes","hex":"<lowercase hex>"}` |

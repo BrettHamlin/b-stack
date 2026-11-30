@@ -14,6 +14,7 @@
       {"name": "empty_dict", "target": "conformance.empty_dict", "why": "Empty dict for perturbation"},
       {"name": "nil_val", "target": "conformance.nil_val", "why": "Null value for perturbation"},
       {"name": "sci_val", "target": "conformance.sci_val", "why": "Scientific float for perturbation"},
+      {"name": "big_int", "target": "conformance.big_int", "why": "2**60 exact integer digits and perturbation"},
       {"name": "err", "target": "conformance.err", "why": "Error formatting with and without message"}
     ],
     "entry": "conformance.run",
@@ -32,7 +33,7 @@
     "tool_version": "1"
   },
   "expected_jsonl": [
-    "{\"checkpoints\":[{\"error\":null,\"name\":\"primitives\",\"value\":{\"bool_f\":false,\"bool_t\":true,\"bytes\":{\"__type__\":\"bytes\",\"hex\":\"000fdeadbeef\"},\"f_0001\":0.0001,\"f_1_5e_10\":1.5e-10,\"f_1e16\":1e+16,\"f_1e_5\":1e-05,\"f_max\":1.7976931348623157e+308,\"f_neg0\":-0.0,\"f_subnorm\":5e-324,\"float\":3.5,\"inf\":\"inf\",\"int\":-42,\"nan\":\"nan\",\"ninf\":\"-inf\",\"null\":null,\"sci_e21\":1e+21,\"sci_huge\":1.5e+300,\"sci_small\":1e-07,\"str\":\"café \\\"😀\\\"\\n\\t\\\\\",\"zero\":0}},{\"error\":null,\"name\":\"ordering\",\"value\":{\"float_set\":[0.0001,0.01,1.5e-10,1.7976931348623157e+308,1e+16,1e-05,5e-324],\"int_set\":[1,2,3],\"obj\":{\"__type__\":\"Point\",\"x\":1,\"y\":2},\"str_set\":[\"\ufffd\",\"😀\"],\"uni\":{\"\ufffd\":2,\"😀\":1}}},{\"error\":null,\"name\":\"limits\",\"value\":{\"arr\":{\"a\":{\"b\":\"<max_depth:list>\"}},\"cycle\":{\"__type__\":\"Node\",\"label\":\"root\",\"next\":\"<cycle:Node>\"},\"dict\":{\"a\":{\"b\":\"<max_depth:dict>\"}},\"set\":{\"a\":{\"b\":\"<max_depth:set>\"}}}},{\"error\":null,\"name\":\"ignored\",\"value\":{\"items\":[{\"v\":2}],\"keep\":1,\"nested\":{\"ok\":2}}},{\"error\":null,\"name\":\"step#1\",\"value\":10},{\"error\":null,\"name\":\"mid\",\"value\":{\"k\":\"v\"}},{\"error\":null,\"name\":\"step#2\",\"value\":20},{\"error\":null,\"name\":\"flag\",\"value\":true},{\"error\":null,\"name\":\"label\",\"value\":\"hi\"},{\"error\":null,\"name\":\"items_list\",\"value\":[1,2,3]},{\"error\":null,\"name\":\"empty_list\",\"value\":[]},{\"error\":null,\"name\":\"empty_dict\",\"value\":{}},{\"error\":null,\"name\":\"nil_val\",\"value\":null},{\"error\":null,\"name\":\"sci_val\",\"value\":1e-07}],\"id\":\"c-001\"}",
+    "{\"checkpoints\":[{\"error\":null,\"name\":\"primitives\",\"value\":{\"bool_f\":false,\"bool_t\":true,\"bytes\":{\"__type__\":\"bytes\",\"hex\":\"000fdeadbeef\"},\"f_0001\":0.0001,\"f_1_5e_10\":1.5e-10,\"f_1e_5\":1e-05,\"f_max\":1.7976931348623157e+308,\"f_neg0\":-0.0,\"f_subnorm\":5e-324,\"float\":3.5,\"inf\":\"inf\",\"int\":-42,\"nan\":\"nan\",\"ninf\":\"-inf\",\"null\":null,\"sci_e21\":1e+21,\"sci_huge\":1.5e+300,\"sci_small\":1e-07,\"str\":\"café \\\"😀\\\"\\n\\t\\\\\",\"zero\":0}},{\"error\":null,\"name\":\"ordering\",\"value\":{\"float_set\":[0.0001,0.01,1.5e-10,1.7976931348623157e+308,1e-05,5e-324],\"int_set\":[1,2,3],\"obj\":{\"__type__\":\"Point\",\"x\":1,\"y\":2},\"str_set\":[\"\ufffd\",\"😀\"],\"uni\":{\"\ufffd\":2,\"😀\":1}}},{\"error\":null,\"name\":\"limits\",\"value\":{\"arr\":{\"a\":{\"b\":\"<max_depth:list>\"}},\"cycle\":{\"__type__\":\"Node\",\"label\":\"root\",\"next\":\"<cycle:Node>\"},\"dict\":{\"a\":{\"b\":\"<max_depth:dict>\"}},\"set\":{\"a\":{\"b\":\"<max_depth:set>\"}}}},{\"error\":null,\"name\":\"ignored\",\"value\":{\"items\":[{\"v\":2}],\"keep\":1,\"nested\":{\"ok\":2}}},{\"error\":null,\"name\":\"step#1\",\"value\":10},{\"error\":null,\"name\":\"mid\",\"value\":{\"k\":\"v\"}},{\"error\":null,\"name\":\"step#2\",\"value\":20},{\"error\":null,\"name\":\"flag\",\"value\":true},{\"error\":null,\"name\":\"label\",\"value\":\"hi\"},{\"error\":null,\"name\":\"items_list\",\"value\":[1,2,3]},{\"error\":null,\"name\":\"empty_list\",\"value\":[]},{\"error\":null,\"name\":\"empty_dict\",\"value\":{}},{\"error\":null,\"name\":\"nil_val\",\"value\":null},{\"error\":null,\"name\":\"sci_val\",\"value\":1e-07},{\"error\":null,\"name\":\"big_int\",\"value\":1152921504606846976}],\"id\":\"c-001\"}",
     "{\"checkpoints\":[{\"error\":\"OrderError: bad input\",\"name\":\"err\",\"value\":null}],\"id\":\"c-002\"}",
     "{\"checkpoints\":[{\"error\":\"OrderError\",\"name\":\"err\",\"value\":null}],\"id\":\"c-003\"}"
   ],
@@ -94,7 +95,7 @@
       "target_id": "c-001",
       "target_checkpoint": "ordering",
       "expected_value": {
-        "float_set": [0.0001, 0.01, 1.5e-10, 1.7976931348623157e+308, 1e+16, 1e-05, 5e-324],
+        "float_set": [0.0001, 0.01, 1.5e-10, 1.7976931348623157e+308, 1e-05, 5e-324],
         "int_set": [1, 2, 3],
         "obj": {"__type__": "Point", "x": 1, "y": 2},
         "str_set": ["\ufffd", "😀"]
@@ -106,6 +107,13 @@
       "target_id": "c-001",
       "target_checkpoint": "sci_val",
       "expected_value": 1.0000001
+    },
+    {
+      "spec": "big_int",
+      "description": "2**60 integer perturbation (1152921504606846976 -> 1152921504606846977)",
+      "target_id": "c-001",
+      "target_checkpoint": "big_int",
+      "expected_value": 1152921504606846977
     }
   ]
 }

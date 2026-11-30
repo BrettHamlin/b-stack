@@ -119,13 +119,27 @@ def _norm_uncovered(items: list[Any], base_dir: Path | None = None) -> list[str]
     return sorted(out)
 
 
-def _is_valid_coverage(cov: Any) -> bool:
+def _validate_coverage_shape(cov: Any) -> str | None:
     if not isinstance(cov, dict):
-        return False
+        return 'old capture "coverage" must be an object'
     for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
-        if not _is_int(cov.get(field)):
-            return False
-    return isinstance(cov.get('uncovered'), list)
+        val = cov.get(field)
+        if not _is_int(val):
+            return f'old capture coverage.{field} must be an integer'
+        if val < 0:
+            return f'old capture coverage.{field} must be >= 0'
+    if cov['lines_hit'] > cov['lines_total']:
+        return f'old capture coverage.lines_hit ({cov["lines_hit"]}) > lines_total ({cov["lines_total"]})'
+    if cov['branches_hit'] > cov['branches_total']:
+        return f'old capture coverage.branches_hit ({cov["branches_hit"]}) > branches_total ({cov["branches_total"]})'
+    unc = cov.get('uncovered')
+    if not isinstance(unc, list) or not all(isinstance(u, str) for u in unc):
+        return 'old capture coverage.uncovered must be a list of strings'
+    return None
+
+
+def _is_valid_coverage(cov: Any) -> bool:
+    return _validate_coverage_shape(cov) is None
 
 
 def _merge_unaudited(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -143,7 +157,6 @@ def _check_coverage(
     m_data: dict[str, Any],
     *,
     is_cmd_verify: bool = False,
-    cmd_str: str | None = None,
     cov_base_dir: Path | None = None,
     rerun_tool: Any = None,
     rerun_coverage: dict[str, Any] | None = None,
@@ -151,21 +164,14 @@ def _check_coverage(
 ) -> tuple[str | None, str, dict[str, str] | None]:
     """Return (error_or_None, note_suffix, unaudited_info_or_None).
 
-    Python old sides (`capture_py`, whether via `--path` or `--cmd`) require valid coverage matching
-    the fresh rerun. Any other `--cmd` old side cannot have coverage independently measured by audit.py:
-    if coverage is omitted it is disclosed as `not_recorded`; if present its shape and reproducibility
-    against the rerun are checked and it is still disclosed as `reported_by_cmd`.
+    Only `verify.py --path` runs (where audit's own rerun invokes capture_py directly) count as
+    independently measured. Every `--cmd` old side is disclosed: if `coverage` is omitted from
+    the sidecar it is disclosed as `not_recorded`; if present, its shape and reproducibility
+    against the rerun are checked and it is disclosed as `reported_by_cmd`.
     """
+    has_cov_key = 'coverage' in m_data
     cov = m_data.get('coverage')
     submitted_tool = m_data.get('tool')
-    is_python_cmd = (
-        is_cmd_verify
-        and (
-            'capture_py' in (cmd_str or '').lower()
-            or submitted_tool == 'capture_py'
-            or rerun_tool == 'capture_py'
-        )
-    )
     if is_cmd_verify:
         if rerun_tool is not None and submitted_tool != rerun_tool:
             return (
@@ -173,21 +179,21 @@ def _check_coverage(
                 '',
                 None,
             )
-        if not is_python_cmd and cov is None:
+        if not has_cov_key:
             tool_name = str(submitted_tool or rerun_tool or 'unknown')
             return None, '', {'tool': tool_name, 'reason': 'not_recorded'}
 
-    if not isinstance(cov, dict):
+    if not has_cov_key:
         return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', '', None
-    for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
-        if not _is_int(cov.get(field)):
-            return f'old capture coverage.{field} must be an integer', '', None
-    if not isinstance(cov.get('uncovered'), list):
-        return 'old capture coverage.uncovered must be a list', '', None
+    if cov is None:
+        return 'old capture "coverage" must be an object, not null', '', None
+    shape_err = _validate_coverage_shape(cov)
+    if shape_err is not None:
+        return shape_err, '', None
 
     if not no_recheck:
         if not _is_valid_coverage(rerun_coverage):
-            if is_cmd_verify and not is_python_cmd:
+            if is_cmd_verify:
                 return (
                     'old capture coverage cannot be verified: verify.py rerun produced no valid fresh coverage '
                     '(see SKILL.md, Coverage on non-Python old sides)',
@@ -213,7 +219,7 @@ def _check_coverage(
             return 'old capture coverage.uncovered does not match fresh measurement', '', None
 
     note = f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
-    if is_cmd_verify and not is_python_cmd:
+    if is_cmd_verify:
         tool_name = str(submitted_tool or rerun_tool or 'unknown')
         return None, note, {'tool': tool_name, 'reason': 'reported_by_cmd'}
     return None, note, None
@@ -281,7 +287,10 @@ def _recheck_verify(
                 res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})', {})
                 cache[cache_key] = res
                 return res
-        cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path), str(inputs_p), '--json', '--no-write']
+        cwd_raw = stamp_data.get('cmd_cwd')
+        if isinstance(cwd_raw, str) and Path(cwd_raw).is_dir():
+            run_cwd = cwd_raw
+        cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path.resolve()), str(inputs_p.resolve()), '--json', '--no-write']
         for p in paths_raw:
             cmd.extend(['--path', p])
 
@@ -466,16 +475,15 @@ def audit_run(
         if side == 'old':
             stamp_cwd = (stamp_data or {}).get('cmd_cwd')
             stamp_paths = (stamp_data or {}).get('paths') or []
-            if is_cmd_verify and isinstance(stamp_cwd, str) and stamp_cwd:
-                cov_base_dir: Path | None = Path(stamp_cwd)
-            elif not is_cmd_verify and stamp_paths and isinstance(stamp_paths[0], str):
-                cov_base_dir = Path(stamp_paths[0])
+            if not is_cmd_verify and stamp_paths and isinstance(stamp_paths[0], str):
+                cov_base_dir: Path | None = Path(stamp_paths[0])
+            elif isinstance(stamp_cwd, str) and stamp_cwd:
+                cov_base_dir = Path(stamp_cwd)
             else:
                 cov_base_dir = None
             cov_err, cov_note, cov_unaudited = _check_coverage(
                 m_data,
                 is_cmd_verify=is_cmd_verify,
-                cmd_str=(stamp_data or {}).get('cmd'),
                 cov_base_dir=cov_base_dir,
                 rerun_tool=rerun_info.get('clean_tool'),
                 rerun_coverage=rerun_info.get('clean_coverage'),
