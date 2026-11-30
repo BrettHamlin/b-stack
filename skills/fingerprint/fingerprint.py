@@ -438,6 +438,7 @@ def summarize(
     prev_run = runs[-1] if runs else None
     prev_keys: set[str] = set()
     prev_fail_ids: set[str] = set()
+    prev_fail_stage: dict[str, str] = {}
     prev_pass_ids: set[str] = set()
     if prev_run is not None:
         validate_run(prev_run, 'previous')
@@ -447,6 +448,7 @@ def summarize(
                 for pid in prev_group.get('ids', []):
                     if isinstance(pid, str):
                         prev_fail_ids.add(pid)
+                        prev_fail_stage[pid] = prev_group['key'].split(' | ', 1)[0]
         for pid in prev_run.get('pass_ids', []):
             if isinstance(pid, str):
                 prev_pass_ids.add(pid)
@@ -454,6 +456,7 @@ def summarize(
     same_inputs = prev_run is None or current_ids == (prev_fail_ids | prev_pass_ids)
     if not same_inputs:
         prev_fail_ids = set()
+        prev_fail_stage = {}
         prev_pass_ids = set()
 
     groups_out: list[dict[str, Any]] = []
@@ -491,15 +494,26 @@ def summarize(
             if key in prev_keys:
                 entry['status'] = 'SEEN'
             else:
-                from_failing = sum(1 for i in ids if i in prev_fail_ids)
-                from_passing = sum(1 for i in ids if i in prev_pass_ids)
-                unknown = count - from_failing - from_passing
+                # Masking: it failed last run at an earlier stage, so this stage was "can't tell".
+                # Regression: it passed last run, or failed at a later stage, so this stage used to match.
+                # Same stage: it failed here before too, in a different way.
+                since = {'masking': 0, 'regression': 0, 'same_stage': 0, 'unknown': 0}
+                stage = key.split(' | ', 1)[0]
+                for item in items:
+                    order = [st.get('name') for st in item['stages']]
+                    before = prev_fail_stage.get(item['id'])
+                    if item['id'] in prev_pass_ids:
+                        since['regression'] += 1
+                    elif before is None or before not in order:
+                        since['unknown'] += 1
+                    elif order.index(before) < order.index(stage):
+                        since['masking'] += 1
+                    elif order.index(before) > order.index(stage):
+                        since['regression'] += 1
+                    else:
+                        since['same_stage'] += 1
                 entry['status'] = 'NEW'
-                entry['since'] = {
-                    'from_failing': from_failing,
-                    'from_passing': from_passing,
-                    'unknown': unknown,
-                }
+                entry['since'] = since
         groups_out.append(entry)
 
     warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit,
@@ -542,7 +556,9 @@ def format_table(result: dict[str, Any], has_since: bool) -> str:
                     status_text = 'SEEN'
                 else:
                     info = group['since']
-                    parts = [f'masking: {info["from_failing"]}', f'regression: {info["from_passing"]}']
+                    parts = [f'masking: {info["masking"]}', f'regression: {info["regression"]}']
+                    if info['same_stage']:
+                        parts.append(f'same stage: {info["same_stage"]}')
                     if info['unknown']:
                         parts.append(f'new: {info["unknown"]}')
                     status_text = f'NEW ({", ".join(parts)})'

@@ -2685,16 +2685,40 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(by_key['parse | - | changed | x100']['status'], 'SEEN')
         self.assertEqual(by_key['emit | - | changed | 0-15 len=0']['status'], 'NEW')
         self.assertEqual(by_key['emit | - | changed | 0-15 len=0']['since'],
-                         {'from_failing': 2, 'from_passing': 0, 'unknown': 0})
+                         {'masking': 2, 'regression': 0, 'same_stage': 0, 'unknown': 0})
         self.assertEqual(by_key['emit | - | error | ValueError']['status'], 'NEW')
         self.assertEqual(by_key['emit | - | error | ValueError']['since'],
-                         {'from_failing': 0, 'from_passing': 1, 'unknown': 0})
+                         {'masking': 0, 'regression': 1, 'same_stage': 0, 'unknown': 0})
 
         table = self.run_fp(run2, '--since', str(prev_file))
         self.assertEqual(table.returncode, 0, table.stderr)
         self.assertIn('SEEN', table.stdout)
         self.assertIn('NEW (masking: 2, regression: 0)', table.stdout)
         self.assertIn('NEW (masking: 0, regression: 1)', table.stdout)
+
+    def test_failing_later_before_and_earlier_now_is_a_regression(self) -> None:
+        stage = lambda name, e, a: {'name': name, 'expected': e, 'actual': a, 'error': None}
+        before = [
+            {'id': 'r1', 'tags': [], 'stages': [stage('parse', 1, 1), stage('emit', 'x', 'y')]},
+            {'id': 's1', 'tags': [], 'stages': [stage('parse', 1, 2)]},
+        ]
+        prev = self.run_json(before)
+        prev_file = self.root / 'order_prev.json'
+        prev_file.write_text(json.dumps(prev), encoding='utf-8')
+        # r1 matched at parse and failed at emit; now parse itself is wrong (the fix broke parse).
+        # s1 failed at parse by +1 and still fails at parse, now by x100 (same stage, different way).
+        after = [
+            {'id': 'r1', 'tags': [], 'stages': [stage('parse', 1, 9), stage('emit', 'x', 'y')]},
+            {'id': 's1', 'tags': [], 'stages': [stage('parse', 1, 100)]},
+        ]
+        result = self.run_json(after, '--since', str(prev_file))
+        by_key = {g['key']: g for g in result['groups']}
+        self.assertEqual(by_key['parse | - | changed | +8']['since'],
+                         {'masking': 0, 'regression': 1, 'same_stage': 0, 'unknown': 0})
+        self.assertEqual(by_key['parse | - | changed | x100']['since'],
+                         {'masking': 0, 'regression': 0, 'same_stage': 1, 'unknown': 0})
+        table = self.run_fp(after, '--since', str(prev_file))
+        self.assertIn('NEW (masking: 0, regression: 0, same stage: 1)', table.stdout)
 
     def test_deterministic_output_and_invalid_input_exits_2(self) -> None:
         data = [
@@ -2778,7 +2802,7 @@ class FingerprintTests(unittest.TestCase):
         self.assertNotIn('SPLIT', types)
         self.assertNotIn('MERGE', types)
         new_group = next(g for g in r2['groups'] if g['status'] == 'NEW')
-        self.assertEqual(new_group['since'], {'from_failing': 0, 'from_passing': 0, 'unknown': 1})
+        self.assertEqual(new_group['since'], {'masking': 0, 'regression': 0, 'same_stage': 0, 'unknown': 1})
         table = self.run_fp(fresh, '--since', str(r1_path))
         self.assertIn('WARNING INPUTS DIFFER', table.stdout)
 
