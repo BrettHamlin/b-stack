@@ -5190,6 +5190,48 @@ class TestCheckpointGenerator(unittest.TestCase):
             self.assertEqual(by_label[f'name:lead_{u_name}'], f'{ch}Abc')
             self.assertEqual(by_label[f'name:trail_{u_name}'], f'Abc{ch}')
 
+    def test_number_edges_reach_negative_odd_floor_ties(self) -> None:
+        # Half-up rounding (floor(x + 0.5)) and Python's round() differ only on some ties; on negative
+        # odd-floor ties they differ where positive ties do not, so the valid tier must reach them.
+        import math
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'rate': 1.25, 'cents': 3}
+        muts = generate_edge_mutations(base, infer_shape([base]), tier='valid')
+        rates = [m['rate'] for m, lbl in muts if lbl.startswith('rate:') and isinstance(m['rate'], float)]
+        cents = [m['cents'] for m, lbl in muts if lbl.startswith('cents:') and isinstance(m['cents'], int)]
+
+        def differs(v: float) -> bool:
+            return round(v) != math.floor(v + 0.5)
+
+        self.assertTrue(any(v < 0 and differs(v) for v in rates), rates)
+        self.assertTrue(any(v > 0 and differs(v) for v in rates), rates)
+        self.assertTrue(any(v < 0 and differs(v / 10) for v in cents), cents)
+        self.assertTrue(any(v > 0 and differs(v / 10) for v in cents), cents)
+
+    def test_generated_jsonl_rows_survive_line_separator_edges(self) -> None:
+        # A U+2028 edge value written raw would split its row under str.splitlines().
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry', 'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'code': 'Abc'}}) + '\n', encoding='utf-8')
+            out = tdp / 'inputs.jsonl'
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path), '--samples', str(samples_path),
+                 '--tier', 'valid', '--no-coverage', '-n', '200', '-o', str(out)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            text = out.read_text(encoding='utf-8')
+            self.assertIn('\\u2028', text)
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            self.assertTrue(any('\u2028' in r['req']['code'] for r in rows))
+
     def test_valid_and_malformed_tier_contents(self) -> None:
         from checkpoints.generator.mutate import generate_edge_mutations
         from checkpoints.generator.shape import infer_shape
