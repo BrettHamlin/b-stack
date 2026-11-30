@@ -44,6 +44,7 @@ const lines = fs
   .split("\n")
   .filter((l) => l.trim().length > 0);
 
+const isIso = isoFlag === "--isolated-from" && Boolean(isoPath);
 for (const line of lines) {
   const row = JSON.parse(line) as { id: string; case: string };
   begin(row.id);
@@ -60,7 +61,7 @@ for (const line of lines) {
       inf: Number.POSITIVE_INFINITY,
       ninf: Number.NEGATIVE_INFINITY,
       bytes: new Uint8Array([0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]),
-    });
+    }, null, isIso ? { isolated: false, isolatedReason: "no earlier checkpoint" } : undefined);
     checkpoint("ordering", {
       uni: { "\u{1F600}": 1, "\uFFFD": 2 },
       str_set: new Set(["\u{1F600}", "\uFFFD"]),
@@ -82,7 +83,7 @@ for (const line of lines) {
       nested: { secret: "x", ok: 2 },
     });
     checkpoint("step", 10);
-    checkpoint("mid", { k: "v" });
+    checkpoint("mid", { k: "v" }, null, isIso ? { isolated: true } : undefined);
     checkpoint("step", 20);
     checkpoint("flag", true);
     checkpoint("label", "hi");

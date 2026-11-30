@@ -226,7 +226,7 @@ def check_one_recorder(
                     if by_name.get(pcase['unchanged_checkpoint']) != pcase['unchanged_value']:
                         errors.append(f'{label}: perturb {spec!r} unexpectedly altered {pcase["unchanged_checkpoint"]}')
 
-        # 3. Isolated mode sidecar check
+        # 3. Isolated mode sidecar + per-checkpoint isolation marks check
         iso_out = tmp / 'isolated.jsonl'
         runner(contract_path, inputs_path, iso_out, perturb=None, isolated_from=out_path)
         iso_meta_file = common.meta_path(iso_out)
@@ -240,6 +240,18 @@ def check_one_recorder(
                 errors.append(f'{label}: isolated meta.isolated_from_sha mismatch')
             if 'entry_check' in iso_meta:
                 errors.append(f'{label}: isolated meta should omit entry_check, got {iso_meta["entry_check"]!r}')
+        if iso_out.is_file():
+            iso_recs = common.load_jsonl(iso_out)
+            c1 = next((r for r in iso_recs if r['id'] == 'c-001'), None)
+            if c1 is None:
+                errors.append(f'{label}: isolated run missing c-001')
+            else:
+                cps = {c['name']: c for c in c1.get('checkpoints', [])}
+                prim = cps.get('primitives', {})
+                if prim.get('isolated') is not False or not isinstance(prim.get('isolated_reason'), str) or not prim['isolated_reason'].strip():
+                    errors.append(f'{label}: isolated run primitives must record isolated=false and non-empty isolated_reason')
+                if label != 'python' and cps.get('mid', {}).get('isolated') is not True:
+                    errors.append(f'{label}: isolated run mid must record explicit isolated=true in JSONL')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return errors

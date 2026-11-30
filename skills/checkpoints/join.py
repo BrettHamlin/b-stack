@@ -351,7 +351,7 @@ def _load_capture_meta(capture_path: str | Path, label: str) -> dict[str, Any]:
     mpath = meta_path(capture_path)
     if not mpath.is_file():
         raise CheckpointsError(
-            f'missing {label} capture sidecar {mpath}; capture with capture_py.py -o or record.ts with setContract()'
+            f'missing {label} capture sidecar {mpath}; capture with capture_py.py -o, record.ts, record.swift, or another conformant recorder'
         )
     try:
         data = json.loads(mpath.read_text(encoding='utf-8'))

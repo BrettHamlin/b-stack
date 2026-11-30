@@ -509,10 +509,46 @@ public func isPlainJSONValue(_ value: Any?) -> Bool {
     return false
 }
 
+private func extractViewOrIgnore(_ parsed: JSONValue) -> [String: String] {
+    var out: [String: String] = [:]
+    guard case .object(let obj) = parsed else { return out }
+    var hasSharedIgnore = false
+    if case .array(let ign) = obj["ignore"], !ign.isEmpty {
+        hasSharedIgnore = true
+    }
+    if case .array(let cps) = obj["checkpoints"] {
+        for cp in cps {
+            guard case .object(let cpObj) = cp, case .string(let name) = cpObj["name"] else { continue }
+            var hasOwnIgnore = false
+            if case .array(let cpIgn) = cpObj["ignore"], !cpIgn.isEmpty {
+                hasOwnIgnore = true
+            }
+            var hasView = false
+            if case .string(let v) = cpObj["view"], !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                hasView = true
+            }
+            if hasView || hasSharedIgnore || hasOwnIgnore {
+                out[name] = "previous checkpoint is recorded through a view or ignore, not its real value"
+            }
+        }
+    }
+    return out
+}
+
 public struct OldCapture {
     public let byId: [String: [[String: Any]]]
+    private let viewOrIgnoreByName: [String: String]
+
+    public init(byId: [String: [[String: Any]]], viewOrIgnoreByName: [String: String] = [:]) {
+        self.byId = byId
+        self.viewOrIgnoreByName = viewOrIgnoreByName
+    }
 
     public func get(_ id: String, _ stageName: String) -> (value: Any?, reason: String?) {
+        let base = String(stageName.split(separator: "#", maxSplits: 1).first ?? Substring(stageName))
+        if let blocked = viewOrIgnoreByName[base] {
+            return (nil, blocked)
+        }
         guard let cps = byId[id] else {
             return (nil, "input id not found in old capture")
         }
@@ -533,7 +569,7 @@ public struct OldCapture {
     }
 }
 
-public func loadOldCapture(_ path: String) throws -> OldCapture {
+public func loadOldCapture(_ path: String, contractPath: String? = nil) throws -> OldCapture {
     var byId: [String: [[String: Any]]] = [:]
     let text = try String(contentsOfFile: path, encoding: .utf8)
     for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -545,7 +581,13 @@ public func loadOldCapture(_ path: String) throws -> OldCapture {
             byId[id] = cps
         }
     }
-    return OldCapture(byId: byId)
+    let viewOrIgnore: [String: String]
+    if let cp = contractPath {
+        viewOrIgnore = extractViewOrIgnore(try parseJSONFile(cp))
+    } else {
+        viewOrIgnore = CheckpointRecorder.shared.viewOrIgnoreByName
+    }
+    return OldCapture(byId: byId, viewOrIgnoreByName: viewOrIgnore)
 }
 
 public struct CheckpointEvent {
@@ -570,6 +612,7 @@ public final class CheckpointRecorder {
     private var perturbMode: String?
     private var notIsolatedByName: [String: String] = [:]
     private var ignoreByName: [String: [String]] = [:]
+    internal var viewOrIgnoreByName: [String: String] = [:]
     private var recordCount: Int = 0
     private var entryChecked: Int = 0
     private var entryDisagreements: [String] = []
@@ -577,6 +620,7 @@ public final class CheckpointRecorder {
     private var lastId: String?
     private var currentEvents: [CheckpointEvent] = []
     private var currentCallCounts: [String: Int] = [:]
+    public private(set) var hasError: Bool = false
 
     public init() {}
 
@@ -627,6 +671,7 @@ public final class CheckpointRecorder {
 
         var sharedIgnore: [String] = []
         ignoreByName = [:]
+        viewOrIgnoreByName = extractViewOrIgnore(parsed)
         if case .object(let obj) = parsed {
             if case .object(let ser) = obj["serialize"], case .int(let d) = ser["max_depth"] {
                 setMaxDepth(Int(d))
@@ -669,6 +714,7 @@ public final class CheckpointRecorder {
         currentId = id
         currentEvents = []
         currentCallCounts = [:]
+        hasError = false
     }
 
     public func confirmEntry(_ matches: Bool) {
@@ -696,7 +742,8 @@ public final class CheckpointRecorder {
         _ value: T,
         error: String?,
         isolated: Bool?,
-        isolatedReason: String?
+        isolatedReason: String?,
+        view: ((T) -> Any?)? = nil
     ) -> T {
         precondition(currentId != nil, "checkpoint() called before begin(id)")
         let occ = (currentCallCounts[name] ?? 0) + 1
@@ -707,20 +754,23 @@ public final class CheckpointRecorder {
         if unisolated && notIsolatedByName[name] == nil {
             notIsolatedByName[name] = isoReason
         }
+        let isoEventFlag: Bool? = (isolated == true) ? true : (unisolated ? false : nil)
 
         if let err = error {
+            hasError = true
             currentEvents.append(CheckpointEvent(
                 name: name,
                 value: .null,
                 error: err,
-                isolated: unisolated ? false : nil,
+                isolated: isoEventFlag,
                 isolatedReason: unisolated ? isoReason : nil
             ))
             return value
         }
 
         let patterns = ignoreByName[name] ?? []
-        var cleanSerialized = serializeCheckpointValue(value, maxDepth: maxDepth)
+        let toSerialize: Any? = view != nil ? view!(value) : value
+        var cleanSerialized = serializeCheckpointValue(toSerialize, maxDepth: maxDepth)
         if !patterns.isEmpty {
             cleanSerialized = applyIgnore(cleanSerialized, patterns: patterns)
         }
@@ -728,7 +778,10 @@ public final class CheckpointRecorder {
         var returned = value
 
         if let spec = activePerturb(), spec.name == name, (spec.occ == nil || spec.occ == occ) {
-            if let live = perturbLive(value) {
+            if view != nil {
+                recorded = perturbSerialized(cleanSerialized)
+                perturbMode = "recorded"
+            } else if let live = perturbLive(value) {
                 var liveSerialized = serializeCheckpointValue(live, maxDepth: maxDepth)
                 if !patterns.isEmpty {
                     liveSerialized = applyIgnore(liveSerialized, patterns: patterns)
@@ -752,10 +805,41 @@ public final class CheckpointRecorder {
             name: name,
             value: recorded,
             error: nil,
-            isolated: unisolated ? false : nil,
+            isolated: isoEventFlag,
             isolatedReason: unisolated ? isoReason : nil
         ))
         return returned
+    }
+
+    @discardableResult
+    public func stage<T>(
+        _ name: String,
+        isolated: Bool? = nil,
+        isolatedReason: String? = nil,
+        view: ((T) -> Any?)? = nil,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        do {
+            let value = try body()
+            return _recordCheckpoint(name, value, error: nil, isolated: isolated, isolatedReason: isolatedReason, view: view)
+        } catch {
+            let unisolated = (isolated == false)
+            let isoReason = isolatedReason ?? "not isolated"
+            if unisolated && notIsolatedByName[name] == nil {
+                notIsolatedByName[name] = isoReason
+            }
+            let isoEventFlag: Bool? = (isolated == true) ? true : (unisolated ? false : nil)
+            currentCallCounts[name] = (currentCallCounts[name] ?? 0) + 1
+            hasError = true
+            currentEvents.append(CheckpointEvent(
+                name: name,
+                value: .null,
+                error: errorText(error),
+                isolated: isoEventFlag,
+                isolatedReason: unisolated ? isoReason : nil
+            ))
+            throw error
+        }
     }
 
     @discardableResult
@@ -764,9 +848,10 @@ public final class CheckpointRecorder {
         _ value: T,
         error: String? = nil,
         isolated: Bool? = nil,
-        isolatedReason: String? = nil
+        isolatedReason: String? = nil,
+        view: ((T) -> Any?)? = nil
     ) -> T {
-        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason)
+        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason, view: view)
     }
 
     @discardableResult
@@ -775,9 +860,10 @@ public final class CheckpointRecorder {
         _ value: Any?,
         error: String? = nil,
         isolated: Bool? = nil,
-        isolatedReason: String? = nil
+        isolatedReason: String? = nil,
+        view: ((Any?) -> Any?)? = nil
     ) -> Any? {
-        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason)
+        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason, view: view)
     }
 
     private func numberCheckpoints(_ events: [CheckpointEvent]) -> [CheckpointEvent] {
@@ -865,7 +951,9 @@ public final class CheckpointRecorder {
                 "name": .string(ev.name),
                 "value": ev.value,
             ]
-            if ev.isolated == false {
+            if ev.isolated == true {
+                obj["isolated"] = .bool(true)
+            } else if ev.isolated == false {
                 obj["isolated"] = .bool(false)
                 if let r = ev.isolatedReason {
                     obj["isolated_reason"] = .string(r)

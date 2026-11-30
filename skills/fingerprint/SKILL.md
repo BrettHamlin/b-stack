@@ -135,7 +135,7 @@ When handing out work from a fingerprint run, write `groups.json` so `audit.py` 
 Take every number and every "matches" claim from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
 
 - **Masking & isolated sweep:** for each group, name the later groups it can hide, and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated, and any input whose old value couldn't reach the new side exactly, such as a number the new language rounds when it parses; leave those out of isolated counts). Say which inputs never reach the later stages (the old code rejects them first), so the later stages' clean results only cover the rest.
-- **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json`.
+- **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json` (for Python old sides) or from the old language's coverage tool (for non-Python old sides; see [checkpoints](../checkpoints/SKILL.md)).
 - **Directed probes & not covered:** note which bugs came from directed input-handling batches, what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger found by reading examples rather than by a tag. A case probed by hand outside an audited sweep is listed as probed, not covered.
 
 Later runs, with history:

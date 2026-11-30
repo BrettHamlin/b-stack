@@ -192,8 +192,8 @@ def _run_external_capture(
     *,
     perturb: str | None = None,
     cwd: Path | None = None,
-) -> tuple[list[dict[str, Any]], str, str]:
-    """Run an external old-side recorder command into a temp file and return (records, output_sha, perturb_mode)."""
+) -> tuple[list[dict[str, Any]], str, str, str | None]:
+    """Run an external old-side recorder command into a temp file and return (records, output_sha, perturb_mode, tool)."""
     tmp_dir = Path(tempfile.mkdtemp(prefix='cp-verify-cmd-'))
     try:
         out_path = tmp_dir / 'capture.jsonl'
@@ -218,15 +218,19 @@ def _run_external_capture(
         if not out_path.is_file():
             raise CheckpointsError(f'--cmd did not write capture output to {out_path}')
         p_mode = 'recorded'
+        tool_name: str | None = None
         m_path = meta_path(out_path)
         if m_path.is_file():
             try:
                 m_data = json.loads(m_path.read_text(encoding='utf-8'))
-                if isinstance(m_data, dict) and m_data.get('perturb_mode') in ('live', 'recorded'):
-                    p_mode = m_data['perturb_mode']
+                if isinstance(m_data, dict):
+                    if m_data.get('perturb_mode') in ('live', 'recorded'):
+                        p_mode = m_data['perturb_mode']
+                    if isinstance(m_data.get('tool'), str) and m_data['tool'].strip():
+                        tool_name = m_data['tool'].strip()
             except (OSError, json.JSONDecodeError):
                 pass
-        return load_jsonl(out_path), sha256_file(out_path), p_mode
+        return load_jsonl(out_path), sha256_file(out_path), p_mode, tool_name
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -242,8 +246,8 @@ def verify_contract_cmd(
 ) -> dict[str, Any]:
     """Verify a contract against any language's old-side recorder via --cmd and CHECKPOINTS_PERTURB."""
     NONDET_FIELDS.clear()
-    clean1, clean1_sha, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
-    clean2, _, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
+    clean1, clean1_sha, _, clean1_tool = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
+    clean2, _, _, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
     nondet = _find_nondeterministic(clean1, clean2)
 
     results: list[dict[str, Any]] = []
@@ -270,7 +274,7 @@ def verify_contract_cmd(
             })
             continue
 
-        perturbed, _, p_mode = _run_external_capture(cmd_template, contract_path, inputs_path, perturb=cp_name, cwd=cwd)
+        perturbed, _, p_mode, _ = _run_external_capture(cmd_template, contract_path, inputs_path, perturb=cp_name, cwd=cwd)
         results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs), perturbation=p_mode))
 
     ok = all(r['status'] == 'OK' for r in results) and not nondet
@@ -279,6 +283,7 @@ def verify_contract_cmd(
         'inputs': len(inputs),
         'ok': ok,
         'clean_sha': clean1_sha,
+        'clean_tool': clean1_tool,
         'checkpoints': results,
     }
 
@@ -382,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
                 'inputs_count': len(inputs),
                 'cmd': args.cmd,
                 'cmd_cwd': str(Path.cwd().resolve()),
+                'cmd_tool': result.get('clean_tool'),
                 'paths': [],
                 'result': 'pass' if result['ok'] else 'fail',
                 'checkpoints': [

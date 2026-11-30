@@ -97,9 +97,9 @@ def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
     return None
 
 
-def _check_coverage(m_data: dict[str, Any], *, is_cmd_verify: bool = False) -> tuple[str | None, str]:
+def _check_coverage(m_data: dict[str, Any], *, is_cmd_verify: bool = False, cmd_tool: Any = None) -> tuple[str | None, str]:
     cov = m_data.get('coverage')
-    if cov is None and is_cmd_verify:
+    if cov is None and is_cmd_verify and isinstance(cmd_tool, str) and cmd_tool.strip() and cmd_tool != 'capture_py':
         return None, ''
     if not isinstance(cov, dict):
         return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', ''
@@ -192,15 +192,19 @@ def _recheck_verify(
 
     rerun_result = 'pass' if rerun.get('ok') else 'fail'
     stamp_cps = stamp_data.get('checkpoints', [])
-    has_pert = any(isinstance(c, dict) and 'perturbation' in c for c in stamp_cps)
-    if has_pert:
-        rerun_cps = [{'name': c['name'], 'status': c['status'], 'perturbation': c.get('perturbation')} for c in rerun.get('checkpoints', [])]
-    else:
-        rerun_cps = [{'name': c['name'], 'status': c['status']} for c in rerun.get('checkpoints', [])]
+    rerun_cps = [
+        {'name': c['name'], 'status': c['status'], 'perturbation': c.get('perturbation')}
+        for c in rerun.get('checkpoints', [])
+    ]
     if rerun_result != stamp_data.get('result') or rerun_cps != stamp_cps:
         res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})')
     elif rerun_result != 'pass':
         res = ('FAIL', 'verify.py rerun did not pass')
+    elif cmd_raw is not None and rerun.get('clean_tool') != stamp_data.get('cmd_tool'):
+        res = (
+            'FAIL',
+            f'verify.py --cmd recorder tool ({rerun.get("clean_tool")!r}) disagreed with stamp ({stamp_data.get("cmd_tool")!r})',
+        )
     elif cmd_raw is not None and old_sha is not None and rerun.get('clean_sha') != old_sha:
         res = (
             'FAIL',
@@ -342,7 +346,8 @@ def audit_run(
         saw_isolated = saw_isolated or is_isolated
         entry_err = None if is_isolated else _check_entry_check(m_data, side)
         is_cmd_verify = isinstance((stamp_data or {}).get('cmd'), str) and bool((stamp_data or {}).get('cmd', '').strip())
-        cov_err, cov_note = _check_coverage(m_data, is_cmd_verify=is_cmd_verify) if side == 'old' else (None, '')
+        cmd_tool = (stamp_data or {}).get('cmd_tool') if is_cmd_verify else None
+        cov_err, cov_note = _check_coverage(m_data, is_cmd_verify=is_cmd_verify, cmd_tool=cmd_tool) if side == 'old' else (None, '')
         if m_data.get('unverified') is True:
             add(check_name, 'FAIL', f'{side} capture ran with --unverified')
         elif c_sha is not None and m_data.get('contract_sha') != c_sha:
@@ -596,22 +601,39 @@ def _first_failure(res: dict[str, Any]) -> str:
     return 'audit failed'
 
 
-def _unisolated_later_stages(new_path: Path, iso_meta: dict[str, Any] | None) -> set[str]:
+def _unisolated_later_stages(new_path: Path) -> set[str]:
     """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed:
-    read from per-checkpoint `isolated: false` in the capture JSONL when the recorder tracks isolation
-    (sidecar includes `not_isolated` list), or conservatively every later stage when a recorder does not."""
+    derived strictly from the hash-checked JSONL. Every isolated occurrence must carry explicit `isolated: true`;
+    both `isolated: false` and absent markers count as unisolated."""
     out: set[str] = set()
     if not new_path.is_file():
         return out
-    tracks_isolation = isinstance((iso_meta or {}).get('not_isolated'), list)
     for line in new_path.read_text(encoding='utf-8').splitlines():
         if not line.strip():
             continue
         cps = json.loads(line).get('checkpoints') or []
         for cp in cps[1:]:
-            if not tracks_isolation or cp.get('isolated') is False:
+            if cp.get('isolated') is not True:
                 out.add(str(cp.get('name')))
     return out
+
+
+def _unisolated_summary_from_jsonl(new_path: Path) -> list[tuple[str, str]]:
+    """Derive [(base_stage_name, reason)] for every checkpoint occurrence not marked `isolated: true` in the JSONL."""
+    reasons: dict[str, str] = {}
+    if not new_path.is_file():
+        return []
+    for line in new_path.read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        cps = json.loads(line).get('checkpoints') or []
+        for cp in cps:
+            if cp.get('isolated') is not True:
+                base = str(cp.get('name', '')).split('#', 1)[0]
+                if base and base not in reasons:
+                    reason = cp.get('isolated_reason')
+                    reasons[base] = str(reason) if isinstance(reason, str) and reason.strip() else 'not marked isolated'
+    return sorted(reasons.items())
 
 
 def _same_input_stages(run_dir: Path) -> set[str]:
@@ -684,18 +706,15 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
         # A stage the isolated sweep could not feed keeps only the comparisons where every earlier stage
         # already agreed, so its own bug can hide behind an earlier one. Which stages ran unisolated comes
         # from the capture itself (hash-chained), and each must be compared on the same input somewhere audited.
-        iso_meta, _ = _read_json(meta_path(iso_dir / 'new.jsonl'))
-        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl', iso_meta)
+        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl')
         compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
         missing = sorted(n for n in unisolated if n not in compared)
-        skipped = (iso_meta or {}).get('not_isolated')
+        skipped = _unisolated_summary_from_jsonl(iso_dir / 'new.jsonl')
         if missing:
             add('not_isolated', 'FAIL', f'later stages ran unisolated and were never compared on the same input in run/ or directed/: '
                 f'{", ".join(missing)}; fix the earlier stage that differs, or add a directed probe where the earlier stages agree')
-        elif isinstance(skipped, list) and skipped:
-            add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
-        elif iso_meta is not None and not isinstance(skipped, list):
-            add('not_isolated', 'NOTE', f'the new side did not list unisolated stages ({iso_meta.get("tool")}); list them in the hand-back')
+        elif skipped:
+            add('not_isolated', 'NOTE', '; '.join(f'{name} ({reason})' for name, reason in skipped))
 
     # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
     if not dir_dir.is_dir():

@@ -9,9 +9,10 @@ export interface CheckpointEvent {
   isolated_reason?: string;
 }
 
-export interface CheckpointOptions {
+export interface CheckpointOptions<T = unknown> {
   isolated?: boolean;
   isolatedReason?: string;
+  view?: (value: T) => unknown;
 }
 
 export interface CaptureRecord {
@@ -60,6 +61,7 @@ let currentId: string | null = null;
 let lastId: string | null = null;
 let currentEvents: CheckpointEvent[] = [];
 let currentCallCounts = new Map<string, number>();
+let currentHasError = false;
 
 export function setMaxDepth(depth: number): void {
   if (!Number.isInteger(depth) || depth < 1) {
@@ -134,6 +136,7 @@ export function contractSha(path: string): string {
 // Field paths the contract says to drop, per checkpoint name (top-level "ignore" first, then the
 // checkpoint's own), applied after serialization exactly as capture_py.py does.
 let ignoreByName = new Map<string, string[]>();
+let viewOrIgnoreByName = new Map<string, string>();
 
 function parseIgnorePath(pattern: string): string[] {
   const tokens: string[] = [];
@@ -184,6 +187,23 @@ export function applyIgnore(value: unknown, patterns: string[] | undefined): unk
   return out;
 }
 
+function extractViewOrIgnore(contract: Record<string, unknown>): Map<string, string> {
+  const out = new Map<string, string>();
+  const shared: string[] = Array.isArray(contract.ignore) ? (contract.ignore as string[]) : [];
+  const cps = Array.isArray(contract.checkpoints) ? (contract.checkpoints as Array<Record<string, unknown>>) : [];
+  for (const cp of cps) {
+    const name = String(cp.name ?? "");
+    if (!name) continue;
+    const own: string[] = Array.isArray(cp.ignore) ? (cp.ignore as string[]) : [];
+    const hasView = typeof cp.view === "string" && cp.view.trim().length > 0;
+    const hasIgnore = shared.length > 0 || own.length > 0;
+    if (hasView || hasIgnore) {
+      out.set(name, "previous checkpoint is recorded through a view or ignore, not its real value");
+    }
+  }
+  return out;
+}
+
 export function setContract(path: string): string {
   contractHash = contractSha(path);
   const contract = JSON.parse(fs.readFileSync(path, "utf8"));
@@ -195,6 +215,7 @@ export function setContract(path: string): string {
     const own: string[] = Array.isArray(cp.ignore) ? cp.ignore : [];
     ignoreByName.set(cp.name, [...shared, ...own.filter((p) => !shared.includes(p))]);
   }
+  viewOrIgnoreByName = extractViewOrIgnore(contract);
   const stampPath = `${path}.verified.json`;
   verifyStampHash = fs.existsSync(stampPath) ? sha256Bytes(fs.readFileSync(stampPath)) : null;
   return contractHash;
@@ -363,7 +384,9 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
       finalName = `${ev.name}#${n}`;
     }
     const out: CheckpointEvent = { name: finalName, value: ev.value, error: ev.error };
-    if (ev.isolated === false) {
+    if (ev.isolated === true) {
+      out.isolated = true;
+    } else if (ev.isolated === false) {
       out.isolated = false;
       if (ev.isolated_reason !== undefined) out.isolated_reason = ev.isolated_reason;
     }
@@ -371,8 +394,8 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
   });
 }
 
-// The error text capture_py.py records: "<Type>: <message>" with the message trimmed, or just
-// "<Type>" when the message is empty. Name the error class after the Python exception.
+// The error text the format records: "<Type>: <message>" with the message trimmed, or just
+// "<Type>" when the message is empty. Name the error class after the old side's error type.
 export function errorText(err: unknown): string {
   const e = err as { name?: unknown; message?: unknown };
   // A subclass keeps name "Error" unless it sets one; fall back to the class name, as Python reports its type.
@@ -467,6 +490,11 @@ export function begin(id: string): void {
   currentId = id;
   currentEvents = [];
   currentCallCounts = new Map();
+  currentHasError = false;
+}
+
+export function hasError(): boolean {
+  return currentHasError;
 }
 
 export function isPlainJsonValue(value: unknown): boolean {
@@ -494,7 +522,7 @@ export interface OldCapture {
   get(id: string, stageName: string): OldStageLookup;
 }
 
-export function loadOldCapture(path: string): OldCapture {
+export function loadOldCapture(path: string, contractPath?: string): OldCapture {
   const byId = new Map<string, CheckpointEvent[]>();
   const raw = fs.readFileSync(path, "utf8").split("\n");
   for (const line of raw) {
@@ -503,9 +531,15 @@ export function loadOldCapture(path: string): OldCapture {
     const rec = JSON.parse(trimmed) as CaptureRecord;
     byId.set(rec.id, Array.isArray(rec.checkpoints) ? rec.checkpoints : []);
   }
+  const viewOrIgnore = contractPath
+    ? extractViewOrIgnore(JSON.parse(fs.readFileSync(contractPath, "utf8")))
+    : viewOrIgnoreByName;
   return {
     byId,
     get(id: string, stageName: string): OldStageLookup {
+      const base = stageName.split("#", 1)[0]!;
+      const blocked = viewOrIgnore.get(base);
+      if (blocked) return { ok: false, reason: blocked };
       const cps = byId.get(id);
       if (!cps) return { ok: false, reason: "input id not found in old capture" };
       const cp = cps.find((c) => c.name === stageName);
@@ -517,25 +551,39 @@ export function loadOldCapture(path: string): OldCapture {
   };
 }
 
+export function stage<T>(name: string, fn: () => T, opts?: CheckpointOptions<T>): T {
+  try {
+    const value = fn();
+    return checkpoint(name, value, null, opts);
+  } catch (err) {
+    checkpoint(name, null as unknown as T, errorText(err), opts);
+    throw err;
+  }
+}
+
 export function checkpoint<T>(
   name: string,
   value: T,
   error: string | null = null,
-  opts?: CheckpointOptions,
+  opts?: CheckpointOptions<T>,
 ): T {
   if (currentId === null) {
     throw new Error("checkpoint() called before begin(id)");
   }
   const occ = (currentCallCounts.get(name) ?? 0) + 1;
   currentCallCounts.set(name, occ);
-  const unisolated = opts?.isolated === false;
+  const isoFlag = opts?.isolated;
+  const unisolated = isoFlag === false;
   const isoReason = opts?.isolatedReason ?? "not isolated";
   if (unisolated && !notIsolatedByName.has(name)) {
     notIsolatedByName.set(name, isoReason);
   }
   if (error) {
+    currentHasError = true;
     const ev: CheckpointEvent = { name, value: null, error };
-    if (unisolated) {
+    if (isoFlag === true) {
+      ev.isolated = true;
+    } else if (unisolated) {
       ev.isolated = false;
       ev.isolated_reason = isoReason;
     }
@@ -543,25 +591,31 @@ export function checkpoint<T>(
     return value;
   }
   const patterns = ignoreByName.get(name);
-  const cleanSerialized = applyIgnore(serialize(value, defaultMaxDepth), patterns);
+  const viewFn = opts?.view;
+  const cleanSerialized = applyIgnore(serialize(viewFn ? viewFn(value) : value, defaultMaxDepth), patterns);
   let recorded = cleanSerialized;
   let returned: T = value;
   const spec = activePerturbSpec();
   if (spec && spec.name === name && (spec.occ === null || spec.occ === occ)) {
-    const live = perturbLive(value);
-    if (live.ok) {
-      const liveSerialized = applyIgnore(serialize(live.value, defaultMaxDepth), patterns);
-      if (canonicalJson(liveSerialized) !== canonicalJson(cleanSerialized)) {
-        recorded = liveSerialized;
-        returned = live.value as T;
-        if (perturbMode !== "recorded") perturbMode = "live";
+    if (viewFn) {
+      recorded = perturbSerialized(cleanSerialized);
+      perturbMode = "recorded";
+    } else {
+      const live = perturbLive(value);
+      if (live.ok) {
+        const liveSerialized = applyIgnore(serialize(live.value, defaultMaxDepth), patterns);
+        if (canonicalJson(liveSerialized) !== canonicalJson(cleanSerialized)) {
+          recorded = liveSerialized;
+          returned = live.value as T;
+          if (perturbMode !== "recorded") perturbMode = "live";
+        } else {
+          recorded = perturbSerialized(cleanSerialized);
+          perturbMode = "recorded";
+        }
       } else {
         recorded = perturbSerialized(cleanSerialized);
         perturbMode = "recorded";
       }
-    } else {
-      recorded = perturbSerialized(cleanSerialized);
-      perturbMode = "recorded";
     }
   }
   const ev: CheckpointEvent = {
@@ -569,7 +623,9 @@ export function checkpoint<T>(
     value: recorded,
     error: null,
   };
-  if (unisolated) {
+  if (isoFlag === true) {
+    ev.isolated = true;
+  } else if (unisolated) {
     ev.isolated = false;
     ev.isolated_reason = isoReason;
   }
@@ -585,7 +641,9 @@ export function end(outputPath?: string): string {
   const record: CaptureRecord = {
     checkpoints: numbered.map((ev) => {
       const item: Record<string, unknown> = { error: ev.error };
-      if (ev.isolated === false) {
+      if (ev.isolated === true) {
+        item.isolated = true;
+      } else if (ev.isolated === false) {
         item.isolated = false;
         if (ev.isolated_reason !== undefined) item.isolated_reason = ev.isolated_reason;
       }

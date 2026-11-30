@@ -380,7 +380,9 @@ def capture_records(
                 except Exception as exc:
                     if not state.error_recorded:
                         ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc)}
-                        if iso_flag is False:
+                        if iso_flag is True:
+                            ev['isolated'] = True
+                        elif iso_flag is False:
                             ev['isolated'] = False
                             ev['isolated_reason'] = iso_reason
                         state.events.append(ev)
@@ -405,7 +407,9 @@ def capture_records(
                         'value': serialized,
                         'error': None,
                     }
-                    if iso_flag is False:
+                    if iso_flag is True:
+                        ev['isolated'] = True
+                    elif iso_flag is False:
                         ev['isolated'] = False
                         ev['isolated_reason'] = iso_reason
                     state.events.append(ev)

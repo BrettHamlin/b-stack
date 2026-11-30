@@ -34,6 +34,7 @@ struct ConformanceDriver {
         }
         try rec.setOutput(outPath)
 
+        let isIso = isolatedFrom != nil
         let text = try String(contentsOfFile: inputsPath, encoding: .utf8)
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let data = Data(line.utf8)
@@ -54,7 +55,7 @@ struct ConformanceDriver {
                     "inf": Double.infinity,
                     "ninf": -Double.infinity,
                     "bytes": Data([0x00, 0x0F, 0xDE, 0xAD, 0xBE, 0xEF]),
-                ] as [String: Any])
+                ] as [String: Any], isolated: isIso ? false : nil, isolatedReason: isIso ? "no earlier checkpoint" : nil)
                 rec.checkpoint("ordering", [
                     "uni": ["\u{1F600}": 1, "\u{FFFD}": 2],
                     "str_set": Set(["\u{1F600}", "\u{FFFD}"]),
@@ -76,7 +77,7 @@ struct ConformanceDriver {
                     "nested": ["secret": "x", "ok": 2],
                 ] as [String: Any])
                 rec.checkpoint("step", 10)
-                rec.checkpoint("mid", ["k": "v"])
+                rec.checkpoint("mid", ["k": "v"], isolated: isIso ? true : nil)
                 rec.checkpoint("step", 20)
                 rec.checkpoint("flag", true)
                 rec.checkpoint("label", "hi")

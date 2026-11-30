@@ -53,13 +53,13 @@ A capture file (`old.jsonl` or `new.jsonl`) is UTF-8 text with one compact canon
 
 Rules:
 - Top-level keys are `checkpoints` and `id` (sorted by code point).
-- Each checkpoint entry has keys `error`, `name`, `value` (sorted by code point; on isolated sweeps, an unisolated checkpoint also includes `isolated: false` and `isolated_reason: <string>` in sorted code-point order):
+- Each checkpoint entry has keys `error`, `name`, `value` (sorted by code point; on isolated sweeps, isolated occurrences include `isolated: true`, and unisolated occurrences include `isolated: false` and `isolated_reason: <string>` in sorted code-point order):
   - `name`: stage name string.
   - `value`: serialized value (after `ignore` and optional perturbation), or `null` when `error` is non-null.
   - `error`: error string or `null`.
-  - `isolated` / `isolated_reason` (optional, isolated sweeps only): `isolated: false` and a short reason string when that checkpoint ran on the new side's own previous value instead of the old capture's value.
+  - `isolated` / `isolated_reason` (isolated sweeps): every stage occurrence actually fed from `old.jsonl` must carry explicit `isolated: true` in the JSONL; both `isolated: false` (with `isolated_reason`) and absent markers count as unisolated in `audit.py`.
 - **Repeated checkpoint numbering (`name#n`)**: within one input record, if a checkpoint name is recorded once, keep `name`. If it is recorded more than once, number all occurrences in call order as `name#1`, `name#2`, ... (1-based).
-- **Errors**: if a checkpoint raises/throws, record `value: null` and `error: "<Type>: <message>"` with leading/trailing whitespace trimmed from `<message>`, or `"<Type>"` alone when the message is empty. Stop recording further checkpoints for that input. If the entry fails outside any checkpoint, record the error on `"__entry__"`.
+- **Errors**: if a checkpoint raises/throws, record `value: null` and `error: "<Type>: <message>"` with leading/trailing whitespace trimmed from `<message>`, or `"<Type>"` alone when the message is empty. Stop recording further checkpoints for that input. If the entry fails outside any checkpoint, record the error on `"__entry__"`. Errors match across sides only when the error strings are identical, so the new side must emit the **old side's** error type names (whatever language the old side is written in).
 - **Output file reset**: starting a capture to a file path truncates the file so reruns never append duplicate ids (`join.py` rejects duplicate ids).
 
 ## 3. Serialization rules
@@ -117,11 +117,11 @@ To allow `verify.py` to test localization on any old-side language without langu
 ### Live vs recorded-value perturbation
 
 - **Live perturbation** (preferred): for JSON-like values that can be perturbed in place without breaking the host language's type system (`boolean`, finite `number`, `string`, `array`, plain object / non-empty string-keyed dict), perturb the live value, record its serialized (post-`ignore`) form, and return the perturbed live value so downstream stages see it. If an `ignore` path swallows the live change (the post-`ignore` serialized value is unchanged), fall back to recorded-value perturbation.
-- **Recorded-value perturbation** (fallback): for values that cannot be perturbed live (class/struct instances, `null`, `Date`, `bytes`, `Set`/`Map`, non-finite floats, or empty statically-typed collections in Swift), apply the table above to the serialized (post-`ignore`) JSON value and return the original live value unchanged.
+- **Recorded-value perturbation** (fallback): for values that cannot be perturbed live (class/struct instances, `null`, `Date`, `bytes`, `Set`/`Map`, non-finite floats, empty statically-typed collections in Swift, or checkpoints recorded through a `view` callback), apply the table above to the serialized (post-`ignore`) JSON value and return the original live value unchanged.
 
 What `OK` from `verify.py` means in each mode:
-- **Live perturbation** (harness forwards `checkpoint()`'s return value and the value is perturbed live, or Python `capture_py.py` plain `return` capture): `OK` proves the checkpoint is deterministic, visible, and **localized** (the planted change appeared first at this stage and downstream stages saw it without leaking back into an earlier stage).
-- **Recorded-value perturbation** (fallback above, Python `capture: "arg:..."`/`view`/`ignore`, or a harness that ignores `checkpoint()`'s return value): `OK` proves the checkpoint is **visible and deterministic only**, not that a change at that stage stays local downstream.
+- **Live perturbation** (`perturbation: "live"`): `OK` proves the checkpoint is deterministic, visible, and **localized** (the planted change appeared first at this stage and downstream stages saw it without leaking back into an earlier stage). Note: if a harness ignores `checkpoint()`'s return value, the recorder still reports `perturb_mode: "live"` because it returned the perturbed value; always forward `checkpoint()`'s return value (and verify forwarding by checking that downstream values change when perturbed).
+- **Recorded-value perturbation** (`perturbation: "recorded"`): `OK` proves the checkpoint is **visible and deterministic only**, not that a change at that stage stays local downstream.
 
 ## 5. Sidecar metadata (`<out>.meta.json`)
 
@@ -138,9 +138,9 @@ Every capture written to a file path `<out>` must also write `<out>.meta.json` c
 | `entry_check` | non-isolated runs | `{"checked": <int>, "disagreements": [<id>, ...]}`. `audit.py` requires `checked == records` and `disagreements == []`. |
 | `isolated` | isolated runs | `true` on isolated-stage sweeps (`entry_check` omitted unless checked). |
 | `isolated_from_sha` | isolated runs (required from **every** recorder) | SHA-256 of the `old.jsonl` file that fed the isolated stages. `audit.py` fails if missing or mismatched. |
-| `not_isolated` | isolated runs (recommended; written by `capture_py`, `record.ts`, `record.swift`) | List of `{"name": <str>, "reason": <str>}` for stages that ran unisolated. When present, `audit.py` reads per-checkpoint `isolated: false` from the capture JSONL; when absent, `audit.py` conservatively treats every stage after the first as unisolated. |
+| `not_isolated` | isolated runs (informational) | List of `{"name": <str>, "reason": <str>}` for stages that ran unisolated. `audit.py` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL, never from the sidecar. |
 | `perturb_mode` | when `CHECKPOINTS_PERTURB` matched | `"live"` if every matched occurrence was perturbed live and returned to the caller, else `"recorded"`. Read by `verify.py --cmd` to report and stamp `perturbation` per checkpoint. |
-| `coverage` | required when verified with `--path`; optional for `--cmd` | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
+| `coverage` | required for `--path` verifies and `--cmd` verifies whose recorder reports `tool: "capture_py"`; optional for other `--cmd` recorders | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
 
 ## 6. Conformance driver contract (`conformance/check_conformance.py --cmd`)
 
@@ -153,7 +153,7 @@ python3 skills/checkpoints/conformance/check_conformance.py --cmd '<your driver>
 Your driver receives:
 - `{contract}`, `{inputs}`, `{out}` (and env vars `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS`, `CHECKPOINTS_OUT`),
 - `CHECKPOINTS_PERTURB` when testing perturbation cases,
-- `--isolated-from <path>` appended to the command when testing isolated mode (in isolated mode, call `setIsolatedFrom(path)` and omit `confirmEntry`).
+- `--isolated-from <path>` appended to the command when testing isolated mode (in isolated mode, call `setIsolatedFrom(path)`, omit `confirmEntry`, mark `primitives` with `isolated: false` and `isolated_reason: "no earlier checkpoint"`, and mark `mid` with explicit `isolated: true` in the JSONL).
 
 For each line in `{inputs}`, read `id` and `case`:
 - `"all"`: emit checkpoints `primitives` (zero `0`, int `-42`, float `3.5`, bools `true`/`false`, `null`, string `'café "😀"\n\t\\'`, non-finite floats `NaN`/`+Inf`/`-Inf`, bytes `[0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]`), `ordering` (dict `uni` with keys `"\U0001F600": 1` and `"\uFFFD": 2`, set `str_set` of those two strings, set `int_set` of `{3, 1, 2}`, typed `Point` with fields `y: 2, x: 1`), `limits` (depth-3 nested `dict`, `arr`, `set`, and cyclic class `Node` with `label: "root"` and `next` pointing to itself), `ignored` (`trace: 99`, `keep: 1`, `items: [{tmp: 1, v: 2}]`, `nested: {secret: "x", ok: 2}`), `step` (`10`), `mid` (`{k: "v"}`), `step` (`20`), `flag` (`true`), `label` (`"hi"`), `items_list` (`[1, 2, 3]`), `empty_list` (`[]`), `empty_dict` (`{}`), `nil_val` (`null`).
