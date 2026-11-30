@@ -409,6 +409,22 @@ def universal_warnings(groups_out: list[dict[str, Any]], total: int) -> list[dic
     return warnings
 
 
+CALL_INDEX_RE = re.compile(r'#\d+$')
+
+
+def stage_base(name: str) -> str:
+    """A per-item stage is recorded as name#1, name#2, ...; the key uses the stage, not which call."""
+    return CALL_INDEX_RE.sub('', name)
+
+
+def first_failing_stage(record: dict[str, Any]) -> str | None:
+    """The full name (with any #n) of the first stage that errors or differs."""
+    for stage in record.get('stages', []):
+        if (stage.get('error') not in (None, '')) or not exact_equal(stage.get('expected'), stage.get('actual')):
+            return stage.get('name')
+    return None
+
+
 def fingerprint_record(record: dict[str, Any]) -> str | None:
     """Return the fingerprint key for a failing record, or None if all stages pass."""
     stages = record.get('stages')
@@ -417,7 +433,7 @@ def fingerprint_record(record: dict[str, Any]) -> str | None:
     for stage in stages:
         if not isinstance(stage, dict) or not isinstance(stage.get('name'), str):
             raise FingerprintError(f'record {record.get("id")!r}: each stage needs a string "name"')
-        name = stage['name']
+        name = stage_base(stage['name'])
         error = stage.get('error')
         if error is not None and error != '':
             if not isinstance(error, str):
@@ -598,10 +614,11 @@ def summarize(
         for prev_group in prev_run['groups']:
             if isinstance(prev_group, dict) and isinstance(prev_group.get('key'), str):
                 prev_keys.add(prev_group['key'])
+                exact = prev_group.get('first_stage') if isinstance(prev_group.get('first_stage'), dict) else {}
                 for pid in prev_group.get('ids', []):
                     if isinstance(pid, str):
                         prev_fail_ids.add(pid)
-                        prev_fail_stage[pid] = prev_group['key'].split(' | ', 1)[0]
+                        prev_fail_stage[pid] = exact.get(pid) or prev_group['key'].split(' | ', 1)[0]
         for pid in prev_run.get('pass_ids', []):
             if isinstance(pid, str):
                 prev_pass_ids.add(pid)
@@ -642,6 +659,8 @@ def summarize(
             'shortest_id': shortest,
             'ids': ids,
             'tags': top_tags,
+            # Exact first stage per input (with #n), so a later run can order per-item stages.
+            'first_stage': {item['id']: first_failing_stage(item) for item in sorted(items, key=lambda i: i['id'])},
         }
         if prev_run is not None:
             if key in prev_keys:
@@ -651,10 +670,14 @@ def summarize(
                 # Regression: it passed last run, or failed at a later stage, so this stage used to match.
                 # Same stage: it failed here before too, in a different way.
                 since = {'masking': 0, 'regression': 0, 'same_stage': 0, 'unknown': 0}
-                stage = key.split(' | ', 1)[0]
                 for item in items:
                     order = [st.get('name') for st in item['stages']]
+                    stage = first_failing_stage(item)
                     before = prev_fail_stage.get(item['id'])
+                    if before is not None and before not in order and stage_base(before) == before:
+                        # An older run without exact stages: compare by stage, first call.
+                        order = [stage_base(n) for n in order]
+                        stage = stage_base(stage)
                     if item['id'] in prev_pass_ids:
                         since['regression'] += 1
                     elif before is None or before not in order:

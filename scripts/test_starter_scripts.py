@@ -2699,6 +2699,27 @@ class FingerprintTests(unittest.TestCase):
         self.assertIn('NEW (masking: 2, regression: 0)', table.stdout)
         self.assertIn('NEW (masking: 0, regression: 1)', table.stdout)
 
+    def test_per_item_stage_keys_drop_the_call_number(self) -> None:
+        line = lambda i, n: {'id': i, 'tags': [], 'stages': [
+            {'name': f'price#{k}', 'expected': {'net': 10}, 'actual': {'net': 10 if k != n else 11}, 'error': None}
+            for k in range(1, 5)]}
+        result = self.run_json([line('a', 1), line('b', 3), line('c', 4)])
+        self.assertEqual([g['key'] for g in result['groups']], ['price | net | changed | +1'])
+        self.assertEqual(result['groups'][0]['first_stage'], {'a': 'price#1', 'b': 'price#3', 'c': 'price#4'})
+
+    def test_masking_orders_per_item_stages_by_call(self) -> None:
+        stage = lambda name, e, a: {'name': name, 'expected': e, 'actual': a, 'error': None}
+        # Item 1's calc was wrong; after the fix, item 2's parse (which runs later) shows up.
+        before = [{'id': 'x', 'tags': [], 'stages': [
+            stage('parse#1', 1, 1), stage('calc#1', 1, 2), stage('parse#2', 1, 9), stage('calc#2', 1, 1)]}]
+        prev = self.run_json(before)
+        prev_file = self.root / 'per_item_prev.json'
+        prev_file.write_text(json.dumps(prev), encoding='utf-8')
+        after = [{'id': 'x', 'tags': [], 'stages': [
+            stage('parse#1', 1, 1), stage('calc#1', 1, 1), stage('parse#2', 1, 9), stage('calc#2', 1, 1)]}]
+        result = self.run_json(after, '--since', str(prev_file))
+        self.assertEqual(result['groups'][0]['since'], {'masking': 1, 'regression': 0, 'same_stage': 0, 'unknown': 0})
+
     def test_failing_later_before_and_earlier_now_is_a_regression(self) -> None:
         stage = lambda name, e, a: {'name': name, 'expected': e, 'actual': a, 'error': None}
         before = [
@@ -3946,6 +3967,8 @@ class CheckpointsTests(unittest.TestCase):
                 stage == 'bucket_string_diff'
                 or key.startswith('summarize | warnings[] | extra')
                 or key.startswith('summarize | groups[].since')
+                # Added after 708d6ad: exact first stage per input, for per-item masking.
+                or key.startswith('summarize | groups[].first_stage')
             )
             self.assertTrue(intended, f'unexpected regression group: {key}')
 

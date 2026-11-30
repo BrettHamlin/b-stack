@@ -148,7 +148,7 @@ Input is JSONL on stdin or from a file path, written by your harness: for each i
 
 Stages are in pipeline order. A line where every stage has no error and `expected` matches `actual` is a pass.
 
-Key format: `stage | field | kind | detail`.
+Key format: `stage | field | kind | detail`. A per-item stage recorded as `price#1`, `price#2`, ... keys as `price`, so one bug keys the same whichever item it hit; each group's `first_stage` keeps the exact `#n` per input, which the masking check uses to order per-item stages by call.
 
 - `kind` is `error`, `missing`, `extra`, `format-only`, or `changed`.
 - `format-only` fires when raw values differ but match after simple normalisation. It is still a failure (the value is right, its representation isn't, and `"42"` for `42` is often a real type bug in a port), but usually a different bug from a wrong value: ISO UTC suffix (`+00:00` or `-00:00` to `Z`), whitespace normalisation (CRLF to LF, trim, collapse spaces and tabs), or numeric format equivalence (`"1.50"` vs `"1.5"`, `"42"` vs `42`).
