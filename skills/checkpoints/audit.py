@@ -39,7 +39,7 @@ FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
 VERIFY_SCRIPT = HERE / 'verify.py'
 
 AUDITED_WARNING_TYPES = frozenset({'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'})
-TRUSTED_NO_COVERAGE_TOOLS = frozenset({'record.ts', 'record.swift'})
+TRUSTED_NO_COVERAGE_TOOLS = frozenset({'record.ts', 'record.swift', 'record.kt'})
 _FP_MOD: Any = None
 
 

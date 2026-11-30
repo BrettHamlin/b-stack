@@ -86,6 +86,17 @@ def _compile_swift_driver() -> Path:
     return binary
 
 
+def _compile_kotlin_driver() -> tuple[str, Path]:
+    kotlin_tools = importlib.import_module('kotlin_tools')
+    build_dir = _cache_dir('checkpoints-conformance-kotlin')
+    record_src = CHECKPOINTS_DIR / 'record.kt'
+    driver_src = HERE / 'driver_kotlin.kt'
+    key = hashlib.sha256(record_src.read_bytes() + driver_src.read_bytes()).hexdigest()[:16]
+    jar = build_dir / f'conformance-kotlin-{key}.jar'
+    kotlin_tools.compile_kotlin([record_src, driver_src], jar)
+    return str(kotlin_tools.java_bin()), jar
+
+
 def _run_recorder(
     cmd: list[str] | str,
     *,
@@ -259,14 +270,14 @@ def check_one_recorder(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Check checkpoint recorders against shared conformance fixtures.')
-    parser.add_argument('--recorder', action='append', choices=['python', 'typescript', 'swift'],
-                        help='Built-in recorder to test (repeatable; default: all three)')
+    parser.add_argument('--recorder', action='append', choices=['python', 'typescript', 'swift', 'kotlin'],
+                        help='Built-in recorder to test (repeatable; default: all four)')
     parser.add_argument('--cmd', action='append', default=[],
                         help='External recorder command template using {contract} {inputs} {out}')
     args = parser.parse_args(argv)
 
     fixtures = json.loads((HERE / 'fixtures.json').read_text(encoding='utf-8'))
-    recorders = args.recorder if args.recorder else ([] if args.cmd else ['python', 'typescript', 'swift'])
+    recorders = args.recorder if args.recorder else ([] if args.cmd else ['python', 'typescript', 'swift', 'kotlin'])
 
     all_errors: list[str] = []
 
@@ -294,6 +305,13 @@ def main(argv: list[str] | None = None) -> int:
                 _run_recorder(cmd, shell=False, contract_path=c, inputs_path=i, out_path=o,
                               perturb=perturb, isolated_from=isolated_from)
             errs = check_one_recorder('swift', swift_runner, fixtures)
+        elif rec == 'kotlin':
+            java_bin, kotlin_jar = _compile_kotlin_driver()
+            def kotlin_runner(c: Path, i: Path, o: Path, *, perturb: str | None, isolated_from: Path | None) -> None:
+                cmd = [java_bin, '-jar', str(kotlin_jar), str(c), str(i), str(o)]
+                _run_recorder(cmd, shell=False, contract_path=c, inputs_path=i, out_path=o,
+                              perturb=perturb, isolated_from=isolated_from)
+            errs = check_one_recorder('kotlin', kotlin_runner, fixtures)
         else:
             errs = [f'unknown recorder {rec}']
 

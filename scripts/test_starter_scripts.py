@@ -5066,6 +5066,37 @@ class CheckpointsTests(unittest.TestCase):
         out.mkdir(parents=True, exist_ok=True)
         return out
 
+    def _kotlin_test_cache_dir(self) -> Path:
+        paths_dir = ROOT / 'starters/ios/template/scripts'
+        sys.path.insert(0, str(paths_dir))
+        try:
+            import paths as bstack_paths
+            root = bstack_paths.cache_root()
+        finally:
+            sys.path.remove(str(paths_dir))
+        if root is None:
+            out = self.root / 'kotlin-build'
+        else:
+            out = root / 'checkpoints-kotlin-tests'
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+    def _compile_kotlin_harness(self, name: str, src_text: str) -> tuple[str, Path]:
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+            java_bin = str(kotlin_tools.java_bin())
+            record_kt = CHECKPOINTS / 'record.kt'
+            self.assertTrue(record_kt.is_file(), f'missing {record_kt}')
+            src_path = self.root / f'{name}.kt'
+            src_path.write_text(textwrap.dedent(src_text), encoding='utf-8')
+            key = hashlib.sha256(record_kt.read_bytes() + src_path.read_bytes()).hexdigest()[:16]
+            jar = self._kotlin_test_cache_dir() / f'{name}-{key}.jar'
+            kotlin_tools.compile_kotlin([record_kt, src_path], jar)
+            return java_bin, jar
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+
     def _write_groups_from_fp(self, fp_data: dict, groups_path: Path) -> None:
         counts = {g['key']: g['count'] for g in fp_data['groups']}
         audited = {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
@@ -5108,6 +5139,12 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout + bad_proc.stderr)
         self.assertIn('FAIL cmd-0:', bad_proc.stdout)
         self.assertIn('perturb ', bad_proc.stdout)
+
+    def test_checkpoints_conformance_kotlin(self) -> None:
+        runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
+        proc = subprocess.run([sys.executable, str(runner), '--recorder', 'kotlin'], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('PASS kotlin:', proc.stdout)
 
     def test_verify_cmd_catches_nondeterminism_and_missing_perturb(self) -> None:
         node = pinned_node()
@@ -5717,6 +5754,389 @@ class CheckpointsTests(unittest.TestCase):
         )
         self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
         self.assertTrue(all(c['status'] == 'OK' for c in json.loads(v_ok.stdout)['checkpoints']))
+
+    def test_checkpoints_kotlin_old_side_end_to_end(self) -> None:
+        java_bin, old_jar = self._compile_kotlin_harness('old_billing_kt', '''
+            import java.io.File
+            import java.util.UUID
+
+            class OrderError(message: String) : Exception(message)
+
+            fun parseOrder(o: Map<String, JsonValue>): Map<String, Any?> {
+                val qty = o["qty"]!!.asInt()
+                val price = o["price"]!!.asInt()
+                if (qty <= 0) throw OrderError("invalid qty")
+                return mapOf(
+                    "sub" to qty * price,
+                    "vip" to (o["vip"]?.asBool() ?: false),
+                    "tax_exempt" to (o["tax_exempt"]?.asBool() ?: false),
+                    "debug_id" to UUID.randomUUID().toString(),
+                )
+            }
+            fun applyDiscount(d: Map<String, Any?>): Map<String, Any?> {
+                val sub = (d["sub"] as? Int) ?: 0
+                val vip = (d["vip"] as? Boolean) ?: false
+                return d + ("after_disc" to if (vip) (sub * 90) / 100 else sub)
+            }
+            fun computeTotal(d: Map<String, Any?>): Map<String, Any?> {
+                val after = (d["after_disc"] as? Int) ?: 0
+                val exempt = (d["tax_exempt"] as? Boolean) ?: false
+                return mapOf("total" to if (exempt) after else (after * 110) / 100)
+            }
+            fun runOrder(o: Map<String, JsonValue>): Map<String, Any?> = computeTotal(applyDiscount(parseOrder(o)))
+
+            fun main(args: Array<String>) {
+                val cPath = args[0]
+                val iPath = args[1]
+                val oPath = args[2]
+                val rec = CheckpointRecorder.shared
+                rec.setContract(cPath)
+                rec.setInputs(iPath)
+                rec.setOutput(oPath)
+                for (line in File(iPath).readLines().filter { it.isNotBlank() }) {
+                    val row = parseJson(line).asObject()
+                    val id = row["id"]!!.asString()
+                    val order = row["order"]!!.asObject()
+                    rec.begin(id)
+                    var stagedTotal: Int? = null
+                    var stagedErr: String? = null
+                    try {
+                        val p = rec.stage("parse") { parseOrder(order) }
+                        val disc = rec.stage("discount") { applyDiscount(p) }
+                        val tot = rec.stage("total") { computeTotal(disc) }
+                        stagedTotal = tot["total"] as? Int
+                    } catch (e: Throwable) {
+                        stagedErr = errorText(e)
+                        if (!rec.hasError) rec.checkpoint("__entry__", null, error = stagedErr)
+                    }
+                    var directTotal: Int? = null
+                    var directErr: String? = null
+                    try {
+                        directTotal = runOrder(order)["total"] as? Int
+                    } catch (e: Throwable) {
+                        directErr = errorText(e)
+                    }
+                    rec.confirmEntry(stagedErr == directErr && stagedTotal == directTotal)
+                    rec.end()
+                }
+                rec.finish()
+            }
+        ''')
+
+        run_dir = self.root / 'kotlin_old_run'
+        run_dir.mkdir()
+        inputs = self.write_jsonl('kotlin_old_run/inputs.jsonl', [
+            {'id': 'k-1', 'tags': ['normal'], 'order': {'qty': 2, 'price': 100, 'vip': False}},
+            {'id': 'k-2', 'tags': ['normal'], 'order': {'qty': 5, 'price': 50, 'vip': False}},
+            {'id': 'k-3', 'tags': ['vip'], 'order': {'qty': 3, 'price': 100, 'vip': True}},
+            {'id': 'k-4', 'tags': ['vip'], 'order': {'qty': 4, 'price': 200, 'vip': True}},
+            {'id': 'k-5', 'tags': ['tax_bug'], 'order': {'qty': 10, 'price': 100, 'vip': False, 'tax_exempt': True}},
+            {'id': 'k-6', 'tags': ['tax_bug'], 'order': {'qty': 6, 'price': 150, 'vip': False, 'tax_exempt': True}},
+            {'id': 'k-7', 'tags': ['bad'], 'order': {'qty': -1, 'price': 100, 'vip': False}},
+        ])
+        contract_path = run_dir / 'checkpoints.json'
+        contract = {
+            'entry': 'OldBillingKt.runOrder',
+            'input': 'order',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'parseOrder', 'why': 'Validates qty and computes subtotal'},
+                {'name': 'discount', 'target': 'applyDiscount', 'why': 'Applies VIP discount'},
+                {'name': 'total', 'target': 'computeTotal', 'why': 'Adds tax to discounted subtotal'},
+            ],
+        }
+        contract_path.write_text(json.dumps(contract), encoding='utf-8')
+        old_cmd = f'{java_bin} -jar {old_jar} {{contract}} {{inputs}} {{out}}'
+
+        # 1. verify.py --cmd catches UUID nondeterminism
+        v_bad = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', old_cmd, '--json')
+        self.assertEqual(v_bad.returncode, 1)
+        self.assertIn('NONDETERMINISTIC', [c['status'] for c in json.loads(v_bad.stdout)['checkpoints']])
+
+        # 2. Ignore debug_id -> verify.py --cmd passes
+        contract['ignore'] = ['debug_id']
+        contract_path.write_text(json.dumps(contract), encoding='utf-8')
+        v_ok = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', old_cmd, '--json')
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+
+        # 3. Capture old side in Kotlin
+        old_out = run_dir / 'old.jsonl'
+        cap_old = subprocess.run([java_bin, '-jar', str(old_jar), str(contract_path), str(inputs), str(old_out)],
+                                 capture_output=True, text=True)
+        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
+        old_meta = json.loads(Path(f'{old_out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(old_meta['tool'], 'record.kt')
+
+        # 4. New side in Kotlin with 2 planted bugs (discount + total) + isolated mode support
+        _, new_jar = self._compile_kotlin_harness('new_billing_kt', '''
+            import java.io.File
+
+            class OrderError(message: String) : Exception(message)
+
+            fun parseOrder(o: Map<String, JsonValue>): Map<String, Any?> {
+                val qty = o["qty"]!!.asInt()
+                val price = o["price"]!!.asInt()
+                if (qty <= 0) throw OrderError("invalid qty")
+                return mapOf(
+                    "sub" to qty * price,
+                    "vip" to (o["vip"]?.asBool() ?: false),
+                    "tax_exempt" to (o["tax_exempt"]?.asBool() ?: false),
+                )
+            }
+            fun applyDiscount(d: Map<String, Any?>): Map<String, Any?> {
+                val sub = (d["sub"] as? Number)?.toInt() ?: 0
+                val vip = (d["vip"] as? Boolean) ?: false
+                return d + ("after_disc" to if (vip) (sub * 85) / 100 else sub)
+            }
+            fun computeTotal(d: Map<String, Any?>): Map<String, Any?> {
+                val after = (d["after_disc"] as? Number)?.toInt() ?: 0
+                return mapOf("total" to (after * 110) / 100)
+            }
+
+            fun main(args: Array<String>) {
+                val cPath = args[0]
+                val iPath = args[1]
+                val oPath = args[2]
+                val isoFlag = args.getOrNull(3)
+                val isoPath = args.getOrNull(4)
+                val rec = CheckpointRecorder.shared
+                rec.setContract(cPath)
+                rec.setInputs(iPath)
+                if (isoFlag == "--isolated-from" && isoPath != null) rec.setIsolatedFrom(isoPath)
+                if (isoFlag == "--isolated") rec.setIsolated(true)
+                rec.setOutput(oPath)
+                val isIso = isoFlag == "--isolated-from" || isoFlag == "--isolated"
+                for (line in File(iPath).readLines().filter { it.isNotBlank() }) {
+                    val row = parseJson(line).asObject()
+                    val id = row["id"]!!.asString()
+                    val order = row["order"]!!.asObject()
+                    rec.begin(id)
+                    try {
+                        val p = rec.stage("parse", isolated = if (isIso) false else null, isolatedReason = if (isIso) "no earlier checkpoint" else null) { parseOrder(order) }
+                        val disc = rec.stage("discount", isolated = if (isIso) false else null, isolatedReason = if (isIso) "top-level ignore" else null) { applyDiscount(p) }
+                        rec.stage("total", isolated = if (isIso) false else null, isolatedReason = if (isIso) "top-level ignore" else null) { computeTotal(disc) }
+                    } catch (e: Throwable) {
+                        if (!rec.hasError) rec.checkpoint("__entry__", null, error = errorText(e))
+                    }
+                    if (!isIso) rec.confirmEntry(true)
+                    rec.end()
+                }
+                rec.finish()
+            }
+        ''')
+        new_out = run_dir / 'new.jsonl'
+        cap_new = subprocess.run([java_bin, '-jar', str(new_jar), str(contract_path), str(inputs), str(new_out)],
+                                 capture_output=True, text=True)
+        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
+
+        # 5. Join -> fingerprint -> groups -> audit PASS
+        sweep = run_dir / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract_path), '--inputs', str(inputs), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                            capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        fp_data = json.loads(fp.stdout)
+        self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
+
+        aud = self.run_tool('audit.py', str(run_dir))
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        self.assertIn('AUDIT PASS', aud.stdout)
+
+        stages_by_id = {cid: g['key'].split(' | ', 1)[0] for g in fp_data['groups'] for cid in g['ids']}
+        self.assertEqual(stages_by_id.get('k-3'), 'discount')
+        self.assertEqual(stages_by_id.get('k-4'), 'discount')
+        self.assertEqual(stages_by_id.get('k-5'), 'total')
+        self.assertEqual(stages_by_id.get('k-6'), 'total')
+        self.assertIn('k-7', fp_data['pass_ids'])
+
+        # 6. Isolated sweep in Kotlin: honest passes, stale isolated_from_sha fails, bare setIsolated(true) fails
+        iso_dir = self.root / 'kotlin_iso_run'
+        shutil.copytree(run_dir, iso_dir)
+        cap_iso = subprocess.run(
+            [java_bin, '-jar', str(new_jar), str(iso_dir / 'checkpoints.json'), str(iso_dir / 'inputs.jsonl'),
+             str(iso_dir / 'new.jsonl'), '--isolated-from', str(iso_dir / 'old.jsonl')],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cap_iso.returncode, 0, cap_iso.stderr)
+        self.assertEqual(self.run_tool('join.py', str(iso_dir / 'old.jsonl'), str(iso_dir / 'new.jsonl'),
+                                       '--contract', str(iso_dir / 'checkpoints.json'), '--inputs', str(iso_dir / 'inputs.jsonl'),
+                                       '--split-stages', '-o', str(iso_dir / 'sweep.jsonl')).returncode, 0)
+        iso_fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso_dir}/sweep.jsonl.meta.json',
+                                 str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (iso_dir / 'fingerprint.json').write_text(iso_fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(iso_fp.stdout), iso_dir / 'groups.json')
+        self.assertEqual(self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir)).returncode, 0)
+
+        stale_old = self.root / 'stale_kotlin_old.jsonl'
+        stale_old.write_bytes(old_out.read_bytes() + b'\n')
+        subprocess.run(
+            [java_bin, '-jar', str(new_jar), str(iso_dir / 'checkpoints.json'), str(iso_dir / 'inputs.jsonl'),
+             str(iso_dir / 'new.jsonl'), '--isolated-from', str(stale_old)],
+            check=True, capture_output=True, text=True,
+        )
+        self.run_tool('join.py', str(iso_dir / 'old.jsonl'), str(iso_dir / 'new.jsonl'),
+                      '--contract', str(iso_dir / 'checkpoints.json'), '--inputs', str(iso_dir / 'inputs.jsonl'),
+                      '--split-stages', '-o', str(iso_dir / 'sweep.jsonl'))
+        stale_fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso_dir}/sweep.jsonl.meta.json',
+                                   str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (iso_dir / 'fingerprint.json').write_text(stale_fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(stale_fp.stdout), iso_dir / 'groups.json')
+        stale_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
+        self.assertEqual(stale_aud.returncode, 1, stale_aud.stdout)
+        iso_chk = next(c for c in json.loads(stale_aud.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertEqual(iso_chk['status'], 'FAIL')
+        self.assertIn('isolated_from_sha', iso_chk['detail'])
+
+        subprocess.run(
+            [java_bin, '-jar', str(new_jar), str(iso_dir / 'checkpoints.json'), str(iso_dir / 'inputs.jsonl'),
+             str(iso_dir / 'new.jsonl'), '--isolated'],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertNotIn('isolated_from_sha', json.loads(Path(f'{iso_dir}/new.jsonl.meta.json').read_text(encoding='utf-8')))
+        self.run_tool('join.py', str(iso_dir / 'old.jsonl'), str(iso_dir / 'new.jsonl'),
+                      '--contract', str(iso_dir / 'checkpoints.json'), '--inputs', str(iso_dir / 'inputs.jsonl'),
+                      '--split-stages', '-o', str(iso_dir / 'sweep.jsonl'))
+        bare_fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso_dir}/sweep.jsonl.meta.json',
+                                  str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (iso_dir / 'fingerprint.json').write_text(bare_fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(bare_fp.stdout), iso_dir / 'groups.json')
+        bare_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
+        self.assertEqual(bare_aud.returncode, 1, bare_aud.stdout)
+        bare_chk = next(c for c in json.loads(bare_aud.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertEqual(bare_chk['status'], 'FAIL')
+        self.assertIn('isolated_from_sha is missing', bare_chk['detail'])
+
+    def test_verify_cmd_kotlin_old_side_catches_not_localized(self) -> None:
+        inputs = self.write_jsonl('kotlin_loc_in.jsonl', [
+            {'id': 'i1', 'x': 10},
+            {'id': 'i2', 'x': 20},
+            {'id': 'i3', 'x': 30},
+        ])
+        contract_path = self.root / 'kotlin_loc.json'
+        contract_path.write_text(json.dumps({
+            'entry': 'KotlinLoc.run',
+            'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 's1', 'why': 'First stage'},
+                {'name': 's2', 'target': 's2', 'why': 'Second stage'},
+            ],
+        }), encoding='utf-8')
+
+        leaky_src = '''
+            import java.io.File
+            fun main(args: Array<String>) {
+                val rec = CheckpointRecorder.shared
+                rec.setContract(args[0])
+                rec.setInputs(args[1])
+                rec.setOutput(args[2])
+                var sharedBias = 0
+                for (line in File(args[1]).readLines().filter { it.isNotBlank() }) {
+                    val row = parseJson(line).asObject()
+                    val id = row["id"]!!.asString()
+                    val x = row["x"]!!.asInt()
+                    rec.begin(id)
+                    val a = rec.checkpoint("s1", mapOf("v" to (x + sharedBias)))
+                    val b = rec.checkpoint("s2", mapOf("total" to (((a["v"] as? Int) ?: 0) * 2)))
+                    sharedBias = (b["total"] as? Int) ?: -1
+                    rec.confirmEntry(true)
+                    rec.end()
+                }
+                rec.finish()
+            }
+        '''
+        java_bin, leaky_jar = self._compile_kotlin_harness('kotlin_leaky', leaky_src)
+        v_bad = self.run_tool(
+            'verify.py', str(contract_path), str(inputs),
+            '--cmd', f'{java_bin} -jar {leaky_jar} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_bad.returncode, 1, v_bad.stdout + v_bad.stderr)
+        d_bad = json.loads(v_bad.stdout)
+        by_name = {c['name']: c for c in d_bad['checkpoints']}
+        self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED', d_bad)
+        self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
+        self.assertEqual(by_name['s2']['example_id'], 'i2')
+
+        _, clean_jar = self._compile_kotlin_harness(
+            'kotlin_clean',
+            leaky_src.replace('sharedBias = (b["total"] as? Int) ?: -1', '// no cross-input state'),
+        )
+        v_ok = self.run_tool(
+            'verify.py', str(contract_path), str(inputs),
+            '--cmd', f'{java_bin} -jar {clean_jar} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        d_ok = json.loads(v_ok.stdout)
+        self.assertTrue(all(c['status'] == 'OK' for c in d_ok['checkpoints']))
+        self.assertTrue(all(c['perturbation'] == 'live' for c in d_ok['checkpoints']))
+
+    def test_record_kt_resolved_path_recapture(self) -> None:
+        java_bin, jar = self._compile_kotlin_harness('kotlin_rel_abs', '''
+            import java.io.File
+            fun main(args: Array<String>) {
+                val baseDir = File(args[0])
+                val relOut1 = "sub/out1.jsonl"
+                val absOut1 = File(baseDir, relOut1).absolutePath
+                val relOut2 = "sub/out2.jsonl"
+                val absOut2 = File(baseDir, relOut2).absolutePath
+                val rec = CheckpointRecorder.shared
+                rec.setContract(args[1])
+                rec.setInputs(args[2])
+
+                // 1. setOutput with relative path, then end() with default and end() with absolute spelling
+                rec.setOutput(relOut1)
+                rec.begin("r-1")
+                rec.checkpoint("s", 1)
+                rec.confirmEntry(true)
+                rec.end()
+                rec.begin("r-2")
+                rec.checkpoint("s", 2)
+                rec.confirmEntry(true)
+                rec.end(absOut1)
+                rec.finish()
+
+                // 2. No setOutput: end(rel) followed by end(abs) must append, not overwrite
+                rec.setOutput(null)
+                rec.begin("r-3")
+                rec.checkpoint("s", 3)
+                rec.confirmEntry(true)
+                rec.end(relOut2)
+                rec.begin("r-4")
+                rec.checkpoint("s", 4)
+                rec.confirmEntry(true)
+                rec.end(absOut2)
+
+                // 3. Re-calling setOutput with absolute spelling truncates for a fresh run
+                if (args.getOrNull(3) == "--recapture") {
+                    rec.setOutput(absOut1)
+                    rec.begin("r-fresh")
+                    rec.checkpoint("s", 99)
+                    rec.confirmEntry(true)
+                    rec.end(relOut1)
+                    rec.finish()
+                }
+            }
+        ''')
+        sub = self.root / 'sub'
+        sub.mkdir()
+        contract = self.root / 'rel_abs.json'
+        contract.write_text(json.dumps({
+            'entry': 't.run', 'input': 'x',
+            'checkpoints': [{'name': 's', 'target': 't.s', 'why': 'stage'}],
+        }), encoding='utf-8')
+        inp = self.write_jsonl('rel_abs_in.jsonl', [{'id': 'r-1', 'x': 1}])
+
+        p1 = subprocess.run([java_bin, '-jar', str(jar), str(self.root), str(contract), str(inp)],
+                            cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        ids1 = [json.loads(l)['id'] for l in (sub / 'out1.jsonl').read_text(encoding='utf-8').splitlines()]
+        ids2 = [json.loads(l)['id'] for l in (sub / 'out2.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(ids1, ['r-1', 'r-2'])
+        self.assertEqual(ids2, ['r-3', 'r-4'])
+
+        p2 = subprocess.run([java_bin, '-jar', str(jar), str(self.root), str(contract), str(inp), '--recapture'],
+                            cwd=str(self.root), capture_output=True, text=True)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        ids_fresh = [json.loads(l)['id'] for l in (sub / 'out1.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(ids_fresh, ['r-fresh'])
 
     def test_audit_requires_coverage_on_path_verify_even_when_tool_edited(self) -> None:
         # R1 regression: a Python --path capture without coverage must fail audit even if its
@@ -6445,6 +6865,109 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(sw_meta['entry_check'], {'checked': 2, 'disagreements': []})
         # TS and Swift examples must produce identical JSONL bytes!
         self.assertEqual(ts_out.read_bytes(), sw_out.read_bytes())
+
+    def test_skill_md_kotlin_example(self) -> None:
+        node = pinned_node()
+        md = (CHECKPOINTS / 'SKILL.md').read_text(encoding='utf-8')
+        ts_code = re.search(r'```ts\n(.*?)\n```', md, re.S)
+        kt_code = re.search(r'```kotlin\n(.*?)\n```', md, re.S)
+        self.assertIsNotNone(ts_code)
+        self.assertIsNotNone(kt_code, 'SKILL.md is missing a ```kotlin example')
+
+        inp = self.write_jsonl('ex_kt_in.jsonl', [
+            {'id': 't-001', 'record': {'hours': 40, 'rate': 20}},
+            {'id': 't-002', 'record': {'hours': -1, 'rate': 20}},
+        ])
+        contract = self.root / 'ex_kt_contract.json'
+        contract.write_text(json.dumps({
+            'entry': 'payroll.runPayroll', 'input': 'record',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'parseRecord', 'why': 'Validates hours and rate'},
+                {'name': 'totals', 'target': 'computeTotals', 'why': 'Computes pay'},
+            ],
+        }), encoding='utf-8')
+
+        ts_file = self.root / 'ex_kt_ts_harness.ts'
+        ts_file.write_text(ts_code.group(1).replace('"./record.ts"', json.dumps(str(CHECKPOINTS / 'record.ts'))), encoding='utf-8')
+        ts_out = self.root / 'ex_kt_ts.jsonl'
+        tp = subprocess.run([node, str(ts_file), str(contract), str(inp), str(ts_out)], capture_output=True, text=True)
+        self.assertEqual(tp.returncode, 0, tp.stderr)
+
+        java_bin, kt_jar = self._compile_kotlin_harness('ex_harness_kt', kt_code.group(1))
+        kt_out = self.root / 'ex_kt.jsonl'
+        kp = subprocess.run([java_bin, '-jar', str(kt_jar), str(contract), str(inp), str(kt_out)], capture_output=True, text=True)
+        self.assertEqual(kp.returncode, 0, kp.stderr)
+        kt_meta = json.loads(Path(f'{kt_out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(kt_meta['tool'], 'record.kt')
+        self.assertEqual(kt_meta['entry_check'], {'checked': 2, 'disagreements': []})
+        # Kotlin example must produce identical JSONL bytes to TS example!
+        self.assertEqual(ts_out.read_bytes(), kt_out.read_bytes())
+
+    def test_record_kt_view_load_old_capture_and_big_double(self) -> None:
+        java_bin, jar = self._compile_kotlin_harness('kotlin_view_and_big', '''
+            import java.io.File
+
+            class Box(val secret: Int)
+
+            fun main(args: Array<String>) {
+                val cPath = args[0]
+                val iPath = args[1]
+                val oPath = args[2]
+                val rec = CheckpointRecorder.shared
+                rec.setContract(cPath)
+                rec.setInputs(iPath)
+                rec.setOutput(oPath)
+
+                rec.begin("v-1")
+                val rawBox = Box(42)
+                val returnedBox = rec.checkpoint("viewed", rawBox, view = { mapOf("s" to it.secret) })
+                check(returnedBox === rawBox) { "view checkpoint must return original object" }
+                rec.checkpoint("plain", mapOf("a" to 1))
+                rec.checkpoint("typed", Box(7))
+                rec.checkpoint("big_double", Math.pow(2.0, 60.0))
+                rec.confirmEntry(true)
+                rec.end()
+                rec.finish()
+
+                val oldCap = loadOldCapture(oPath, cPath)
+                val vRes = oldCap.get("v-1", "viewed")
+                check(!vRes.ok && vRes.reason!!.contains("view")) { "expected view refusal, got $vRes" }
+                val pRes = oldCap.get("v-1", "plain")
+                check(pRes.ok && (pRes.value as Map<*, *>)["a"] == 1L) { "expected plain ok, got $pRes" }
+                val tRes = oldCap.get("v-1", "typed")
+                check(!tRes.ok && tRes.reason!!.contains("plain JSON")) { "expected typed refusal, got $tRes" }
+            }
+        ''')
+        contract = self.root / 'view_kt.json'
+        contract.write_text(json.dumps({
+            'entry': 't.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'viewed', 'target': 't.viewed', 'why': 'Recorded via view callback without contract view'},
+                {'name': 'plain', 'target': 't.plain', 'why': 'Plain map'},
+                {'name': 'typed', 'target': 't.typed', 'why': 'Typed box'},
+                {'name': 'big_double', 'target': 't.big', 'why': 'Double past 2^53'},
+            ],
+        }), encoding='utf-8')
+        inp = self.write_jsonl('view_kt_in.jsonl', [{'id': 'v-1', 'x': 1}])
+        out = self.root / 'view_kt_out.jsonl'
+
+        # Normal run: view stamps view=true, loadOldCapture refuses it, big_double emits exact 2^60 digits
+        p = subprocess.run([java_bin, '-jar', str(jar), str(contract), str(inp), str(out)],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        line = out.read_text(encoding='utf-8').strip()
+        self.assertIn('"big_double","value":1152921504606846976', line)
+        rec_obj = json.loads(line)
+        by_name = {c['name']: c for c in rec_obj['checkpoints']}
+        self.assertTrue(by_name['viewed'].get('view'))
+
+        # Perturbing a viewed checkpoint must stamp perturb_mode == "recorded"
+        env = dict(os.environ, CHECKPOINTS_PERTURB='viewed')
+        p2 = subprocess.run([java_bin, '-jar', str(jar), str(contract), str(inp), str(out)],
+                            env=env, capture_output=True, text=True)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        meta2 = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(meta2.get('perturb_mode'), 'recorded')
 
 
 if __name__ == '__main__':
