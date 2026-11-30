@@ -4632,6 +4632,38 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn('shape', reasons['s2'])
         self.assertIn('shape', reasons['s3'])
 
+    def test_record_ts_matches_python_error_names_and_contract_max_depth(self) -> None:
+        # A JS subclass keeps name "Error" unless set, so errorText uses the class name like Python's type name.
+        # setContract reads serialize.max_depth, so both sides cut nesting off at the same depth.
+        contract = self.root / 'depth_contract.json'
+        contract.write_text(json.dumps({
+            'entry': 'm.run', 'input': 'x', 'serialize': {'max_depth': 2},
+            'checkpoints': [{'name': 'deep', 'target': 'm.deep', 'why': 'Builds nesting'}],
+        }), encoding='utf-8')
+        driver = self.root / 'err_depth.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ errorText, serialize, setContract }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+
+            class ValueError extends Error {{}}
+            class Named extends Error {{ constructor(m: string) {{ super(m); this.name = "KeyError"; }} }}
+            setContract({json.dumps(str(contract))});
+            console.log(JSON.stringify({{
+              sub: errorText(new ValueError(" bad value ")),
+              named: errorText(new Named("k")),
+              plain: errorText(new Error("x")),
+              deep: serialize({{ a: {{ b: {{ c: 1 }} }} }}),
+            }}));
+        '''), encoding='utf-8')
+        proc = subprocess.run([pinned_node(), str(driver)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out['sub'], 'ValueError: bad value')
+        self.assertEqual(out['named'], 'KeyError: k')
+        self.assertEqual(out['plain'], 'Error: x')
+        sys.path.insert(0, str(CHECKPOINTS))
+        import common as cp_common
+        self.assertEqual(out['deep'], cp_common.serialize({'a': {'b': {'c': 1}}}, max_depth=2))
+
     def test_join_refuses_duplicate_ids_and_record_ts_rerun_overwrites(self) -> None:
         rec = {'id': 'd1', 'checkpoints': [{'name': 's', 'value': 1, 'error': None}]}
         once = self.write_jsonl('dup_once.jsonl', [rec])

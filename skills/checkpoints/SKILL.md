@@ -56,7 +56,7 @@ Inputs are JSONL, one object per line with a string `id`, the field the contract
   - `view` (optional): a representation to compare instead of the raw value. `".method"` calls that method with no arguments (e.g. `".pformat"`); a dotted function path calls that function with the captured value (e.g. `"xml.etree.ElementTree.tostring"`). The view's result is serialized.
   - `ignore` (optional): list of field paths to drop after serialization, using the same path syntax `fingerprint.py` prints (dot-separated segments, `*` for any one dict key, `[]` for list items, e.g. `"reporter.stream.destination"`, `"items[].timestamp"`).
 - `ignore` (optional, top level): field paths dropped at every checkpoint, before each checkpoint's own `ignore`. Use it for noise that travels with an object from stage to stage, such as an id or cache field: ignoring it at one checkpoint leaves it in the next, and `verify.py` then reports that checkpoint NONDETERMINISTIC.
-- `serialize`: optional settings (`max_depth`, default `6`). Serialization rules (matched by `capture_py.py` and `record.ts`):
+- `serialize`: optional settings (`max_depth`, default `6`; `record.ts` reads it in `setContract`). Serialization rules (matched by `capture_py.py` and `record.ts`):
   - dict/Map keys sorted by Unicode code point;
   - sets sorted by canonical JSON (Unicode code point order);
   - tuples serialized as arrays;
@@ -140,7 +140,7 @@ import { begin, checkpoint, confirmEntry, end, errorText, finish, setContract, s
 
 setContract("run/checkpoints.json");
 setInputs("run/inputs.jsonl");
-setOutput("run/new.jsonl"); // omit to write to stdout
+setOutput("run/new.jsonl"); // required for a sweep: only a file gets the .meta.json sidecar join.py needs
 for (const item of inputs) {
   begin(item.id);
   const parsed = parseRecord(item.record);
@@ -158,7 +158,7 @@ The stage names in these examples (`parse`, `totals`) stand for your contract's 
 
 Call `confirmEntry(matches)` once per input: a harness that re-wires stages can drift from the real program, so `finish()` records `entry_check: {checked, disagreements}` and `audit.py` fails if `checked !== records` or any input disagrees.
 
-When a stage throws, pass `errorText(err)` as the third argument and stop that input: `checkpoint("totals", null, errorText(err))`. It gives the text `capture_py.py` records, `<ExceptionType>: <message>` with the message trimmed (or just the type when the message is empty), so name the error class after the Python exception. Any other format makes inputs both sides reject the same way show up as failures.
+When a stage throws, pass `errorText(err)` as the third argument and stop that input: `checkpoint("totals", null, errorText(err))`. It gives the text `capture_py.py` records, `<ExceptionType>: <message>` with the message trimmed (or just the type when the message is empty), so name the error class after the Python exception (`class ValueError extends Error {}`; `errorText` uses the class name when `name` is left as `Error`). Any other format makes inputs both sides reject the same way show up as failures.
 
 After `setContract`, `checkpoint()` drops the contract's `ignore` paths itself, the same way `capture_py.py` does. A `view` is language-specific, so the new side passes the view's result (for example the same text a `.pformat` would give), not the raw object.
 
@@ -168,14 +168,20 @@ After the normal sweep in `run/`, run a second sweep in `isolated/` where each n
 
 First copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/` (no need to re-verify when the contract and inputs are unchanged).
 
-For a Python new side, pass `--isolated-from run/old.jsonl` to `capture_py.py`:
+For a Python new side, pass `--isolated-from isolated/old.jsonl` (the copy of `run/old.jsonl`) to `capture_py.py`:
 
 ```sh
 python3 <this skill's folder>/capture_py.py isolated/checkpoints.json isolated/inputs.jsonl \
-  --path new_src --isolated-from run/old.jsonl -o isolated/new.jsonl
+  --path new_src --isolated-from isolated/old.jsonl -o isolated/new.jsonl
 ```
 
-Before each checkpoint target runs, `capture_py.py` replaces the value it captures from (the named argument for `arg:*` captures, or the first positional argument for `return` captures, counting `self` as the first for a method, as `arg:N` does) with the old capture's value from the checkpoint recorded just before it in that input. When that value cannot stand in (not plain JSON data, recorded through a `view` or `ignore` so it is not the real value, no earlier checkpoint, previous checkpoint errored, no replaceable argument, or the argument it would replace does not have the recorded value's shape, such as `self` or a config argument before the data), the call runs unisolated and `isolated/new.jsonl.meta.json` lists `{name, reason}` under `not_isolated` (a stage is listed if any input ran it unisolated; a top-level `ignore` applies to every checkpoint, so with one no stage is isolated) (and records `isolated: true` and `isolated_from_sha`, omitting `entry_check`).
+Before each checkpoint target runs, `capture_py.py` replaces the value it captures from (the named argument for `arg:*` captures, or the first positional argument for `return` captures, counting `self` as the first for a method, as `arg:N` does) with the old capture's value from the checkpoint recorded just before it in that input. The call runs unisolated, on the new side's own value, when the old value cannot stand in:
+
+- it is not plain JSON data, or was recorded through a `view` or `ignore` (a top-level `ignore` applies to every checkpoint, so with one no stage is isolated);
+- there is no earlier checkpoint, or it errored;
+- the target has no replaceable argument, or the argument does not have the recorded value's shape. A method target with a `return` capture always runs unisolated (its first argument is `self`), as does `f(config, data)`; give such targets `capture: "arg:NAME"` to isolate them.
+
+`isolated/new.jsonl.meta.json` lists each such stage as `{name, reason}` under `not_isolated` (listed if any input ran it unisolated), and records `isolated: true` and `isolated_from_sha`, with no `entry_check`.
 
 For a TypeScript new side, use `setIsolated(true)` in `record.ts`:
 
@@ -201,7 +207,7 @@ Join `isolated/` with `join.py --split-stages` (`<this skill's folder>/join.py i
 
 ### Directed input-handling probes
 
-After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch in `directed/` with its own `directed/inputs.jsonl`: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Copy `run/checkpoints.json` into `directed/` and run it through the same chain (verify on `directed/inputs.jsonl`, capture, join, fingerprint, `groups.json`). If `verify.py` reports a later stage INVISIBLE because most probes stop early, add controls that reach it. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
+After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch in `directed/` with its own `directed/inputs.jsonl`: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Copy `run/checkpoints.json` into `directed/` and run it through the same chain, with the new-side harness pointed at the `directed/` paths (verify on `directed/inputs.jsonl`, capture, join, fingerprint, `groups.json`). If `verify.py` reports a later stage INVISIBLE because most probes stop early, add controls that reach it. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
 
 ## 4. Join and inner-loop check (`join.py`)
 

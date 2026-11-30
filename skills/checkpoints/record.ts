@@ -154,6 +154,8 @@ export function applyIgnore(value: unknown, patterns: string[] | undefined): unk
 export function setContract(path: string): string {
   contractHash = contractSha(path);
   const contract = JSON.parse(fs.readFileSync(path, "utf8"));
+  const depth = contract.serialize?.max_depth;
+  if (depth !== undefined) setMaxDepth(depth);
   const shared: string[] = Array.isArray(contract.ignore) ? contract.ignore : [];
   ignoreByName = new Map();
   for (const cp of contract.checkpoints ?? []) {
@@ -253,7 +255,9 @@ export function serialize(
     return { __type__: "Date", iso: obj.toISOString() };
   }
 
-  const typeName = obj.constructor?.name || "Object";
+  // Built-ins use the Python type names capture_py.py writes, so cut-off markers match across sides.
+  const jsName = obj.constructor?.name || "Object";
+  const typeName = ({ Object: "dict", Map: "dict", Array: "list", Set: "set" } as Record<string, string>)[jsName] ?? jsName;
   if (seen.has(obj)) return `<cycle:${typeName}>`;
   if (depth >= maxDepth) return `<max_depth:${typeName}>`;
 
@@ -291,7 +295,7 @@ export function serialize(
   const out: Record<string, unknown> = {};
   for (const k of keys) {
     if (k === "__type__" && !isPlain && !(k in record)) {
-      out[k] = typeName;
+      out[k] = jsName;
     } else {
       out[k] = serialize(record[k], maxDepth, nextDepth, nextSeen);
     }
@@ -320,7 +324,10 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
 // "<Type>" when the message is empty. Name the error class after the Python exception.
 export function errorText(err: unknown): string {
   const e = err as { name?: unknown; message?: unknown };
-  const name = typeof e?.name === "string" && e.name ? e.name : "Error";
+  // A subclass keeps name "Error" unless it sets one; fall back to the class name, as Python reports its type.
+  const ctor = (err as { constructor?: { name?: unknown } })?.constructor?.name;
+  const own = typeof e?.name === "string" && e.name ? e.name : "Error";
+  const name = own === "Error" && typeof ctor === "string" && ctor ? ctor : own;
   const msg = typeof e?.message === "string" ? e.message.trim() : String(err).trim();
   return msg ? `${name}: ${msg}` : name;
 }
