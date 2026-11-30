@@ -341,6 +341,8 @@ def audit_run(
                 add('isolated', 'FAIL', '--main run is itself an isolated sweep')
             elif main_new.get('contract_sha') != new_meta.get('contract_sha') or main_new.get('inputs_sha') != new_meta.get('inputs_sha'):
                 add('isolated', 'FAIL', '--main run used a different contract or inputs')
+            elif new_meta.get('isolated_from_sha') is not None and new_meta.get('isolated_from_sha') != cap_shas['old']:
+                add('isolated', 'FAIL', f'isolated_from_sha does not match {old_path.name}: the stages were fed from a different old capture')
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
     elif main_paths is not None:
@@ -598,6 +600,13 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
             add('isolated', 'FAIL', _first_failure(iso_res))
         else:
             add('isolated', 'PASS', f'isolated sweep at {iso_dir} passed against {run_dir}')
+        # A stage the sweep could not isolate can hide a later bug, so the report names each one.
+        iso_meta, _ = _read_json(meta_path(iso_dir / 'new.jsonl'))
+        skipped = (iso_meta or {}).get('not_isolated')
+        if isinstance(skipped, list) and skipped:
+            add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
+        elif skipped is None and iso_meta is not None:
+            add('not_isolated', 'NOTE', 'the new side did not list unisolated stages (record.ts); list them in the hand-back')
 
     # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
     if not dir_dir.is_dir():

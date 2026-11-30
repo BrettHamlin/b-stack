@@ -4679,15 +4679,17 @@ class CheckpointsTests(unittest.TestCase):
 
             setOutput({json.dumps(str(out_path))});
             begin("r1");
-            checkpoint("s", 1);
+            checkpoint("s", Number(process.argv[2]));
             end();
             finish();
         '''), encoding='utf-8')
         node = pinned_node()
-        for _ in range(2):
-            proc = subprocess.run([node, str(driver)], capture_output=True, text=True)
+        for value in ('1', '2'):
+            proc = subprocess.run([node, str(driver), value], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(len(out_path.read_text(encoding='utf-8').splitlines()), 1)
+        # The rerun replaces the file: exactly the second run's record, not the first kept or both appended.
+        self.assertEqual([json.loads(l) for l in out_path.read_text(encoding='utf-8').splitlines()],
+                         [{'id': 'r1', 'checkpoints': [{'name': 's', 'value': 2, 'error': None}]}])
 
     def test_audit_main_requires_isolated_and_handback_checks_all_three_folders(self) -> None:
         old_src = '''
@@ -4769,6 +4771,23 @@ class CheckpointsTests(unittest.TestCase):
         hb_ok = self.run_tool('audit.py', '--handback', str(work), '--json')
         self.assertEqual(hb_ok.returncode, 0, hb_ok.stdout)
         self.assertTrue(json.loads(hb_ok.stdout)['ok'])
+        # Stages the isolated sweep could not isolate are surfaced in the hand-back report, not only the sidecar.
+        note = [c for c in json.loads(hb_ok.stdout)['checks'] if c['name'] == 'not_isolated']
+        self.assertEqual([(c['status'], c['detail']) for c in note], [('NOTE', 's1 (no earlier checkpoint)')])
+        hb_text = self.run_tool('audit.py', '--handback', str(work))
+        self.assertIn('NOTE not_isolated: s1 (no earlier checkpoint)', hb_text.stdout)
+
+        # isolated/ fed from a different old capture than the one it is audited with fails isolated.
+        stale = self.root / 'hb_stale_source'
+        shutil.copytree(work, stale)
+        meta_p = stale / 'isolated' / 'new.jsonl.meta.json'
+        stale_meta = json.loads(meta_p.read_text(encoding='utf-8'))
+        stale_meta['isolated_from_sha'] = '0' * 64
+        meta_p.write_text(json.dumps(stale_meta), encoding='utf-8')
+        res_stale = self.run_tool('audit.py', '--handback', str(stale), '--json')
+        self.assertEqual(res_stale.returncode, 1, res_stale.stdout)
+        chk_stale = next(c for c in json.loads(res_stale.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertIn('isolated_from_sha', chk_stale['detail'])
 
         # Missing each required folder fails and names it.
         for missing in ('directed', 'isolated', 'run'):

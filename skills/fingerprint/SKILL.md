@@ -141,11 +141,14 @@ Take every number and every "matches" claim from this run's files (`fingerprint.
 Later runs, with history:
 
 ```sh
-python3 <this skill's folder>/fingerprint.py sweep.jsonl --json > run1.json
-python3 <this skill's folder>/fingerprint.py sweep2.jsonl --since run1.json
-python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since run1.json --since run2.json
-python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since history.json
+mkdir -p history
+cp run/fingerprint.json history/run1.json     # before rerunning: the next command overwrites run/fingerprint.json
+python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --json --provenance run/sweep.jsonl.meta.json \
+  --since history/run1.json > run/fingerprint.json
+python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --since history/run1.json --since history/run2.json
 ```
+
+Keep each earlier run outside `run/` until the audit passes: the provenance records every `--since` file and `audit.py` reloads them, so a deleted or overwritten history file fails the hand-back.
 
 `selftest.py` is this script's own answer key: it plants known bugs in a random pipeline, checks the grouping against them, and fingerprints any check that fails (`python3 <this skill's folder>/selftest.py [seed]`, exit 1 on a failure). Run it after changing `fingerprint.py`.
 
