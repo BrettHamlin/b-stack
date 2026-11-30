@@ -4145,6 +4145,7 @@ class CheckpointsTests(unittest.TestCase):
         shutil.copytree(run_dir, main_dir)
         iso_meta = {k: v for k, v in nm.items() if k != 'entry_check'}
         iso_meta['isolated'] = True
+        iso_meta['isolated_from_sha'] = hashlib.sha256(old_cap.read_bytes()).hexdigest()
         new_meta_p.write_text(json.dumps(iso_meta), encoding='utf-8')
         self.assertEqual(audit_statuses()['isolated'], 'FAIL')
         # An isolated sweep must be joined with --split-stages: the unsplit join fails 'join' even with --main.
@@ -4652,6 +4653,9 @@ class CheckpointsTests(unittest.TestCase):
               named: errorText(new Named("k")),
               plain: errorText(new Error("x")),
               deep: serialize({{ a: {{ b: {{ c: 1 }} }} }}),
+              arr: serialize({{ a: {{ b: [1] }} }}),
+              set: serialize({{ a: {{ b: new Set([1]) }} }}),
+              map: serialize({{ a: {{ b: new Map([["k", 1]]) }} }}),
             }}));
         '''), encoding='utf-8')
         proc = subprocess.run([pinned_node(), str(driver)], capture_output=True, text=True)
@@ -4662,7 +4666,13 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(out['plain'], 'Error: x')
         sys.path.insert(0, str(CHECKPOINTS))
         import common as cp_common
+        self.assertEqual(out['deep'], {'a': {'b': '<max_depth:dict>'}})
         self.assertEqual(out['deep'], cp_common.serialize({'a': {'b': {'c': 1}}}, max_depth=2))
+        self.assertEqual(out['arr'], {'a': {'b': '<max_depth:list>'}})
+        self.assertEqual(out['arr'], cp_common.serialize({'a': {'b': [1]}}, max_depth=2))
+        self.assertEqual(out['set'], {'a': {'b': '<max_depth:set>'}})
+        self.assertEqual(out['set'], cp_common.serialize({'a': {'b': {1}}}, max_depth=2))
+        self.assertEqual(out['map'], {'a': {'b': '<max_depth:dict>'}})
 
     def test_join_refuses_duplicate_ids_and_record_ts_rerun_overwrites(self) -> None:
         rec = {'id': 'd1', 'checkpoints': [{'name': 's', 'value': 1, 'error': None}]}
@@ -4788,6 +4798,13 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(res_stale.returncode, 1, res_stale.stdout)
         chk_stale = next(c for c in json.loads(res_stale.stdout)['checks'] if c['name'] == 'isolated')
         self.assertIn('isolated_from_sha', chk_stale['detail'])
+        # A Python isolated capture with no isolated_from_sha fails the same way.
+        del stale_meta['isolated_from_sha']
+        meta_p.write_text(json.dumps(stale_meta), encoding='utf-8')
+        res_missing = self.run_tool('audit.py', '--handback', str(stale), '--json')
+        self.assertEqual(res_missing.returncode, 1, res_missing.stdout)
+        chk_missing = next(c for c in json.loads(res_missing.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertIn('isolated_from_sha', chk_missing['detail'])
 
         # Missing each required folder fails and names it.
         for missing in ('directed', 'isolated', 'run'):

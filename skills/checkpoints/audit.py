@@ -341,8 +341,8 @@ def audit_run(
                 add('isolated', 'FAIL', '--main run is itself an isolated sweep')
             elif main_new.get('contract_sha') != new_meta.get('contract_sha') or main_new.get('inputs_sha') != new_meta.get('inputs_sha'):
                 add('isolated', 'FAIL', '--main run used a different contract or inputs')
-            elif new_meta.get('isolated_from_sha') is not None and new_meta.get('isolated_from_sha') != cap_shas['old']:
-                add('isolated', 'FAIL', f'isolated_from_sha does not match {old_path.name}: the stages were fed from a different old capture')
+            elif new_meta.get('tool') == 'capture_py' and new_meta.get('isolated_from_sha') != cap_shas['old']:
+                add('isolated', 'FAIL', f'isolated_from_sha is missing or does not match {old_path.name}: the stages were fed from a different old capture')
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
     elif main_paths is not None:
