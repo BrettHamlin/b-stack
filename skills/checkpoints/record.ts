@@ -7,6 +7,7 @@ export interface CheckpointEvent {
   error: string | null;
   isolated?: boolean;
   isolated_reason?: string;
+  view?: boolean;
 }
 
 export interface CheckpointOptions<T = unknown> {
@@ -390,6 +391,9 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
       out.isolated = false;
       if (ev.isolated_reason !== undefined) out.isolated_reason = ev.isolated_reason;
     }
+    if (ev.view === true) {
+      out.view = true;
+    }
     return out;
   });
 }
@@ -545,6 +549,9 @@ export function loadOldCapture(path: string, contractPath?: string): OldCapture 
       const cp = cps.find((c) => c.name === stageName);
       if (!cp) return { ok: false, reason: `stage ${stageName} not found in old capture` };
       if (cp.error) return { ok: false, reason: "previous checkpoint errored" };
+      if (cp.view === true) {
+        return { ok: false, reason: "previous checkpoint is recorded through a view or ignore, not its real value" };
+      }
       if (!isPlainJsonValue(cp.value)) return { ok: false, reason: "previous value is not plain JSON data" };
       return { ok: true, value: structuredClone(cp.value) };
     },
@@ -629,6 +636,9 @@ export function checkpoint<T>(
     ev.isolated = false;
     ev.isolated_reason = isoReason;
   }
+  if (viewFn) {
+    ev.view = true;
+  }
   currentEvents.push(ev);
   return returned;
 }
@@ -649,6 +659,9 @@ export function end(outputPath?: string): string {
       }
       item.name = ev.name;
       item.value = ev.value;
+      if (ev.view === true) {
+        item.view = true;
+      }
       return item as unknown as CheckpointEvent;
     }),
     id: currentId,

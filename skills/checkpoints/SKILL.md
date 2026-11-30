@@ -43,7 +43,6 @@ Inputs are JSONL, one object per line with a string `id`, the field named by `in
 {
   "entry": "payroll.run_payroll",
   "input": "record",
-  "ignore": ["debug_id"],
   "serialize": {"max_depth": 6},
   "checkpoints": [
     {"name": "parse", "target": "payroll.parse_record", "why": "Turns raw input into typed fields"},
@@ -59,9 +58,9 @@ Inputs are JSONL, one object per line with a string `id`, the field named by `in
   - `target`: function or method identifier on the old side (dotted Python path for `capture_py.py`; informational symbol label for `--cmd`).
   - `why`: one-line explanation filled by the builder after reading the stage.
   - `capture` (optional, Python adapter, default `"return"`): `"return"`, `"arg:N"` (positional argument after return, `0` is `self` for methods), or `"arg:NAME"`.
-  - `view` (optional): plain-data representation to compare instead of raw internal objects (`".method"` or dotted function path for `capture_py.py`; emitted directly by other recorders).
+  - `view` (optional): plain-data representation to compare instead of raw internal objects (`".method"` or dotted function path for `capture_py.py`; passed via `{ view }` / `view:` in `record.ts`/`record.swift`, which also stamps `"view": true` in the capture JSONL).
   - `ignore` (optional): field paths to drop after serialization (dot-separated segments, `*` for any dict key, `[]` for list items, e.g. `"items[].timestamp"`, `"*.secret"`).
-- `ignore` (optional, top level): paths dropped at every checkpoint before per-checkpoint `ignore`. Use it for noise that rides along with an object from stage to stage (ids, caches, timestamps).
+- `ignore` (optional, top level): paths dropped at every checkpoint before per-checkpoint `ignore`. Use it for noise that rides along with an object from stage to stage (ids, caches, timestamps), **noting that a top-level `ignore` disables isolated-stage feeding for every stage** (prefer per-stage `ignore` where you want later stages isolated).
 - `serialize`: optional `{"max_depth": N}` (default `6`).
 
 Cross-language limits:
@@ -87,7 +86,7 @@ Write an **old harness** for `verify.py --cmd` and `run/old.jsonl`. There are tw
 - **Inline instrumentation**: wrap each stage call inside the old code's real entry point with `stage(name, () => ...)` (`record.ts`) or `try rec.stage(name) { ... }` (`record.swift`), which records any thrown error on that stage and rethrows (so the outer `catch` only records `"__entry__"` when `!hasError()`). Pass `confirmEntry(true)` because the real entry point is what ran.
 - **Stage-wrapper harness**: call the old code's internal stage functions in sequence via `stage()` / `checkpoint()`, and compare the final result (or error) against the real, uninstrumented entry point via `confirmEntry(matches)` so harness wiring cannot drift.
 
-In both cases, forward `checkpoint()` / `stage()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations. For a stage recorded through a `view`, pass `{ view: toView }` (`record.ts`) or `view: toView` (`record.swift`) so the real value is still forwarded downstream while the view is recorded and stamped `perturbation: "recorded"`.
+In both cases, forward `checkpoint()` / `stage()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations, and make sure harness glue between stages tolerates a perturbed value (e.g. a dropped key on an object -> optional chaining / default) so `verify.py --cmd` does not abort with `--cmd failed`. For a stage recorded through a `view`, pass `{ view: toView }` (`record.ts`) or `view: toView` (`record.swift`) so the real value is still forwarded downstream while the view is recorded (with `"view": true` in the capture) and stamped `perturbation: "recorded"`.
 
 ## 2. Verify the contract (`verify.py`)
 
@@ -136,7 +135,7 @@ Refuses to run without a passing `<contract>.verified.json` matching the contrac
 
 ### TypeScript (`record.ts`)
 
-Works directly under Node >= 22.6 (native type stripping; Node >= 21 for `JSON.rawJSON` exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
+Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Works directly under Node >= 22.6 (native type stripping—note Node type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
 
 ```ts
 import * as fs from "node:fs";
@@ -147,10 +146,10 @@ const parseRecord = (r: { hours: number; rate: number }) => {
   if (r.hours < 0) throw new BadInput("negative hours");
   return { hours: r.hours, rate: r.rate };
 };
-const computeTotals = (p: { hours: number; rate: number }) => ({ pay: p.hours * p.rate });
+const computeTotals = (p: { hours?: number; rate?: number }) => ({ pay: (p.hours ?? 0) * (p.rate ?? 0) });
 const runPayroll = (r: { hours: number; rate: number }) => computeTotals(parseRecord(r));
 const matchesEntry = (payload: { hours: number; rate: number }, staged: unknown, stagedErr: string | null) => {
-  try { return stagedErr === null && JSON.stringify(staged) === JSON.stringify(runPayroll(payload)); }
+  try { const expected = runPayroll(payload); return stagedErr === null && JSON.stringify(staged) === JSON.stringify(expected); }
   catch (err) { return stagedErr === errorText(err); }
 };
 
@@ -185,7 +184,7 @@ Call `confirmEntry(matches)` once per input (`audit.py` fails if `checked !== re
 
 ### Swift (`record.swift`)
 
-Compile `record.swift` alongside your Swift harness (uses only `Foundation` and `CryptoKit`). With multi-file `swiftc`, put top-level entry code inside an `@main` struct (as below) or name the harness file `main.swift`. Put build output and `-module-cache-path` under your configured `cache_dir` (never the internal drive), or build via a SwiftPM target with `.build` linked into `cache_dir`, and keep the binary in place until `audit.py` finishes:
+Compile `record.swift` alongside your Swift harness (uses only `Foundation` and `CryptoKit`). With multi-file `swiftc`, put top-level entry code inside an `@main` struct (as below) or name the harness file `main.swift`. Put build output and `-module-cache-path` under your configured `cache_dir` (never the internal drive), or build via a SwiftPM target with `.build` linked into `cache_dir`, and keep the binary in place until `audit.py` finishes. When your old Swift program has its own `Decodable` decoder, hand the raw JSON line bytes to that decoder rather than `JSONSerialization` (whose `NSNumber` can blur `Bool` `true` and `Int` `1`). For Swift errors, `errorText(_:)` reads a `message: String` property, `LocalizedError.errorDescription`, `CustomStringConvertible`, or for plain Swift `enum` errors uses `String(describing:)` (case name + payload, e.g. `ParseError: badQty(-1)`); use `errorText(type:message:)` directly for custom formatting:
 
 ```sh
 swiftc -module-cache-path <cache>/module-cache record.swift old_harness.swift -o <cache>/old-harness
@@ -250,9 +249,13 @@ struct OldHarness {
 
 ### Coverage on non-Python old sides
 
-`audit.py` requires `coverage` in `old.jsonl.meta.json` for `--path` verifies and whenever `--cmd` runs `capture_py`; it does not check coverage for non-`capture_py` `--cmd` old sides. Still measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain:
-- **TypeScript / Node**: run the `run/` old-side capture with `NODE_V8_COVERAGE=<dir>` (which writes raw V8 JSON coverage files; do not install global tools like `c8`—inspect the V8 JSON directly or use a project-local coverage tool) and report line/branch coverage and uncovered `file:line` locations.
-- **Swift**: compile/run the `run/` old-side capture with `-profile-generate -fcoverage-mapping` (or `swift test --enable-code-coverage`) and inspect with `xcrun llvm-cov report` / `llvm-cov show` to report line/branch coverage and uncovered locations.
+`audit.py` requires `coverage` in `old.jsonl.meta.json` (and verifies it against a fresh measurement) for `--path` verifies, and only exempts trusted non-Python `--cmd` recorders (`record.ts`, `record.swift`, confirmed by the rerun), printing a `NOTE old_coverage` reminder. Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain:
+- **TypeScript / Node**: run the `run/` old-side capture with `NODE_V8_COVERAGE=<dir>` (do not install global tools like `c8`) and convert the raw V8 JSON into `{lines_hit, lines_total, branches_hit, branches_total, uncovered}` with `coverage_v8.py`:
+  ```sh
+  NODE_V8_COVERAGE=v8_cov node old_harness.ts run/checkpoints.json run/inputs.jsonl run/old.jsonl
+  python3 <this skill's folder>/coverage_v8.py v8_cov --include src
+  ```
+- **Swift**: compile with `-profile-generate -fcoverage-mapping`, run the `run/` old-side capture with `LLVM_PROFILE_FILE=<cache>/cov.profraw`, merge with `xcrun llvm-profdata merge -sparse <cache>/cov.profraw -o <cache>/cov.profdata`, and report with `xcrun llvm-cov report <binary> -instr-profile=<cache>/cov.profdata` and `xcrun llvm-cov show` (or `swift test --enable-code-coverage`).
 
 ### Adding another language
 
@@ -266,11 +269,11 @@ python3 <this skill's folder>/conformance/check_conformance.py --cmd '<your driv
 
 ### Isolated-stage sweep (unmasking)
 
-Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/`. Feed each new-side stage the old side's previous-stage value (only when the previous stage had no `view`/`ignore`, did not error, and is plain JSON data of the right shape; otherwise pass the new side's own previous value and mark that checkpoint unisolated). For repeated stages, pass the recorded occurrence name (`name#n`) to `oldCap.get()`, and decode plain JSON back into typed structs/objects where the stage expects them:
+Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/`. Feed each new-side stage the old side's previous-stage value (only when the previous stage had no `view`/`ignore`, did not error, and is plain JSON data of the right shape; otherwise pass the new side's own previous value and mark that checkpoint unisolated). A once-recorded stage is named `name` (never `name#1`); only repeated stages are numbered `name#1`, `name#2`, ... Pass that recorded name to `oldCap.get()`, and decode plain JSON back into typed structs/objects where the stage expects them:
 
 - **Python (`capture_py.py`)**: pass `--isolated-from isolated/old.jsonl`. Records `isolated: true` / `isolated: false` per checkpoint in the JSONL, `isolated_from_sha`, and `not_isolated`.
-- **TypeScript (`record.ts`)**: call `setContract("isolated/checkpoints.json")`, `setIsolatedFrom("isolated/old.jsonl")`, and `const oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` automatically rejects stages that have a `view` or `ignore` (including top-level `ignore`), errored, or are not plain JSON (`{"__type__": ...}`, `<cycle:...>`, `<max_depth:...>`). Pass `{ isolated: true }` to `checkpoint()`/`stage()` when fed from `oldCap`, and `{ isolated: false, isolatedReason }` when not (including the first stage, `"no earlier checkpoint"`).
-- **Swift (`record.swift`)**: call `try rec.setContract("isolated/checkpoints.json")`, `try rec.setIsolatedFrom("isolated/old.jsonl")`, and `let oldCap = try loadOldCapture("isolated/old.jsonl")`. Call `let (val, reason) = oldCap.get(id, prevStageName)` and pass `isolated: true` when fed from `oldCap`, or `isolated: false, isolatedReason: reason` when not (including the first stage).
+- **TypeScript (`record.ts`)**: call `setContract("isolated/checkpoints.json")`, `setIsolatedFrom("isolated/old.jsonl")`, and `const oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` returns `{ ok: true, value }` or `{ ok: false, reason }`, automatically rejecting stages that have a `view` or `ignore` (including top-level `ignore` or `"view": true` in the capture JSONL), errored, or are not plain JSON (`{"__type__": ...}`, `<cycle:...>`, `<max_depth:...>`). Pass `{ isolated: true }` to `checkpoint()`/`stage()` when fed from `oldCap`, and `{ isolated: false, isolatedReason }` when not (including the first stage, `"no earlier checkpoint"`).
+- **Swift (`record.swift`)**: call `try rec.setContract("isolated/checkpoints.json")`, `try rec.setIsolatedFrom("isolated/old.jsonl")`, and `let oldCap = try loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` returns `(value: Any?, reason: String?)` (`(nil, nil)` when the old value is JSON `null`, and `(nil, reason)` when blocked). Pass `isolated: true` when fed from `oldCap`, or `isolated: false, isolatedReason: reason` when not (including the first stage).
 
 Join `isolated/` with `join.py --split-stages` so each stage becomes its own record (`<id>@<stage>`) and early bugs cannot mask later ones. `audit.py isolated --main run` checks it against `run/`, requires `isolated: true`, `isolated_from_sha` (every recorder must record which old capture fed it; `setIsolated(true)` alone fails the audit), and `--split-stages`. `audit.py --handback .` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL (absent or `false` markers count as unisolated; editing the sidecar has no effect) and fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
 

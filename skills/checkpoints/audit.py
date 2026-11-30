@@ -39,6 +39,7 @@ FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
 VERIFY_SCRIPT = HERE / 'verify.py'
 
 AUDITED_WARNING_TYPES = frozenset({'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'})
+TRUSTED_NO_COVERAGE_TOOLS = frozenset({'record.ts', 'record.swift'})
 _FP_MOD: Any = None
 
 
@@ -97,18 +98,64 @@ def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
     return None
 
 
-def _check_coverage(m_data: dict[str, Any], *, is_cmd_verify: bool = False, cmd_tool: Any = None) -> tuple[str | None, str]:
+def _norm_uncovered(items: list[Any]) -> list[str]:
+    out: list[str] = []
+    for raw in items:
+        s = str(raw)
+        if ':' in s:
+            p, ln = s.rsplit(':', 1)
+            out.append(f'{Path(p).name}:{ln}')
+        else:
+            out.append(s)
+    return sorted(out)
+
+
+def _check_coverage(
+    m_data: dict[str, Any],
+    *,
+    is_cmd_verify: bool = False,
+    cmd_str: str | None = None,
+    rerun_tool: Any = None,
+    rerun_coverage: dict[str, Any] | None = None,
+) -> tuple[str | None, str, bool]:
+    """Return (error_or_None, note_suffix, is_exempt_non_python)."""
     cov = m_data.get('coverage')
-    if cov is None and is_cmd_verify and isinstance(cmd_tool, str) and cmd_tool.strip() and cmd_tool != 'capture_py':
-        return None, ''
+    if is_cmd_verify:
+        submitted_tool = m_data.get('tool')
+        if rerun_tool is not None and submitted_tool != rerun_tool:
+            return (
+                f'old capture sidecar tool ({submitted_tool!r}) does not match verify.py --cmd rerun tool ({rerun_tool!r})',
+                '',
+                False,
+            )
+        cmd_lower = (cmd_str or '').lower()
+        trusted_non_py = (
+            isinstance(rerun_tool, str)
+            and rerun_tool in TRUSTED_NO_COVERAGE_TOOLS
+            and submitted_tool == rerun_tool
+            and 'capture_py' not in cmd_lower
+        )
+        if cov is None and trusted_non_py:
+            return None, '', True
     if not isinstance(cov, dict):
-        return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', ''
+        return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', '', False
     for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
         if not _is_int(cov.get(field)):
-            return f'old capture coverage.{field} must be an integer', ''
+            return f'old capture coverage.{field} must be an integer', '', False
     if not isinstance(cov.get('uncovered'), list):
-        return 'old capture coverage.uncovered must be a list', ''
-    return None, f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
+        return 'old capture coverage.uncovered must be a list', '', False
+    if isinstance(rerun_coverage, dict):
+        for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
+            if cov.get(field) != rerun_coverage.get(field):
+                return (
+                    f'old capture coverage.{field} ({cov.get(field)}) does not match fresh measurement '
+                    f'({rerun_coverage.get(field)})',
+                    '',
+                    False,
+                )
+        if _norm_uncovered(cov.get('uncovered', [])) != _norm_uncovered(rerun_coverage.get('uncovered', [])):
+            return 'old capture coverage.uncovered does not match fresh measurement', '', False
+    return None, f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}', False
 
 
 def _recheck_verify(
@@ -117,13 +164,13 @@ def _recheck_verify(
     stamp_sha: str | None,
     *,
     no_recheck: bool,
-    cache: dict[tuple[str, str], tuple[str, str]],
+    cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]],
     old_sha: str | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, dict[str, Any]]:
     if no_recheck:
-        return 'FAIL', 'SKIPPED (--no-recheck passed; a full PASS requires rerunning verify.py)'
+        return 'FAIL', 'SKIPPED (--no-recheck passed; a full PASS requires rerunning verify.py)', {}
     if stamp_data is None or stamp_sha is None:
-        return 'FAIL', 'cannot rerun verify.py without a valid verify stamp'
+        return 'FAIL', 'cannot rerun verify.py without a valid verify stamp', {}
     cache_key = (str(contract_path.resolve()), f'{stamp_sha}:{old_sha or ""}')
     if cache_key in cache:
         return cache[cache_key]
@@ -132,29 +179,29 @@ def _recheck_verify(
     paths_raw = stamp_data.get('paths')
     cmd_raw = stamp_data.get('cmd')
     if not isinstance(inputs_raw, str) or not inputs_raw.strip():
-        res = ('FAIL', 'verify stamp missing "inputs_path"; rerun verify.py')
+        res: tuple[str, str, dict[str, Any]] = ('FAIL', 'verify stamp missing "inputs_path"; rerun verify.py', {})
         cache[cache_key] = res
         return res
     inputs_p = Path(inputs_raw)
     if not inputs_p.is_file():
-        res = ('FAIL', f'cannot rerun verify.py: inputs file missing ({inputs_p})')
+        res = ('FAIL', f'cannot rerun verify.py: inputs file missing ({inputs_p})', {})
         cache[cache_key] = res
         return res
     if sha256_file(inputs_p) != stamp_data.get('inputs_sha'):
-        res = ('FAIL', f'cannot rerun verify.py: inputs file {inputs_p} changed since stamp was written')
+        res = ('FAIL', f'cannot rerun verify.py: inputs file {inputs_p} changed since stamp was written', {})
         cache[cache_key] = res
         return res
 
     run_cwd: str | None = None
     if cmd_raw is not None:
         if not isinstance(cmd_raw, str) or not cmd_raw.strip():
-            res = ('FAIL', 'verify stamp has invalid "cmd"; rerun verify.py')
+            res = ('FAIL', 'verify stamp has invalid "cmd"; rerun verify.py', {})
             cache[cache_key] = res
             return res
         cwd_raw = stamp_data.get('cmd_cwd')
         if cwd_raw is not None:
             if not isinstance(cwd_raw, str) or not Path(cwd_raw).is_dir():
-                res = ('FAIL', f'cannot rerun verify.py: cmd_cwd missing ({cwd_raw})')
+                res = ('FAIL', f'cannot rerun verify.py: cmd_cwd missing ({cwd_raw})', {})
                 cache[cache_key] = res
                 return res
             run_cwd = cwd_raw
@@ -165,12 +212,12 @@ def _recheck_verify(
         ]
     else:
         if not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
-            res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py')
+            res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py', {})
             cache[cache_key] = res
             return res
         for p in paths_raw:
             if not Path(p).exists():
-                res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})')
+                res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})', {})
                 cache[cache_key] = res
                 return res
         cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path), str(inputs_p), '--json', '--no-write']
@@ -180,16 +227,20 @@ def _recheck_verify(
     proc = subprocess.run(cmd, cwd=run_cwd, capture_output=True, text=True)
     if proc.returncode == 2:
         err = proc.stderr.strip() or proc.stdout.strip() or 'exit 2'
-        res = ('FAIL', f'verify.py rerun failed: {err}')
+        res = ('FAIL', f'verify.py rerun failed: {err}', {})
         cache[cache_key] = res
         return res
     try:
         rerun = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        res = ('FAIL', f'verify.py rerun returned invalid JSON: {exc}')
+        res = ('FAIL', f'verify.py rerun returned invalid JSON: {exc}', {})
         cache[cache_key] = res
         return res
 
+    rerun_info: dict[str, Any] = {
+        'clean_tool': rerun.get('clean_tool'),
+        'clean_coverage': rerun.get('clean_coverage'),
+    }
     rerun_result = 'pass' if rerun.get('ok') else 'fail'
     stamp_cps = stamp_data.get('checkpoints', [])
     rerun_cps = [
@@ -197,22 +248,24 @@ def _recheck_verify(
         for c in rerun.get('checkpoints', [])
     ]
     if rerun_result != stamp_data.get('result') or rerun_cps != stamp_cps:
-        res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})')
+        res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})', rerun_info)
     elif rerun_result != 'pass':
-        res = ('FAIL', 'verify.py rerun did not pass')
+        res = ('FAIL', 'verify.py rerun did not pass', rerun_info)
     elif cmd_raw is not None and rerun.get('clean_tool') != stamp_data.get('cmd_tool'):
         res = (
             'FAIL',
             f'verify.py --cmd recorder tool ({rerun.get("clean_tool")!r}) disagreed with stamp ({stamp_data.get("cmd_tool")!r})',
+            rerun_info,
         )
     elif cmd_raw is not None and old_sha is not None and rerun.get('clean_sha') != old_sha:
         res = (
             'FAIL',
             f'verify.py --cmd clean capture ({str(rerun.get("clean_sha"))[:12]}) does not match '
             f'old.jsonl ({old_sha[:12]}); verify command does not match the captured old side',
+            rerun_info,
         )
     else:
-        res = ('PASS', f'verify.py rerun matched stamp ({len(rerun_cps)} checkpoint(s) OK)')
+        res = ('PASS', f'verify.py rerun matched stamp ({len(rerun_cps)} checkpoint(s) OK)', rerun_info)
     cache[cache_key] = res
     return res
 
@@ -320,7 +373,7 @@ def audit_run(
 
     # 2b. Rerun verify.py to prove the stamp was not hand-written
     old_file_sha = sha256_file(old_path) if old_path.is_file() else None
-    recheck_status, recheck_detail = _recheck_verify(
+    recheck_status, recheck_detail, rerun_info = _recheck_verify(
         contract_path, stamp_data, stamp_sha, no_recheck=no_recheck, cache=verify_cache, old_sha=old_file_sha,
     )
     add('verify_recheck', recheck_status, recheck_detail)
@@ -346,8 +399,16 @@ def audit_run(
         saw_isolated = saw_isolated or is_isolated
         entry_err = None if is_isolated else _check_entry_check(m_data, side)
         is_cmd_verify = isinstance((stamp_data or {}).get('cmd'), str) and bool((stamp_data or {}).get('cmd', '').strip())
-        cmd_tool = (stamp_data or {}).get('cmd_tool') if is_cmd_verify else None
-        cov_err, cov_note = _check_coverage(m_data, is_cmd_verify=is_cmd_verify, cmd_tool=cmd_tool) if side == 'old' else (None, '')
+        if side == 'old':
+            cov_err, cov_note, cov_exempt = _check_coverage(
+                m_data,
+                is_cmd_verify=is_cmd_verify,
+                cmd_str=(stamp_data or {}).get('cmd'),
+                rerun_tool=rerun_info.get('clean_tool'),
+                rerun_coverage=rerun_info.get('clean_coverage') if not is_cmd_verify else None,
+            )
+        else:
+            cov_err, cov_note, cov_exempt = None, '', False
         if m_data.get('unverified') is True:
             add(check_name, 'FAIL', f'{side} capture ran with --unverified')
         elif c_sha is not None and m_data.get('contract_sha') != c_sha:
@@ -367,6 +428,12 @@ def audit_run(
                 'PASS',
                 f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}{cov_note}{iso_note}',
             )
+            if side == 'old' and cov_exempt:
+                add(
+                    'old_coverage',
+                    'NOTE',
+                    f'coverage is not audited for non-Python --cmd old side ({m_data.get("tool")}); measure and report it in the hand-back',
+                )
 
     # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
     # only passes next to a normal sweep that does: --main points at that run, which must pass in full,

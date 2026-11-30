@@ -290,7 +290,8 @@ def verify_contract_cmd(
 
 def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> dict[str, Any]:
     NONDET_FIELDS.clear()
-    clean1 = capture_records(contract, inputs)
+    cov_data: dict[str, Any] = {}
+    clean1 = capture_records(contract, inputs, coverage_out=cov_data)
     clean2 = capture_records(contract, inputs)
     nondet = _find_nondeterministic(clean1, clean2)
 
@@ -333,6 +334,7 @@ def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> d
         'entry': contract['entry'],
         'inputs': len(inputs),
         'ok': ok,
+        'clean_coverage': cov_data,
         'checkpoints': results,
     }
 

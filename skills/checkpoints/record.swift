@@ -485,10 +485,13 @@ public func errorText(_ error: Error) -> String {
     if let loc = error as? LocalizedError, let desc = loc.errorDescription {
         return errorText(type: typeName, message: desc)
     }
-    if let desc = (error as Any) as? CustomStringConvertible {
-        return errorText(type: typeName, message: desc.description)
+    if type(of: error) is CustomStringConvertible.Type {
+        return errorText(type: typeName, message: String(describing: error))
     }
-    return errorText(type: typeName, message: error.localizedDescription)
+    if mirror.displayStyle == .enum {
+        return errorText(type: typeName, message: String(describing: error))
+    }
+    return typeName
 }
 
 public func isPlainJSONValue(_ value: Any?) -> Bool {
@@ -558,6 +561,9 @@ public struct OldCapture {
         if let err = cp["error"] as? String, !err.isEmpty {
             return (nil, "previous checkpoint errored")
         }
+        if (cp["view"] as? Bool) == true {
+            return (nil, "previous checkpoint is recorded through a view or ignore, not its real value")
+        }
         let val = cp["value"]
         if !isPlainJSONValue(val) {
             return (nil, "previous value is not plain JSON data")
@@ -596,6 +602,7 @@ public struct CheckpointEvent {
     public let error: String?
     public let isolated: Bool?
     public let isolatedReason: String?
+    public let view: Bool?
 }
 
 public final class CheckpointRecorder {
@@ -763,7 +770,8 @@ public final class CheckpointRecorder {
                 value: .null,
                 error: err,
                 isolated: isoEventFlag,
-                isolatedReason: unisolated ? isoReason : nil
+                isolatedReason: unisolated ? isoReason : nil,
+                view: view != nil ? true : nil
             ))
             return value
         }
@@ -806,7 +814,8 @@ public final class CheckpointRecorder {
             value: recorded,
             error: nil,
             isolated: isoEventFlag,
-            isolatedReason: unisolated ? isoReason : nil
+            isolatedReason: unisolated ? isoReason : nil,
+            view: view != nil ? true : nil
         ))
         return returned
     }
@@ -836,7 +845,8 @@ public final class CheckpointRecorder {
                 value: .null,
                 error: errorText(error),
                 isolated: isoEventFlag,
-                isolatedReason: unisolated ? isoReason : nil
+                isolatedReason: unisolated ? isoReason : nil,
+                view: view != nil ? true : nil
             ))
             throw error
         }
@@ -886,7 +896,8 @@ public final class CheckpointRecorder {
                 value: ev.value,
                 error: ev.error,
                 isolated: ev.isolated,
-                isolatedReason: ev.isolatedReason
+                isolatedReason: ev.isolatedReason,
+                view: ev.view
             )
         }
     }
@@ -958,6 +969,9 @@ public final class CheckpointRecorder {
                 if let r = ev.isolatedReason {
                     obj["isolated_reason"] = .string(r)
                 }
+            }
+            if ev.view == true {
+                obj["view"] = .bool(true)
             }
             return .object(obj)
         }
