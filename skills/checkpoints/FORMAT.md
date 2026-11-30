@@ -130,7 +130,7 @@ Every capture written to a file path `<out>` must also write `<out>.meta.json` c
 
 | Field | Required | Meaning |
 |---|---|---|
-| `tool` | yes | Recorder identifier (e.g. `"capture_py"`, `"record.ts"`, `"record.swift"`). |
+| `tool` | yes | Recorder identifier (e.g. `"capture_py"`, `"record.ts"`, `"record.swift"`, `"record.kt"`). |
 | `contract_sha` | yes | Canonical SHA-256 of `checkpoints.json`. |
 | `inputs_sha` | yes | SHA-256 of raw bytes of `inputs.jsonl`. |
 | `output_sha` | yes | SHA-256 of raw bytes of `<out>`. |
@@ -141,7 +141,7 @@ Every capture written to a file path `<out>` must also write `<out>.meta.json` c
 | `isolated_from_sha` | isolated runs (required from **every** recorder) | SHA-256 of the `old.jsonl` file that fed the isolated stages. `audit.py` fails if missing or mismatched. |
 | `not_isolated` | isolated runs (informational) | List of `{"name": <str>, "reason": <str>}` for stages that ran unisolated. `audit.py` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL, never from the sidecar. |
 | `perturb_mode` | when `CHECKPOINTS_PERTURB` matched | `"live"` if every matched occurrence was perturbed live and returned to the caller, else `"recorded"`. Read by `verify.py --cmd` to report and stamp `perturbation` per checkpoint. |
-| `coverage` | required for every non-exempt old capture in both `--path` and `--cmd` modes (must match fresh `verify.py` rerun coverage exactly), unless the recorder is a built-in non-Python recorder (`record.ts`, `record.swift`, or `record.kt`, confirmed by the rerun and run by `--cmd`) or a reviewer-authorized `--allow-no-coverage-tool` exemption | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
+| `coverage` | required for every old capture in both `--path` and `--cmd` modes (must match fresh `verify.py` rerun coverage exactly), unless a reviewer reads the stamped command and passes `--allow-no-coverage-tool <tool>` to `audit.py` | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
 
 ## 6. Conformance driver contract (`conformance/check_conformance.py --cmd`)
 

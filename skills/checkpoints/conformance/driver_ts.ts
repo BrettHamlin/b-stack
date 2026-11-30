@@ -60,6 +60,9 @@ for (const line of lines) {
       nan: Number.NaN,
       inf: Number.POSITIVE_INFINITY,
       ninf: Number.NEGATIVE_INFINITY,
+      sci_small: 1e-7,
+      sci_huge: 1.5e300,
+      sci_e21: 1e21,
       bytes: new Uint8Array([0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]),
     }, null, isIso ? { isolated: false, isolatedReason: "no earlier checkpoint" } : undefined);
     checkpoint("ordering", {

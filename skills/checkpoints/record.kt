@@ -4,6 +4,7 @@ import java.lang.reflect.Modifier
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.time.Instant
@@ -12,6 +13,8 @@ import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZonedDateTime
 import java.util.Date
+import java.util.LinkedList
+import java.util.TreeMap
 import kotlin.math.abs
 import kotlin.math.truncate
 
@@ -39,9 +42,22 @@ sealed class JsonValue {
         (this as? Bool)?.value ?: error("Expected JSON boolean, got $this")
 
     fun asInt(): Int = when (this) {
-        is IntVal -> value.toInt()
-        is BigIntVal -> value.toInt()
-        is DoubleVal -> value.toInt()
+        is IntVal -> {
+            require(value in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) { "JSON integer $value out of Int range" }
+            value.toInt()
+        }
+        is BigIntVal -> {
+            require(value >= BigInteger.valueOf(Int.MIN_VALUE.toLong()) && value <= BigInteger.valueOf(Int.MAX_VALUE.toLong())) {
+                "JSON integer $value out of Int range"
+            }
+            value.toInt()
+        }
+        is DoubleVal -> {
+            require(value.isFinite() && value == truncate(value) && value >= Int.MIN_VALUE.toDouble() && value <= Int.MAX_VALUE.toDouble()) {
+                "JSON number $value is not an Int"
+            }
+            value.toInt()
+        }
         else -> error("Expected JSON integer, got $this")
     }
 
@@ -112,10 +128,28 @@ private fun escapeJsonString(s: String): String {
 private fun formatDouble(d: Double): String {
     if (d.isNaN()) return escapeJsonString("nan")
     if (d.isInfinite()) return escapeJsonString(if (d < 0) "-inf" else "inf")
-    if (d == truncate(d) && abs(d) > 9007199254740991.0) {
+    val a = abs(d)
+    if (d == truncate(d) && a > 9007199254740991.0 && a < 1e21) {
         return BigDecimal(d).toBigInteger().toString()
     }
-    return d.toString()
+    val raw = d.toString()
+    if (d == 0.0) return raw
+    if (a >= 1e16 || a < 1e-4) {
+        val eIdx = raw.indexOf('E')
+        if (eIdx > 0) {
+            var mantissa = raw.substring(0, eIdx)
+            if (mantissa.endsWith(".0")) mantissa = mantissa.dropLast(2)
+            val exp = raw.substring(eIdx + 1).toInt()
+            val sign = if (exp >= 0) "+" else "-"
+            val absExp = abs(exp)
+            val padExp = if (absExp < 10) "0$absExp" else "$absExp"
+            return "${mantissa}e$sign$padExp"
+        }
+    } else if ('E' in raw) {
+        val plain = BigDecimal(raw).toPlainString()
+        return if ('.' in plain) plain else "$plain.0"
+    }
+    return raw
 }
 
 fun canonicalJson(value: JsonValue): String = when (value) {
@@ -511,35 +545,58 @@ fun applyIgnore(value: JsonValue, patterns: List<String>): JsonValue {
 private data class LivePerturbResult<T>(val ok: Boolean, val value: T)
 
 @Suppress("UNCHECKED_CAST")
+// Only called after verifying `next` matches `value`'s concrete runtime class (or private JDK listOf/mapOf wrapper).
+private fun <T> checkedLive(next: Any): LivePerturbResult<T> = LivePerturbResult(true, next as T)
+
 private fun <T> perturbLive(value: T): LivePerturbResult<T> {
     if (value == null) return LivePerturbResult(false, value)
     return when (value) {
-        is Boolean -> LivePerturbResult(true, (!value) as T)
-        is Byte -> LivePerturbResult(true, (value + 1).toByte() as T)
-        is Short -> LivePerturbResult(true, (value + 1).toShort() as T)
-        is Int -> LivePerturbResult(true, (value + 1) as T)
-        is Long -> LivePerturbResult(true, (value + 1L) as T)
-        is UByte -> LivePerturbResult(true, (value + 1u).toUByte() as T)
-        is UShort -> LivePerturbResult(true, (value + 1u).toUShort() as T)
-        is UInt -> LivePerturbResult(true, (value + 1u) as T)
-        is ULong -> LivePerturbResult(true, (value + 1uL) as T)
-        is Double -> if (value.isFinite()) LivePerturbResult(true, (value + 1.0) as T) else LivePerturbResult(false, value)
-        is Float -> if (value.isFinite()) LivePerturbResult(true, (value + 1.0f) as T) else LivePerturbResult(false, value)
-        is String -> LivePerturbResult(true, (value + "x") as T)
+        is Boolean -> checkedLive(!value)
+        is Byte -> if (value == Byte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1).toByte())
+        is Short -> if (value == Short.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1).toShort())
+        is Int -> if (value == Int.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1)
+        is Long -> if (value == Long.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1L)
+        is UByte -> if (value == UByte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1u).toUByte())
+        is UShort -> if (value == UShort.MAX_VALUE) LivePerturbResult(false, value) else checkedLive((value + 1u).toUShort())
+        is UInt -> if (value == UInt.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1u)
+        is ULong -> if (value == ULong.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value + 1uL)
+        is Double -> if (value.isFinite() && (value + 1.0).isFinite()) checkedLive(value + 1.0) else LivePerturbResult(false, value)
+        is Float -> if (value.isFinite() && (value + 1.0f).isFinite()) checkedLive(value + 1.0f) else LivePerturbResult(false, value)
+        is String -> checkedLive(value + "x")
         is List<*> -> {
-            if (value.isEmpty()) LivePerturbResult(false, value)
-            else LivePerturbResult(true, value.dropLast(1) as T)
+            if (value.isEmpty()) return LivePerturbResult(false, value)
+            val cls = value.javaClass
+            when {
+                cls == ArrayList::class.java -> checkedLive(ArrayList(value.dropLast(1)))
+                cls == LinkedList::class.java -> checkedLive(LinkedList(value.dropLast(1)))
+                cls.name == "java.util.Arrays\$ArrayList" || cls.name == "java.util.Collections\$SingletonList" ->
+                    checkedLive(value.dropLast(1))
+                else -> LivePerturbResult(false, value)
+            }
         }
         is Map<*, *> -> {
-            if (value.isEmpty() || !value.keys.all { it is String }) LivePerturbResult(false, value)
-            else {
-                val strKeys = value.keys.map { it as String }
-                val dropKey = strKeys.sortedWith(codePointComparator).last()
-                val copy = LinkedHashMap<Any?, Any?>()
-                for ((k, v) in value) {
-                    if (k != dropKey) copy[k] = v
+            if (value.isEmpty() || !value.keys.all { it is String }) return LivePerturbResult(false, value)
+            val strKeys = value.keys.map { it as String }
+            val dropKey = strKeys.sortedWith(codePointComparator).last()
+            val cls = value.javaClass
+            when {
+                cls == LinkedHashMap::class.java -> {
+                    val copy = LinkedHashMap<Any?, Any?>()
+                    for ((k, v) in value) if (k != dropKey) copy[k] = v
+                    checkedLive(copy)
                 }
-                LivePerturbResult(true, copy as T)
+                cls == HashMap::class.java -> {
+                    val copy = HashMap<Any?, Any?>()
+                    for ((k, v) in value) if (k != dropKey) copy[k] = v
+                    checkedLive(copy)
+                }
+                cls == TreeMap::class.java -> {
+                    val copy = TreeMap<Any?, Any?>((value as TreeMap<*, *>).comparator() as Comparator<in Any?>?)
+                    for ((k, v) in value) if (k != dropKey) copy[k] = v
+                    checkedLive(copy)
+                }
+                cls.name == "java.util.Collections\$SingletonMap" -> checkedLive(emptyMap<Any?, Any?>())
+                else -> LivePerturbResult(false, value)
             }
         }
         else -> LivePerturbResult(false, value)
@@ -549,7 +606,10 @@ private fun <T> perturbLive(value: T): LivePerturbResult<T> {
 fun perturbSerialized(value: JsonValue): JsonValue = when (value) {
     is JsonValue.Null -> JsonValue.Str("__perturbed__")
     is JsonValue.Bool -> JsonValue.Bool(!value.value)
-    is JsonValue.IntVal -> JsonValue.IntVal(value.value + 1L)
+    is JsonValue.IntVal -> {
+        if (value.value == Long.MAX_VALUE) JsonValue.BigIntVal(BigInteger.valueOf(value.value).add(BigInteger.ONE))
+        else JsonValue.IntVal(value.value + 1L)
+    }
     is JsonValue.BigIntVal -> JsonValue.BigIntVal(value.value.add(BigInteger.ONE))
     is JsonValue.DoubleVal -> JsonValue.DoubleVal(value.value + 1.0)
     is JsonValue.Str -> JsonValue.Str(value.value + "x")
@@ -701,29 +761,42 @@ class CheckpointRecorder {
     private val entryDisagreements = ArrayList<String>()
     private var currentId: String? = null
     private var lastId: String? = null
+    private var rowEntryConfirmed: Boolean = false
     private val currentEvents = ArrayList<CheckpointEvent>()
     private val currentCallCounts = LinkedHashMap<String, Int>()
     var hasError: Boolean = false
         private set
 
     private fun resolveTarget(path: String): String {
-        val p = Path.of(path).toAbsolutePath()
-        val parent = p.parent
-        val base = p.fileName
-        if (parent != null && base != null) {
-            try {
-                val realDir = parent.toRealPath()
-                val joined = realDir.resolve(base)
-                return try {
-                    joined.toRealPath().toString()
+        var cur = Path.of(path).toAbsolutePath()
+        for (hop in 0 until 16) {
+            val parent = cur.parent
+            val base = cur.fileName
+            val candidate = if (parent != null && base != null) {
+                try {
+                    parent.toRealPath().resolve(base)
                 } catch (_: Exception) {
-                    joined.toString()
+                    cur
                 }
+            } else {
+                cur
+            }
+            try {
+                return candidate.toRealPath().toString()
             } catch (_: Exception) {
-                // fall through
+                if (Files.isSymbolicLink(candidate)) {
+                    val target = try {
+                        Files.readSymbolicLink(candidate)
+                    } catch (_: Exception) {
+                        return candidate.toString()
+                    }
+                    cur = if (target.isAbsolute) target else (candidate.parent ?: Path.of(".")).resolve(target)
+                    continue
+                }
+                return candidate.toString()
             }
         }
-        return p.normalize().toString()
+        return cur.normalize().toString()
     }
 
     fun setMaxDepth(depth: Int) {
@@ -745,6 +818,7 @@ class CheckpointRecorder {
         perturbMode = null
         notIsolatedByName.clear()
         lastId = null
+        rowEntryConfirmed = false
     }
 
     fun setIsolated(enabled: Boolean = true) {
@@ -812,6 +886,7 @@ class CheckpointRecorder {
 
     fun begin(id: String) {
         currentId = id
+        rowEntryConfirmed = false
         currentEvents.clear()
         currentCallCounts.clear()
         hasError = false
@@ -819,6 +894,8 @@ class CheckpointRecorder {
 
     fun confirmEntry(matches: Boolean) {
         val id = currentId ?: lastId ?: error("confirmEntry() called before begin(id)")
+        if (rowEntryConfirmed) return
+        rowEntryConfirmed = true
         entryChecked += 1
         if (!matches) {
             entryDisagreements.add(id)
@@ -834,6 +911,14 @@ class CheckpointRecorder {
         return parsePerturbSpec(raw)
     }
 
+    private fun resolveIsolatedReason(isolated: Boolean?, isolatedReason: String?): String {
+        if (isolated == false && isolatedReason != null) {
+            require(isolatedReason.trim().isNotEmpty()) { "isolatedReason must be non-empty" }
+            return isolatedReason
+        }
+        return isolatedReason ?: "not isolated"
+    }
+
     private fun <T> recordCheckpointInternal(
         name: String,
         value: T,
@@ -843,17 +928,16 @@ class CheckpointRecorder {
         view: ((T) -> Any?)? = null,
     ): T {
         check(currentId != null) { "checkpoint() called before begin(id)" }
-        val occ = (currentCallCounts[name] ?: 0) + 1
-        currentCallCounts[name] = occ
-
         val unisolated = isolated == false
-        val isoReason = isolatedReason ?: "not isolated"
-        if (unisolated && name !in notIsolatedByName) {
-            notIsolatedByName[name] = isoReason
-        }
+        val isoReason = resolveIsolatedReason(isolated, isolatedReason)
         val isoEventFlag: Boolean? = if (isolated == true) true else if (unisolated) false else null
 
         if (error != null) {
+            val occ = (currentCallCounts[name] ?: 0) + 1
+            currentCallCounts[name] = occ
+            if (unisolated && name !in notIsolatedByName) {
+                notIsolatedByName[name] = isoReason
+            }
             hasError = true
             currentEvents.add(
                 CheckpointEvent(
@@ -868,8 +952,15 @@ class CheckpointRecorder {
             return value
         }
 
-        val patterns = ignoreByName[name] ?: emptyList()
+        // Evaluate view() before bumping currentCallCounts so a throwing view inside stage() is counted only once.
         val toSerialize: Any? = if (view != null) view(value) else value
+        val occ = (currentCallCounts[name] ?: 0) + 1
+        currentCallCounts[name] = occ
+        if (unisolated && name !in notIsolatedByName) {
+            notIsolatedByName[name] = isoReason
+        }
+
+        val patterns = ignoreByName[name] ?: emptyList()
         var cleanSerialized = serializeCheckpointValue(toSerialize, maxDepth = maxDepth)
         if (patterns.isNotEmpty()) {
             cleanSerialized = applyIgnore(cleanSerialized, patterns)
@@ -931,7 +1022,7 @@ class CheckpointRecorder {
             recordCheckpointInternal(name, value, error = null, isolated = isolated, isolatedReason = isolatedReason, view = view)
         } catch (err: Throwable) {
             val unisolated = isolated == false
-            val isoReason = isolatedReason ?: "not isolated"
+            val isoReason = resolveIsolatedReason(isolated, isolatedReason)
             if (unisolated && name !in notIsolatedByName) {
                 notIsolatedByName[name] = isoReason
             }

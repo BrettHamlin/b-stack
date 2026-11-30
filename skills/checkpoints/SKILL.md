@@ -84,10 +84,10 @@ Options: `--depth N` (default `1`), `--package PKG`, `--json`, `--write FILE`. R
 Read the old pipeline, identify its stage boundaries, and write `run/checkpoints.json` by hand with a one-line `why` for each stage. Outside Python there is no automatic proposer or `TOO COARSE` line-coverage measure, so judge by reading the stages that the pipeline has at least two real boundaries (not a monolith) and no single stage hides most of the logic.
 
 Write an **old harness** for `verify.py --cmd` and `run/old.jsonl`. There are two ways to build it:
-- **Inline instrumentation**: wrap each stage call inside the old code's real entry point with `stage(name, () => ...)` (`record.ts`) or `try rec.stage(name) { ... }` (`record.swift`), which records any thrown error on that stage and rethrows (so the outer `catch` only records `"__entry__"` when `!hasError()`). Compare the instrumented entry's outcome against the shipped CLI/entry in `confirmEntry(matches)` when one exists; if the entry point itself is what was instrumented with no separate uninstrumented entry, `confirmEntry(true)` records that the real entry ran directly (just as `capture_py.py` does) and the shipped-tool check below provides the independent check.
+- **Inline instrumentation**: wrap each stage call inside the old code's real entry point with `stage(name, () => ...)` (`record.ts`), `try rec.stage(name) { ... }` (`record.swift`), or `rec.stage(name) { ... }` (`record.kt`), which records any thrown error on that stage and rethrows (so the outer `catch` only records `"__entry__"` when `!hasError()`). Compare the instrumented entry's outcome against the shipped CLI/entry in `confirmEntry(matches)` when one exists; if the entry point itself is what was instrumented with no separate uninstrumented entry, `confirmEntry(true)` records that the real entry ran directly (just as `capture_py.py` does) and the shipped-tool check below provides the independent check.
 - **Stage-wrapper harness**: call the old code's internal stage functions in sequence via `stage()` / `checkpoint()`, and compare the final outcome type and full value or error text against the real, uninstrumented entry point via `confirmEntry(matches)` (never a constant) so harness wiring cannot drift.
 
-In both cases, forward `checkpoint()` / `stage()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations, and make sure harness glue between stages tolerates a perturbed value (e.g. a dropped key on an object -> optional chaining / default) so `verify.py --cmd` does not abort with `--cmd failed`. For a stage recorded through a `view`, pass `{ view: toView }` (`record.ts`) or `view: toView` (`record.swift`) so the real value is still forwarded downstream while the view is recorded (with `"view": true` in the capture) and stamped `perturbation: "recorded"`.
+In both cases, forward `checkpoint()` / `stage()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations, and make sure harness glue between stages tolerates a perturbed value (e.g. a dropped key on an object -> optional chaining / default) so `verify.py --cmd` does not abort with `--cmd failed`. For a stage recorded through a `view`, pass `{ view: toView }` (`record.ts`), `view: toView` (`record.swift`), or `view = toView` (`record.kt`) so the real value is still forwarded downstream while the view is recorded (with `"view": true` in the capture) and stamped `perturbation: "recorded"`. Note that Kotlin `data class` (and custom class) values serialize with `"__type__"`, receive recorded-only perturbation, and cannot be fed in isolated sweeps unless converted to plain maps/lists.
 
 ## 2. Verify the contract (`verify.py`)
 
@@ -260,14 +260,16 @@ struct OldHarness {
 
 ### Kotlin (`record.kt`)
 
-Compile `record.kt` alongside your Kotlin harness with the pinned `kotlinc` and JDK (`kotlin_tools.py` downloads and verifies `kotlinc` into your configured `cache_dir`, never globally or onto the internal drive). `record.kt` has no external dependencies (only Kotlin stdlib + JDK) and includes `parseJson` / `parseJsonFile` so standalone harnesses do not need `kotlinx.serialization`. Put the output jar under `<cache>` and keep it in place until `audit.py` finishes. `errorText(Throwable)` formats `<SimpleClassName>: <trimmed message>` (or `<SimpleClassName>` when blank); use `errorText(typeName, message)` for custom formatting:
+Compile `record.kt` alongside your Kotlin harness with the pinned `kotlinc` and JDK via `kotlin_tools.py` (never `brew install kotlin` or a system JDK; `kotlin_tools.py` downloads and verifies tools into your configured `cache_dir` and stops if no cache folder is configured). `record.kt` has no external dependencies (only Kotlin stdlib + JDK). When your old Kotlin program has its own decoder (such as `kotlinx.serialization` or Jackson), hand the raw JSON line directly to that decoder; the built-in `parseJson` / `parseJsonFile` and strict `asInt()` (which throws on out-of-range or non-integral numbers) are for standalone harnesses like the example below. Put the output jar under `<cache>` and keep it in place until `audit.py` finishes. Resolve `JAVA` to an explicit path before stamping `verify.py --cmd`, and ensure the stamped command is rerunnable from `cmd_cwd`. `errorText(Throwable)` formats `<SimpleClassName>: <trimmed message>` (or `<SimpleClassName>` when blank); use `errorText(typeName, message)` for custom formatting. A port (e.g. TypeScript) must reproduce Kotlin's exact exception class names and messages, such as `IllegalArgumentException` from `require`, `IllegalStateException` from `check`/`error`, `NullPointerException` from `!!`, and `NumberFormatException: For input string: "x"`:
 
 ```sh
-JAVA_HOME="$(python3 starters/android/template/scripts/tools.py jdk)" \
+JAVA="$(python3 <this skill's folder>/kotlin_tools.py java)"
+JAVA_HOME="$(python3 <this skill's folder>/kotlin_tools.py jdk)" \
   "$(python3 <this skill's folder>/kotlin_tools.py kotlinc)" \
   <this skill's folder>/record.kt old_harness.kt -include-runtime -d <cache>/old-harness.jar
-"$(python3 <this skill's folder>/kotlin_tools.py java)" -jar <cache>/old-harness.jar \
-  run/checkpoints.json run/inputs.jsonl run/old.jsonl
+python3 <this skill's folder>/verify.py run/checkpoints.json run/inputs.jsonl \
+  --cmd "$JAVA -jar <cache>/old-harness.jar {contract} {inputs} {out}"
+"$JAVA" -jar <cache>/old-harness.jar run/checkpoints.json run/inputs.jsonl run/old.jsonl
 ```
 
 ```kotlin
@@ -276,17 +278,19 @@ import java.io.File
 class BadInput(message: String) : Exception(message) // name error classes after the old side's error types
 
 fun parseRecord(r: Map<String, JsonValue>): Map<String, Int> {
-    val hours = r["hours"]?.asInt() ?: 0
-    val rate = r["rate"]?.asInt() ?: 0
+    val hours = (r["hours"] ?: throw BadInput("missing hours")).asInt()
+    val rate = (r["rate"] ?: throw BadInput("missing rate")).asInt()
     if (hours < 0) throw BadInput("negative hours")
     return mapOf("hours" to hours, "rate" to rate)
 }
 fun computeTotals(p: Map<String, Int>): Map<String, Int> =
     mapOf("pay" to ((p["hours"] ?: 0) * (p["rate"] ?: 0)))
 fun runPayroll(r: Map<String, JsonValue>): Map<String, Int> = computeTotals(parseRecord(r))
-fun matchesEntry(payload: Map<String, JsonValue>, staged: Map<String, Int>?, stagedErr: String?): Boolean =
+fun decodePayload(item: Map<String, JsonValue>, inputField: String): Map<String, JsonValue> =
+    (item[inputField] ?: throw BadInput("missing $inputField")).asObject()
+fun matchesEntry(item: Map<String, JsonValue>, inputField: String, staged: Map<String, Int>?, stagedErr: String?): Boolean =
     try {
-        val expected = runPayroll(payload)
+        val expected = runPayroll(decodePayload(item, inputField))
         stagedErr == null && staged == expected
     } catch (e: Throwable) {
         stagedErr == errorText(e)
@@ -304,11 +308,11 @@ fun main(args: Array<String>) {
 
     for (line in File(inputsPath).readLines().filter { it.isNotBlank() }) {
         val item = parseJson(line).asObject()
-        val payload = item[inputField]!!.asObject()
         rec.begin(item["id"]!!.asString())
         var staged: Map<String, Int>? = null
         var stagedErr: String? = null
         try {
+            val payload = decodePayload(item, inputField)
             val parsed = rec.stage("parse") { parseRecord(payload) }
             staged = rec.stage("totals") { computeTotals(parsed) }
         } catch (e: Throwable) {
@@ -316,7 +320,7 @@ fun main(args: Array<String>) {
             if (!rec.hasError) rec.checkpoint("__entry__", null, error = stagedErr)
         }
         // Always call confirmEntry() (on non-isolated runs) and end(), even after an error:
-        rec.confirmEntry(matchesEntry(payload, staged, stagedErr))
+        rec.confirmEntry(matchesEntry(item, inputField, staged, stagedErr))
         rec.end()
     }
     rec.finish()
@@ -325,7 +329,7 @@ fun main(args: Array<String>) {
 
 ### Coverage on non-Python old sides
 
-`audit.py` requires `coverage` in `old.jsonl.meta.json` and verifies it against fresh coverage from the `verify.py` rerun in both `--path` and `--cmd` modes. Audited coverage must be reproducible under a pinned measurement setup; if a custom toolchain's coverage legitimately varies between reruns, omit `coverage` from `old.jsonl.meta.json` and report it as unaudited under a reviewer-approved `--allow-no-coverage-tool <tool>` (which `audit.py` surfaces in `AUDIT PASS`, `--handback`, and `--json` with the tool name, applied sweeps, and CLI-flag attribution). Built-in exemptions are `record.ts`, `record.swift`, and `record.kt` only (and `audit.py` verifies that the stamped `--cmd` actually runs `record.ts`, `record.swift`, or `record.kt` rather than trusting a self-declared sidecar label alone), printing a `NOTE old_coverage` reminder. Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain:
+`audit.py` requires `coverage` in `old.jsonl.meta.json` and verifies it against fresh coverage from the `verify.py` rerun in both `--path` and `--cmd` modes. There is no automatic exemption for built-in recorders (`record.ts`, `record.swift`, `record.kt`). Audited coverage must be reproducible under a pinned measurement setup; when a non-Python old side does not embed coverage in `old.jsonl.meta.json` (or its coverage varies between reruns), a reviewer reads the stamped command first and may pass `--allow-no-coverage-tool <tool>` to `audit.py` (which surfaces the exemption in `AUDIT PASS`, `--handback`, `NOTE old_coverage`, and `--json` with the tool name, applied sweeps, and CLI-flag attribution). Measure coverage on the `run/` sweep and report it in your hand-back using the old language's toolchain:
 - **TypeScript / Node**: run the coverage pass under Node (even when the stamped `--cmd` uses Bun, because Bun writes no V8 coverage) into a scratch output path such as `cov/old.jsonl` so you do not overwrite the audited `run/old.jsonl` (do not install global tools like `c8`), then convert the raw V8 JSON into `{lines_hit, lines_total, branches_hit, branches_total, uncovered}` with `coverage_v8.py` (which exits `2` if `--include` matches no files):
   ```sh
   mkdir -p cov
@@ -333,7 +337,16 @@ fun main(args: Array<String>) {
   python3 <this skill's folder>/coverage_v8.py v8_cov --include src
   ```
 - **Swift**: build a **separate** profiling binary (`<cache>/old-harness-cov`, leaving `<cache>/old-harness` untouched for `audit.py`) with `-profile-generate -fcoverage-mapping`, run it on `run/` with `LLVM_PROFILE_FILE=<cache>/cov.profraw`, merge with `xcrun llvm-profdata merge -sparse <cache>/cov.profraw -o <cache>/cov.profdata`, and report with `xcrun llvm-cov report <cache>/old-harness-cov -instr-profile=<cache>/cov.profdata` and `xcrun llvm-cov show` (or `swift test --enable-code-coverage`).
-- **Kotlin**: for Gradle projects (with `GRADLE_USER_HOME` and build dirs under `<cache>`), use Kover (`koverXmlReport` / `koverLog`) or JaCoCo (`jacocoTestReport`) to extract line and branch counts (`LINE` / `BRANCH` counters in the XML report). For standalone `kotlinc` jars, attach the JaCoCo agent (`-javaagent:<cache>/jacocoagent.jar=destfile=<cache>/cov.exec`) when running into a scratch output path with the pinned JDK, then run `jacococli report <cache>/cov.exec --classfiles <cache>/old-harness.jar --sourcefiles src --xml <cache>/cov.xml` to read `lines_hit`/`lines_total`/`branches_hit`/`branches_total`.
+- **Kotlin**: for Gradle projects (with `GRADLE_USER_HOME` and build dirs under `<cache>`), use Kover (`koverXmlReport` / `koverLog`) or JaCoCo (`jacocoTestReport`) to extract line and branch counts (`LINE` / `BRANCH` counters in the XML report). For standalone `kotlinc` harnesses, fetch the pinned JaCoCo tools with `JACOCO="$(python3 <this skill's folder>/kotlin_tools.py jacoco)"`, attach the agent when running into a scratch output path (`cov/old.jsonl`, never over `run/old.jsonl`), and point `--classfiles` at the old library's own classes (not the fat jar with the Kotlin stdlib):
+  ```sh
+  mkdir -p cov
+  JAVA="$(python3 <this skill's folder>/kotlin_tools.py java)"
+  JACOCO="$(python3 <this skill's folder>/kotlin_tools.py jacoco)"
+  "$JAVA" -javaagent:"$JACOCO/jacocoagent.jar=destfile=<cache>/cov.exec" \
+    -jar <cache>/old-harness.jar run/checkpoints.json run/inputs.jsonl cov/old.jsonl
+  "$JAVA" -jar "$JACOCO/jacococli.jar" report <cache>/cov.exec \
+    --classfiles <cache>/old-classes --sourcefiles src --xml <cache>/cov.xml
+  ```
 - **Other languages**: e.g. `cargo llvm-cov` for Rust.
 
 ### Adding another language
@@ -344,7 +357,7 @@ Implement the format, serialization rules, `CHECKPOINTS_PERTURB` hook, and `.met
 python3 <this skill's folder>/conformance/check_conformance.py --cmd '<your driver> {contract} {inputs} {out}'
 ```
 
-For an old side written in another language, either write reproducible `coverage` into `old.jsonl.meta.json` (matching the `verify.py --cmd` rerun) or authorize the custom recorder tool explicitly via `audit.py --allow-no-coverage-tool <tool>` (only `record.ts`, `record.swift`, and `record.kt` are built-in exemptions, and `--allow-no-coverage-tool` exemptions are shown in `AUDIT PASS`, `--handback`, and `--json`).
+For any non-Python old side, either write reproducible `coverage` into `old.jsonl.meta.json` (matching the `verify.py --cmd` rerun) or have a reviewer read the stamped command and authorize `audit.py --allow-no-coverage-tool <tool>` (shown in `AUDIT PASS`, `--handback`, and `--json`).
 
 ## 4. Isolated-stage sweep (`isolated/`) and directed probes (`directed/`)
 
@@ -355,7 +368,7 @@ Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.j
 - **Python (`capture_py.py`)**: pass `--isolated-from isolated/old.jsonl`. Records `isolated: true` / `isolated: false` per checkpoint in the JSONL, `isolated_from_sha`, and `not_isolated`.
 - **TypeScript (`record.ts`)**: call `setContract("isolated/checkpoints.json")`, `setIsolatedFrom("isolated/old.jsonl")`, and `const oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `{ ok: true, value }` or `{ ok: false, reason }`. Pass `{ isolated: true }` to `checkpoint()`/`stage()` when fed from `oldCap`, and `{ isolated: false, isolatedReason }` when not (including the first stage, `"no earlier checkpoint"`).
 - **Swift (`record.swift`)**: call `try rec.setContract("isolated/checkpoints.json")`, `try rec.setIsolatedFrom("isolated/old.jsonl")`, and `let oldCap = try loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `(value: Any?, reason: String?)` (`(nil, nil)` when the old value is JSON `null`, and `(nil, reason)` when blocked). Pass `isolated: true` when fed from `oldCap`, or `isolated: false, isolatedReason: reason` when not (including the first stage).
-- **Kotlin (`record.kt`)**: call `rec.setContract("isolated/checkpoints.json")`, `rec.setIsolatedFrom("isolated/old.jsonl")`, and `val oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `OldStageLookup(ok, value, reason)`. Pass `isolated = true` when fed from `oldCap`, or `isolated = false, isolatedReason = reason` when not (including the first stage).
+- **Kotlin (`record.kt`)**: call `rec.setContract("isolated/checkpoints.json")`, `rec.setIsolatedFrom("isolated/old.jsonl")`, and `val oldCap = loadOldCapture("isolated/old.jsonl")`. `oldCap.get(id, prevStageName)` enforces section 7 of [FORMAT.md](FORMAT.md) and returns `OldStageLookup(ok, value, reason)` where `value` holds plain Kotlin runtime types: `Long` for JSON integers (or `BigInteger` past `Long`), `Double`, `String`, `Boolean`, `List<Any?>`, `Map<String, Any?>`, or `null`. Convert numeric fields explicitly (e.g. `(raw as Map<*, *>).mapValues { (it.value as Number).toInt() }`); an unchecked `value as Map<String, Int>` throws `ClassCastException` when values are `Long` and shows up as a fake bug group. Pass `isolated = true` when fed from `oldCap`, or `isolated = false, isolatedReason = reason` when not (including the first stage).
 
 Join `isolated/` with `join.py --split-stages` so each stage present on both sides becomes its own record (`<id>@<stage>`) and is evaluated independently (even if an earlier stage errored on the new side; any stage absent on one side is skipped and reported as uncompared on stderr, never compared as `null`). `audit.py isolated --main run` checks it against `run/`, requires `isolated: true`, `isolated_from_sha` (every recorder must record which old capture fed it; `setIsolated(true)` alone fails the audit), and `--split-stages`. `audit.py --handback .` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL (absent or `false` markers count as unisolated; editing the sidecar has no effect) and fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
 
@@ -379,7 +392,7 @@ Run `fingerprint.py` with `--provenance` and write `groups.json` (format in [fin
 python3 <this skill's folder>/audit.py --handback .
 ```
 
-`audit.py --handback .` audits `run/`, `isolated/` (with `--main run`), and `directed/` (distinct `inputs_sha`), checking every hash link, `entry_check`, `coverage` (verified against fresh `verify.py` rerun coverage for every non-exempt old capture in both `--path` and `--cmd` modes; built-in exemptions `record.ts`/`record.swift` must be referenced by `--cmd`, and any `--allow-no-coverage-tool` exemption is shown in `AUDIT PASS`, `--handback`, and `--json`), `groups.json` coverage, warning decisions, and rerunning both `verify.py` (using `--cmd` or `--path` from the stamp, and checking `clean_sha == old.jsonl` and `clean_tool == old_meta.tool` for `--cmd`) and `fingerprint.py`. Do not hand back until it exits `0`.
+`audit.py --handback .` audits `run/`, `isolated/` (with `--main run`), and `directed/` (distinct `inputs_sha`), checking every hash link, `entry_check`, `coverage` (verified against fresh `verify.py` rerun coverage for every old capture in both `--path` and `--cmd` modes unless a reviewer reads the stamped command and passes `--allow-no-coverage-tool <tool>`, which is shown in `AUDIT PASS`, `--handback`, and `--json`), `groups.json` coverage, warning decisions, and rerunning both `verify.py` (using `--cmd` or `--path` from the stamp, and checking `clean_sha == old.jsonl` and `clean_tool == old_meta.tool` for `--cmd`) and `fingerprint.py`. Do not hand back until it exits `0`.
 
 ### Hand-back checklist (items `AUDIT PASS` does not check)
 

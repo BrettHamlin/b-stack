@@ -30,6 +30,9 @@ def primitives():
         'nan': float('nan'),
         'inf': float('inf'),
         'ninf': float('-inf'),
+        'sci_small': 1e-7,
+        'sci_huge': 1.5e300,
+        'sci_e21': 1e21,
         'bytes': bytes([0x00, 0x0F, 0xDE, 0xAD, 0xBE, 0xEF]),
     }
 

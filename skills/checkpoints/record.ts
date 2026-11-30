@@ -61,6 +61,7 @@ let entryChecked = 0;
 let entryDisagreements: string[] = [];
 let currentId: string | null = null;
 let lastId: string | null = null;
+let rowEntryConfirmed = false;
 let currentEvents: CheckpointEvent[] = [];
 let currentCallCounts = new Map<string, number>();
 let currentHasError = false;
@@ -76,19 +77,32 @@ const startedTargets = new Set<string>();
 
 function targetKey(filePath: string): string {
   const realpath = fs.realpathSync.native ?? fs.realpathSync;
-  const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
-  try {
-    const realDir = realpath(dir);
-    const joined = path.join(realDir, base);
+  let cur = filePath;
+  for (let hop = 0; hop < 16; hop++) {
+    const dir = path.dirname(cur);
+    const base = path.basename(cur);
+    let joined: string;
+    try {
+      joined = path.join(realpath(dir), base);
+    } catch {
+      joined = path.resolve(cur);
+    }
     try {
       return realpath(joined);
     } catch {
+      try {
+        if (fs.lstatSync(joined).isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(joined);
+          cur = path.isAbsolute(linkTarget) ? linkTarget : path.join(path.dirname(joined), linkTarget);
+          continue;
+        }
+      } catch {
+        // not a symlink or cannot stat
+      }
       return joined;
     }
-  } catch {
-    return path.resolve(filePath);
   }
+  return path.resolve(cur);
 }
 
 export function setOutput(outPath: string | null): void {
@@ -104,6 +118,7 @@ export function setOutput(outPath: string | null): void {
   perturbMode = null;
   notIsolatedByName = new Map();
   lastId = null;
+  rowEntryConfirmed = false;
 }
 
 export function setIsolated(enabled: boolean = true): void {
@@ -126,6 +141,8 @@ export function confirmEntry(matches: boolean): void {
   if (id === null) {
     throw new Error("confirmEntry() called before begin(id)");
   }
+  if (rowEntryConfirmed) return;
+  rowEntryConfirmed = true;
   entryChecked += 1;
   if (!matches) {
     entryDisagreements.push(id);
@@ -329,9 +346,19 @@ export function serialize(
       return n < 0 ? "-inf" : "inf";
     }
     // JSON.stringify writes integers past 2^53 in shortest form (2^60 becomes 1152921504606847000),
-    // which Python reads back as a different integer. Write the exact digits the double holds.
+    // which Python reads back as a different integer. Write the exact digits the double holds for < 1e21.
     const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
-    if (Number.isInteger(n) && !Number.isSafeInteger(n) && raw) return raw(BigInt(n).toString());
+    const absN = Math.abs(n);
+    if (Number.isInteger(n) && !Number.isSafeInteger(n) && absN < 1e21 && raw) return raw(BigInt(n).toString());
+    // Match Python/Swift scientific exponent padding (e.g. 1e-7 -> 1e-07).
+    if (raw && (absN >= 1e21 || (n !== 0 && absN < 1e-4))) {
+      const s = String(n);
+      const m = /^(-?\d+(?:\.\d+)?)e([+-])(\d+)$/.exec(s);
+      if (m) {
+        const exp = m[3]!.length < 2 ? m[3]!.padStart(2, "0") : m[3]!;
+        return raw(`${m[1]}e${m[2]}${exp}`);
+      }
+    }
     return n;
   }
   if (t === "bigint") return { __type__: "bigint", value: (value as bigint).toString() };
@@ -515,6 +542,7 @@ function perturbLive(value: unknown): { ok: true; value: unknown } | { ok: false
 
 export function begin(id: string): void {
   currentId = id;
+  rowEntryConfirmed = false;
   currentEvents = [];
   currentCallCounts = new Map();
   currentHasError = false;

@@ -19,14 +19,10 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
-import os
 from pathlib import Path
-import re
-import shlex
 import subprocess
 import sys
 from typing import Any
-import zipfile
 
 from common import (
     CheckpointsError,
@@ -43,7 +39,6 @@ FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
 VERIFY_SCRIPT = HERE / 'verify.py'
 
 AUDITED_WARNING_TYPES = frozenset({'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'})
-TRUSTED_NO_COVERAGE_TOOLS = frozenset({'record.ts', 'record.swift', 'record.kt'})
 _FP_MOD: Any = None
 
 
@@ -102,13 +97,23 @@ def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
     return None
 
 
-def _norm_uncovered(items: list[Any]) -> list[str]:
+def _norm_uncovered(items: list[Any], base_dir: Path | None = None) -> list[str]:
+    resolved_base = base_dir.resolve() if base_dir is not None else None
     out: list[str] = []
     for raw in items:
         s = str(raw)
         if ':' in s:
-            p, ln = s.rsplit(':', 1)
-            out.append(f'{Path(p).name}:{ln}')
+            p_str, ln = s.rsplit(':', 1)
+            p = Path(p_str)
+            if resolved_base is not None:
+                full = (p if p.is_absolute() else (resolved_base / p)).resolve()
+                try:
+                    norm = full.relative_to(resolved_base).as_posix()
+                except ValueError:
+                    norm = full.as_posix()
+            else:
+                norm = p.as_posix()
+            out.append(f'{norm}:{ln}')
         else:
             out.append(s)
     return sorted(out)
@@ -123,168 +128,12 @@ def _is_valid_coverage(cov: Any) -> bool:
     return isinstance(cov.get('uncovered'), list)
 
 
-_JS_RUNNERS = frozenset({'node', 'bun', 'deno', 'tsx', 'ts-node'})
-_TS_SUFFIXES = frozenset({'.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'})
-_IMPORTS_RECORD_TS = re.compile(
-    r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](?:[^"']*/)?record(?:\.ts|\.js)?["']""")
-_BINARY_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xce',
-                  b'\xca\xfe\xba\xbe', b'\x7fELF')
-
-
-def _program_and_script(tokens: list[str], runners: frozenset[str]) -> tuple[str | None, str | None]:
-    """The program a command runs and, when that program is an interpreter in `runners`, its script argument.
-    Leading VAR=value assignments and `env` are skipped; flags before the script are skipped."""
-    i = 0
-    while i < len(tokens) and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tokens[i]) or Path(tokens[i]).name == 'env'):
-        i += 1
-    if i >= len(tokens):
-        return None, None
-    prog = tokens[i]
-    if Path(prog).name not in runners:
-        return prog, None
-    for tok in tokens[i + 1:]:
-        if tok.startswith('-') or tok == 'run':
-            continue
-        return prog, tok
-    return prog, None
-
-
-def _cmd_matches_builtin_tool(tool: str, cmd_str: str | None, cmd_cwd: str | None) -> bool:
-    """Whether the stamped --cmd runs the built-in recorder it claims: the program it starts (or the script its
-    interpreter runs) must be that recorder or a harness that imports it. A file merely named elsewhere in the
-    command does not count. This is a check against a mislabeled sidecar, not proof of what the harness does;
-    a reviewer still reads the stamped command."""
-    if not isinstance(cmd_str, str) or not cmd_str.strip():
-        return False
-    try:
-        tokens = shlex.split(cmd_str)
-    except ValueError:
-        return False
-    base_dir = Path(cmd_cwd) if isinstance(cmd_cwd, str) and Path(cmd_cwd).is_dir() else Path.cwd()
-
-    def _file(tok: str | None) -> Path | None:
-        if not tok:
-            return None
-        p = Path(tok)
-        p = p if p.is_absolute() else base_dir / p
-        return p if p.is_file() else None
-
-    def _text(p: Path) -> str:
-        try:
-            return p.read_text(encoding='utf-8', errors='ignore')
-        except OSError:
-            return ''
-
-    if tool == 'record.ts':
-        prog, script = _program_and_script(tokens, _JS_RUNNERS)
-        target = _file(script if script is not None else prog)
-        if target is None:
-            return False
-        if target.name == 'record.ts':
-            return True
-        return target.suffix.lower() in _TS_SUFFIXES and bool(_IMPORTS_RECORD_TS.search(_text(target)))
-
-    if tool == 'record.swift':
-        prog, script = _program_and_script(tokens, frozenset({'swift'}))
-        if script is not None:
-            target = _file(script)
-            return target is not None and target.suffix == '.swift' and (
-                target.name == 'record.swift' or 'CheckpointRecorder' in _text(target))
-        target = _file(prog)
-        if target is None:
-            return False
-        try:
-            data = target.read_bytes()
-        except OSError:
-            return False
-        return data[:4] in _BINARY_MAGICS and b'CheckpointRecorder' in data and (
-            b'libswiftCore' in data or b'record.swift' in data)
-
-    if tool == 'record.kt':
-        def _path(tok: str | None) -> Path | None:
-            if not tok:
-                return None
-            p = Path(tok)
-            return p if p.is_absolute() else base_dir / p
-
-        def _has_record_kt_class(p: Path | None) -> bool:
-            if p is None:
-                return False
-            if p.is_file() and p.suffix.lower() in {'.jar', '.zip'}:
-                try:
-                    with zipfile.ZipFile(p) as zf:
-                        for name in zf.namelist():
-                            if name == 'CheckpointRecorder.class' or name.endswith('/CheckpointRecorder.class'):
-                                if b'record.kt' in zf.read(name):
-                                    return True
-                except (OSError, zipfile.BadZipFile):
-                    return False
-                return False
-            if p.is_dir():
-                try:
-                    for cls_file in p.rglob('CheckpointRecorder.class'):
-                        if b'record.kt' in cls_file.read_bytes():
-                            return True
-                except OSError:
-                    return False
-            return False
-
-        idx = 0
-        while idx < len(tokens) and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tokens[idx]) or Path(tokens[idx]).name == 'env'):
-            idx += 1
-        if idx >= len(tokens):
-            return False
-        prog_name = Path(tokens[idx]).name
-        rest = tokens[idx + 1:]
-
-        if prog_name in {'java', 'kotlin'}:
-            cp_entries: list[str] = []
-            j = 0
-            while j < len(rest):
-                tok = rest[j]
-                if tok == '-jar':
-                    return j + 1 < len(rest) and _has_record_kt_class(_path(rest[j + 1]))
-                if tok in {'-cp', '-classpath', '--class-path'}:
-                    if j + 1 < len(rest):
-                        cp_entries.extend(rest[j + 1].split(os.pathsep))
-                    j += 2
-                    continue
-                if tok.startswith('--class-path='):
-                    cp_entries.extend(tok.split('=', 1)[1].split(os.pathsep))
-                    j += 1
-                    continue
-                if tok.startswith('-'):
-                    j += 1
-                    continue
-                # First non-flag token: jar for `kotlin X.jar` or main class for `java -cp ... Main`
-                if prog_name == 'kotlin' and _has_record_kt_class(_path(tok)):
-                    return True
-                break
-            return any(_has_record_kt_class(_path(entry)) for entry in cp_entries if entry)
-
-        if prog_name == 'kotlinc':
-            j = 0
-            while j < len(rest):
-                if rest[j] == '-script' and j + 1 < len(rest):
-                    script_file = _file(rest[j + 1])
-                    if script_file is not None and script_file.suffix.lower() == '.kts':
-                        text = _text(script_file)
-                        return 'CheckpointRecorder' in text or 'record.kt' in text
-                    return False
-                j += 1
-            return False
-
-        return False
-
-    return False
-
-
 def _check_coverage(
     m_data: dict[str, Any],
     *,
     is_cmd_verify: bool = False,
     cmd_str: str | None = None,
-    cmd_cwd: str | None = None,
+    cov_base_dir: Path | None = None,
     rerun_tool: Any = None,
     rerun_coverage: dict[str, Any] | None = None,
     no_recheck: bool = False,
@@ -301,26 +150,21 @@ def _check_coverage(
                 None,
             )
         cmd_lower = (cmd_str or '').lower()
-        if cov is None and isinstance(rerun_tool, str) and submitted_tool == rerun_tool and 'capture_py' not in cmd_lower:
-            if rerun_tool in TRUSTED_NO_COVERAGE_TOOLS:
-                if _cmd_matches_builtin_tool(rerun_tool, cmd_str, cmd_cwd):
-                    return None, '', {'tool': rerun_tool, 'source': 'builtin'}
-                if rerun_tool in cli_allow_no_coverage_tools:
-                    return None, '', {'tool': rerun_tool, 'source': 'cli'}
-                return (
-                    f'old capture sidecar claims built-in tool {submitted_tool!r}, but verify.py --cmd does not '
-                    f'reference {submitted_tool} (pass --allow-no-coverage-tool {submitted_tool} only if a reviewer '
-                    f'authorized this custom command)',
-                    '',
-                    None,
-                )
-            if rerun_tool in cli_allow_no_coverage_tools:
-                return None, '', {'tool': rerun_tool, 'source': 'cli'}
+        if (
+            cov is None
+            and isinstance(rerun_tool, str)
+            and submitted_tool == rerun_tool
+            and 'capture_py' not in cmd_lower
+            and submitted_tool != 'capture_py'
+            and rerun_tool in cli_allow_no_coverage_tools
+        ):
+            return None, '', {'tool': rerun_tool, 'source': 'cli'}
     if not isinstance(cov, dict):
         if is_cmd_verify and submitted_tool != 'capture_py':
             return (
-                f'old capture sidecar ({submitted_tool!r}) missing "coverage" '
-                '(record coverage in old.jsonl.meta.json, or exempt a trusted custom recorder via --allow-no-coverage-tool)',
+                f'old capture sidecar ({submitted_tool!r}) missing "coverage": record coverage in the sidecar '
+                f'(see SKILL.md, Coverage), or a reviewer may pass --allow-no-coverage-tool {submitted_tool} '
+                'after reading the stamped command; the exemption is printed in AUDIT PASS',
                 '',
                 None,
             )
@@ -350,7 +194,7 @@ def _check_coverage(
                     '',
                     None,
                 )
-        if _norm_uncovered(cov.get('uncovered', [])) != _norm_uncovered(rerun_coverage.get('uncovered', [])):
+        if _norm_uncovered(cov.get('uncovered', []), cov_base_dir) != _norm_uncovered(rerun_coverage.get('uncovered', []), cov_base_dir):
             return (
                 'old capture coverage.uncovered does not match fresh measurement; audited coverage must be '
                 'reproducible under a pinned measurement setup (report variable coverage as unaudited under '
@@ -607,11 +451,19 @@ def audit_run(
         entry_err = None if is_isolated else _check_entry_check(m_data, side)
         is_cmd_verify = isinstance((stamp_data or {}).get('cmd'), str) and bool((stamp_data or {}).get('cmd', '').strip())
         if side == 'old':
+            stamp_cwd = (stamp_data or {}).get('cmd_cwd')
+            stamp_paths = (stamp_data or {}).get('paths') or []
+            if is_cmd_verify and isinstance(stamp_cwd, str) and stamp_cwd:
+                cov_base_dir: Path | None = Path(stamp_cwd)
+            elif not is_cmd_verify and stamp_paths and isinstance(stamp_paths[0], str):
+                cov_base_dir = Path(stamp_paths[0])
+            else:
+                cov_base_dir = None
             cov_err, cov_note, cov_exempt = _check_coverage(
                 m_data,
                 is_cmd_verify=is_cmd_verify,
                 cmd_str=(stamp_data or {}).get('cmd'),
-                cmd_cwd=(stamp_data or {}).get('cmd_cwd'),
+                cov_base_dir=cov_base_dir,
                 rerun_tool=rerun_info.get('clean_tool'),
                 rerun_coverage=rerun_info.get('clean_coverage'),
                 no_recheck=no_recheck,
@@ -639,23 +491,16 @@ def audit_run(
                 f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}{cov_note}{iso_note}',
             )
             if side == 'old' and cov_exempt is not None:
-                if cov_exempt['source'] == 'cli':
-                    cli_exemptions.append({
-                        'tool': cov_exempt['tool'],
-                        'sweeps': [label],
-                        'source': 'reviewer-authorized CLI flag (--allow-no-coverage-tool)',
-                    })
-                    add(
-                        'old_coverage',
-                        'NOTE',
-                        f'coverage exempted via reviewer-authorized CLI flag --allow-no-coverage-tool ({cov_exempt["tool"]}) on {label}; measure and report it in the hand-back',
-                    )
-                else:
-                    add(
-                        'old_coverage',
-                        'NOTE',
-                        f'coverage is not audited for non-Python --cmd old side ({cov_exempt["tool"]}); measure and report it in the hand-back',
-                    )
+                cli_exemptions.append({
+                    'tool': cov_exempt['tool'],
+                    'sweeps': [label],
+                    'source': 'reviewer-authorized CLI flag (--allow-no-coverage-tool)',
+                })
+                add(
+                    'old_coverage',
+                    'NOTE',
+                    f'coverage exempted via reviewer-authorized CLI flag --allow-no-coverage-tool ({cov_exempt["tool"]}) on {label}; measure and report it in the hand-back',
+                )
 
     # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
     # only passes next to a normal sweep that does: --main points at that run, which must pass in full,

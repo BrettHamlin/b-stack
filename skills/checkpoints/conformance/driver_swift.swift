@@ -54,6 +54,9 @@ struct ConformanceDriver {
                     "nan": Double.nan,
                     "inf": Double.infinity,
                     "ninf": -Double.infinity,
+                    "sci_small": 1e-7,
+                    "sci_huge": 1.5e300,
+                    "sci_e21": 1e21,
                     "bytes": Data([0x00, 0x0F, 0xDE, 0xAD, 0xBE, 0xEF]),
                 ] as [String: Any], isolated: isIso ? false : nil, isolatedReason: isIso ? "no earlier checkpoint" : nil)
                 rec.checkpoint("ordering", [
