@@ -8,6 +8,7 @@ Procedures for agents, as plain `SKILL.md` folders (usable from Claude Code, Cod
 | [correction-loop](correction-loop/SKILL.md) | The user corrects you, or the same review comment comes up twice |
 | [test-integrity](test-integrity/SKILL.md) | Before filing or merging a PR: check the change didn't weaken the tests or gates that judge it |
 | [art-eval](art-eval/SKILL.md) | A project needs graphics (sprites, icons, 3D models, animation, characters, backgrounds), you're choosing a model or method to make them, new art involves an existing character, or finished art goes to an app |
+| [fingerprint](fingerprint/SKILL.md) | A batch of differential tests, port checks, replays, or migration checks fails against an answer key and needs sorting into bugs before fixing |
 
 ## Principles for judgment calls
 
