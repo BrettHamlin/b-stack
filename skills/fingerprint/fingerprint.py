@@ -23,7 +23,8 @@ Kinds:
 Details:
   numbers      exact power-of-10 ratio (x10, x100, x0.01, ...) or sign flip (x-1),
                otherwise signed gap bucketed to its leading digit (+0.01, -3000)
-  strings      first-differing offset bucket (0-15, 16-63, 64-255, 256+) and
+  strings      first-differing offset bucket (0-15, 16-63, 64-255, 256+, or end when
+               one string is a prefix of the other) and
                length gap (len=0, len+1, len-10, ...)
   error        error type before ':' or normalised first line
   other        JSON type name or transition (e.g. string->number, true->false)
@@ -37,6 +38,9 @@ History and grouping-health checks:
     SPLIT      key count dropped since the previous run without reaching 0
     MERGE      two or more keys went to 0 in the same run
     TOO FINE   more than N keys (default 50, --too-fine) have count 1 or 2
+    PROPORTIONAL  two or more keys on one stage and field where most of each key's
+               inputs (more than half) have the same actual/expected ratio (within 1%):
+               one bug split across gap buckets
     INPUTS DIFFER  the previous run used a different set of input ids; SPLIT,
                MERGE and masking/regression need the same batch rerun, so
                SPLIT and MERGE are skipped and NEW groups count as unknown
@@ -63,6 +67,8 @@ MAX_TAGS_PER_GROUP = 3
 MIN_TAG_DELTA = 0.05
 DEFAULT_STUCK_RUNS = 3
 DEFAULT_TOO_FINE_LIMIT = 50
+PROPORTIONAL_TOL = 0.01
+PROPORTIONAL_SHARE = 0.5
 
 
 class FingerprintError(Exception):
@@ -149,7 +155,9 @@ def bucket_string_diff(expected: str, actual: str) -> str:
         if expected[i] != actual[i]:
             idx = i
             break
-    if idx <= 15:
+    if idx == limit:
+        offset_bucket = 'end'  # one is a prefix of the other: truncated or appended, wherever the end falls
+    elif idx <= 15:
         offset_bucket = '0-15'
     elif idx <= 63:
         offset_bucket = '16-63'
@@ -254,6 +262,87 @@ def first_diff(expected: Any, actual: Any, path: str = '') -> tuple[str, str, st
     if isinstance(expected, bool) and isinstance(actual, bool):
         return field, 'changed', f'{str(expected).lower()}->{str(actual).lower()}'
     return field, 'changed', f'{json_type(expected)}->{json_type(actual)}'
+
+
+def first_diff_leaf(expected: Any, actual: Any) -> tuple[Any, Any]:
+    """Return the (expected, actual) leaf values at the first difference, walking like first_diff."""
+    while True:
+        if isinstance(expected, dict) and isinstance(actual, dict):
+            for key in sorted(set(expected) | set(actual)):
+                if key not in actual or key not in expected:
+                    return None, None
+                if not exact_equal(expected[key], actual[key]):
+                    expected, actual = expected[key], actual[key]
+                    break
+            else:
+                return None, None
+            continue
+        if isinstance(expected, list) and isinstance(actual, list):
+            for exp_item, act_item in zip(expected, actual):
+                if not exact_equal(exp_item, act_item):
+                    expected, actual = exp_item, act_item
+                    break
+            else:
+                return None, None
+            continue
+        return expected, actual
+
+
+def record_ratio(record: dict[str, Any]) -> float | None:
+    """actual / expected at the first difference, when both are nonzero finite numbers."""
+    for stage in record.get('stages', []):
+        if stage.get('error'):
+            return None
+        expected, actual = stage.get('expected'), stage.get('actual')
+        if not exact_equal(expected, actual):
+            exp_leaf, act_leaf = first_diff_leaf(expected, actual)
+            if (is_number(exp_leaf) and is_number(act_leaf) and exp_leaf != 0
+                    and math.isfinite(exp_leaf) and math.isfinite(act_leaf)):
+                return act_leaf / exp_leaf
+            return None
+    return None
+
+
+def proportional_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Keys on one stage and field whose inputs all share one actual/expected ratio: a gap that grows
+    with the value, split across gap buckets. Code proposes the merge; a reviewer confirms it."""
+    by_field: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for key, items in grouped.items():
+        stage, field, kind, detail = key.split(' | ', 3)
+        if kind != 'changed' or detail.startswith('x'):
+            continue
+        ratios = sorted(r for r in (record_ratio(item) for item in items) if r is not None)
+        if not ratios:
+            continue
+        mid = ratios[len(ratios) // 2]
+        near = sum(1 for r in ratios if abs(r - mid) <= PROPORTIONAL_TOL * mid)
+        # A group can also hold inputs with a second bug on the same field; a majority must agree.
+        if mid <= 0 or abs(mid - 1) < PROPORTIONAL_TOL or near <= PROPORTIONAL_SHARE * len(items):
+            continue
+        by_field[f'{stage} | {field}'].append((mid, key))
+    warnings = []
+    for where in sorted(by_field):
+        rows = sorted(by_field[where])
+        cluster = [rows[0]]
+        for row in rows[1:] + [None]:
+            if row is not None and row[0] - cluster[0][0] <= PROPORTIONAL_TOL * cluster[0][0]:
+                cluster.append(row)
+                continue
+            if len(cluster) >= 2:
+                keys = sorted(k for _, k in cluster)
+                ratio = float(f'{cluster[len(cluster) // 2][0]:.3g}')
+                warnings.append({
+                    'type': 'PROPORTIONAL',
+                    'keys': keys,
+                    'ratio': ratio,
+                    'message': (
+                        f'PROPORTIONAL: {len(keys)} keys on {where} all have actual = expected x {ratio:g}; '
+                        'probably one bug whose gap grows with the value'
+                    ),
+                })
+            if row is not None:
+                cluster = [row]
+    return warnings
 
 
 def fingerprint_record(record: dict[str, Any]) -> str | None:
@@ -518,6 +607,7 @@ def summarize(
 
     warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit,
                                 same_inputs=same_inputs)
+    warnings.extend(proportional_warnings(grouped))
 
     return {
         'total': len(records),

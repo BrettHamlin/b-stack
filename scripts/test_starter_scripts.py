@@ -2579,7 +2579,8 @@ class FingerprintTests(unittest.TestCase):
             {'id': 'sign', 'tags': [], 'stages': [{'name': 'calc', 'expected': 42, 'actual': -42, 'error': None}]},
             {'id': 'str0', 'tags': [], 'stages': [{'name': 'fmt', 'expected': 'hello', 'actual': 'hxllo', 'error': None}]},
             {'id': 'str16', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s16 + 'x', 'actual': s16 + 'yy', 'error': None}]},
-            {'id': 'str64', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s64 + 'x' * 12, 'actual': s64, 'error': None}]},
+            {'id': 'str64', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s64 + 'x' * 12, 'actual': s64 + 'y', 'error': None}]},
+            {'id': 'strend', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s64 + 'x' * 12, 'actual': s64, 'error': None}]},
             {'id': 'str256', 'tags': [], 'stages': [{'name': 'fmt', 'expected': s256 + 'a', 'actual': s256 + 'b', 'error': None}]},
             {'id': 'utc', 'tags': [], 'stages': [
                 {'name': 'fmt', 'expected': '2024-05-01T12:00:00Z', 'actual': '2024-05-01T12:00:00+00:00', 'error': None},
@@ -2597,6 +2598,7 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(keys['str0'], 'fmt | - | changed | 0-15 len=0')
         self.assertEqual(keys['str16'], 'fmt | - | changed | 16-63 len+1')
         self.assertEqual(keys['str64'], 'fmt | - | changed | 64-255 len-10')
+        self.assertEqual(keys['strend'], 'fmt | - | changed | end len-10')
         self.assertEqual(keys['str256'], 'fmt | - | changed | 256+ len=0')
         self.assertEqual(keys['utc'], 'fmt | - | format-only | utc-suffix')
         self.assertEqual(keys['miss'], 'obj | b | missing | number')
@@ -2781,6 +2783,36 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual((splits[0]['previous_count'], splits[0]['current_count']), (3, 1))
         table = self.run_fp(rerun, '--since', str(r1_path))
         self.assertIn('WARNING SPLIT: s | - | changed | +1 dropped from 3 to 1', table.stdout)
+
+    def test_truncation_keys_the_same_at_any_length(self) -> None:
+        cut = lambda i, text: {'id': i, 'tags': [], 'stages': [
+            {'name': 'fmt', 'expected': text, 'actual': text[:-1], 'error': None}]}
+        result = self.run_json([cut('short', 'Total 5'), cut('mid', 'T' * 40), cut('long', 'T' * 300)])
+        self.assertEqual([g['key'] for g in result['groups']], ['fmt | - | changed | end len-1'])
+
+    def test_proportional_warning_merges_a_gap_that_grows_with_the_value(self) -> None:
+        pct = lambda i, n: {'id': i, 'tags': [], 'stages': [
+            {'name': 'calc', 'expected': {'total': n}, 'actual': {'total': round(n * 1.1)}, 'error': None}]}
+        const = lambda i, n: {'id': i, 'tags': [], 'stages': [
+            {'name': 'calc', 'expected': {'tax': n}, 'actual': {'tax': n + 3600}, 'error': None}]}
+        # 10% too high on values of very different sizes: three gap buckets, one ratio.
+        rows = [pct('p1', 1000), pct('p2', 1100), pct('p3', 20000), pct('p4', 300000),
+                const('c1', 1000), const('c2', 90000)]
+        result = self.run_json(rows)
+        prop = [w for w in result['warnings'] if w['type'] == 'PROPORTIONAL']
+        self.assertEqual(len(prop), 1)
+        self.assertEqual(prop[0]['ratio'], 1.1)
+        self.assertEqual(prop[0]['keys'], ['calc | total | changed | +100', 'calc | total | changed | +2000',
+                                           'calc | total | changed | +30000'])
+        table = self.run_fp(rows)
+        self.assertIn('WARNING PROPORTIONAL: 3 keys on calc | total all have actual = expected x 1.1', table.stdout)
+
+    def test_planted_bug_selftest_passes(self) -> None:
+        # skills/fingerprint/selftest.py plants known bugs and checks the grouping against them.
+        for seed in ('2', '3'):
+            proc = subprocess.run([sys.executable, str(FINGERPRINT.parent / 'selftest.py'), seed],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_float_noise_does_not_shift_the_gap_bucket(self) -> None:
         data = [{'id': 'pay1', 'tags': [], 'stages': [

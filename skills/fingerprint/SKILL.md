@@ -87,6 +87,12 @@ When run with previous sweeps, `fingerprint.py` reports warnings when the groupi
 - **MERGE** (two or more keys went to 0 in the same run): they were probably one bug that the key split apart. Merge them in the grouping rules if the pattern recurs. Judging whether a proposed merge is right stays with a reviewer from another model family or a person.
 - **TOO FINE** (more than 50 keys each with count 1 or 2): the key probably still holds input-specific detail (an unbucketed number, raw text, or id). Coarsen or bucket the leaking field.
 - **INPUTS DIFFER** (the previous run's ids aren't the current run's ids): rerun the previous batch with the same seed to compare.
+- **PROPORTIONAL** (two or more keys on one stage and field where most of each key's inputs share one `actual / expected` ratio, within 1%): a gap that grows with the value, like "10% too high", lands in a different gap bucket for every size of value. They are probably one bug. This one needs no history.
+
+Two cases no key can get right from one failure, so expect them and let the next rerun sort them out:
+
+- **A proportional bug and a constant-gap bug on the same field can share a bucket.** A 10% error on 36,000 and a +3,600 error both key as `+3000`. After the larger bug's fix, the leftovers show up as SPLIT.
+- **An input with two bugs on the same field gets a mixed key.** Fixing either bug moves it to the other's group.
 
 ## Running the script
 
@@ -97,6 +103,8 @@ python3 <this skill's folder>/fingerprint.py sweep2.jsonl --since run1.json
 python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since run1.json --since run2.json
 python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since history.json
 ```
+
+`selftest.py` is this script's own answer key: it plants known bugs in a random pipeline, checks the grouping against them, and fingerprints any check that fails (`python3 <this skill's folder>/selftest.py [seed]`, exit 1 on a failure). Run it after changing `fingerprint.py`.
 
 Input is JSONL on stdin or from a file path, written by your harness: for each input, run the old and the new code, record each stage's output from both, and write one line. If a stage raises, put the error in `error` and stop that line there; later stages are "can't tell". Emit money as integer cents and other exact quantities as integers, so float noise doesn't reach the key. Each line has:
 
@@ -111,6 +119,6 @@ Key format: `stage | field | kind | detail`.
 - `kind` is `error`, `missing`, `extra`, `format-only`, or `changed`.
 - `format-only` fires when raw values differ but match after simple normalisation. It is still a failure (the value is right, its representation isn't, and `"42"` for `42` is often a real type bug in a port), but usually a different bug from a wrong value: ISO UTC suffix (`+00:00` or `-00:00` to `Z`), whitespace normalisation (CRLF to LF, trim, collapse spaces and tabs), or numeric format equivalence (`"1.50"` vs `"1.5"`, `"42"` vs `42`).
 - Number `detail` uses an exact power-of-10 ratio (`x10`, `x100`, `x0.01`, ...) or sign flip (`x-1`) when exact, otherwise the signed gap bucketed to its leading digit (`+0.01`, `-3000`).
-- String `detail` uses the first-differing offset bucket (`0-15`, `16-63`, `64-255`, `256+`) and the bucketed length gap (`len=0`, `len+1`, `len-10`).
+- String `detail` uses the first-differing offset bucket (`0-15`, `16-63`, `64-255`, `256+`, or `end` when one string is a prefix of the other, so a truncation keys the same at any length) and the bucketed length gap (`len=0`, `len+1`, `len-10`).
 - For each NEW group, `since` counts its inputs as `masking` (failed last run at an earlier stage), `regression` (passed last run, or failed at a later stage, so this stage used to match), `same_stage` (failed here before, in a different way), or `unknown` (not in the previous run).
 - `--since FILE` may be passed one or more times in chronological order. Each file is either a single `--json` run object (`{...}`) or a history file containing a JSON array of previous `--json` run objects in chronological order (`[run1, run2, ...]`). `NEW`/`SEEN` and masking/regression compare against the most recent previous run; `STUCK`, `SPLIT`, `MERGE`, and `TOO FINE` use the full history (`--stuck-runs N`, default 3; `--too-fine N`, default 50).
