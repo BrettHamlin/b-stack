@@ -3921,6 +3921,34 @@ class CheckpointsTests(unittest.TestCase):
             proc = self.run_tool('selftest.py', seed)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_compare_versions_runner_against_708d6ad(self) -> None:
+        show = subprocess.run(['git', 'show', '708d6ad:skills/fingerprint/fingerprint.py'],
+                              cwd=ROOT, capture_output=True, text=True)
+        if show.returncode != 0:
+            self.skipTest('commit 708d6ad not available in this git clone')
+        old_fp = self.root / 'old_fingerprint.py'
+        old_fp.write_text(show.stdout, encoding='utf-8')
+        runner = FINGERPRINT.parent / 'compare_versions' / 'run.py'
+        proc = subprocess.run(
+            [sys.executable, str(runner), str(old_fp), str(FINGERPRINT),
+             '--batches', '4', '--batch-size', '15', '--json'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data['verify']['ok'])
+        self.assertIn('AUDIT PASS', data['audit'])
+        self.assertTrue(data['fingerprint']['groups'])
+        for g in data['fingerprint']['groups']:
+            key = g['key']
+            stage = key.split(' | ', 1)[0].split('#', 1)[0]
+            intended = (
+                stage == 'bucket_string_diff'
+                or key.startswith('summarize | warnings[] | extra')
+                or key.startswith('summarize | groups[].since')
+            )
+            self.assertTrue(intended, f'unexpected regression group: {key}')
+
 
 if __name__ == '__main__':
     unittest.main()

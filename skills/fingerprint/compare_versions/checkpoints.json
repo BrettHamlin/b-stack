@@ -1,0 +1,40 @@
+{
+  "entry": "fp_entry.run_batch",
+  "input": "batch",
+  "serialize": {
+    "max_depth": 8
+  },
+  "checkpoints": [
+    {
+      "name": "bucket_number_gap",
+      "target": "fingerprint.bucket_number_gap",
+      "why": "Buckets numeric diffs into exact power-of-10 ratios, sign flips, or leading-digit gaps"
+    },
+    {
+      "name": "bucket_string_diff",
+      "target": "fingerprint.bucket_string_diff",
+      "why": "Buckets string diffs into first-differing offset bucket and signed length gap"
+    },
+    {
+      "name": "first_diff",
+      "target": "fingerprint.first_diff",
+      "view": "builtins.list",
+      "why": "Finds the first differing field path, kind, and detail within a stage"
+    },
+    {
+      "name": "fingerprint_record",
+      "target": "fingerprint.fingerprint_record",
+      "why": "Computes the fingerprint key for one input record across its pipeline stages"
+    },
+    {
+      "name": "compute_warnings",
+      "target": "fingerprint.compute_warnings",
+      "why": "Computes history and grouping-health warnings (STUCK, SPLIT, MERGE, TOO FINE)"
+    },
+    {
+      "name": "summarize",
+      "target": "fingerprint.summarize",
+      "why": "Aggregates all records in a batch into sorted groups, pass_ids, and warnings"
+    }
+  ]
+}
