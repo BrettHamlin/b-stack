@@ -5430,7 +5430,7 @@ class CheckpointsTests(unittest.TestCase):
         new_ts = self.root / 'new_billing.ts'
         new_ts.write_text(textwrap.dedent(f'''
             import * as fs from "node:fs";
-            import {{ begin, checkpoint, confirmEntry, end, errorText, finish, setContract, setInputs, setIsolatedFrom, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            import {{ begin, checkpoint, confirmEntry, end, errorText, finish, setContract, setInputs, setIsolated, setIsolatedFrom, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
             class OrderError extends Error {{}}
             function parseOrder(o: any) {{
               if (o.qty <= 0) throw new OrderError("invalid qty");
@@ -5446,6 +5446,7 @@ class CheckpointsTests(unittest.TestCase):
             setContract(cPath!);
             setInputs(iPath!);
             if (isoFlag === "--isolated-from" && isoPath) setIsolatedFrom(isoPath);
+            if (isoFlag === "--isolated") setIsolated(true);
             setOutput(oPath!);
             for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
               const row = JSON.parse(line);
@@ -5522,6 +5523,24 @@ class CheckpointsTests(unittest.TestCase):
         iso_chk = next(c for c in json.loads(stale_aud.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(iso_chk['status'], 'FAIL')
         self.assertIn('isolated_from_sha', iso_chk['detail'])
+
+        # An isolated capture that records no source (setIsolated(true), no digest) fails the same way:
+        # nothing shows which old capture its stages were fed from.
+        subprocess.run([node, str(new_ts), str(iso_dir / 'checkpoints.json'), str(iso_dir / 'inputs.jsonl'),
+                        str(iso_dir / 'new.jsonl'), '--isolated'], check=True, capture_output=True, text=True)
+        self.assertNotIn('isolated_from_sha', json.loads(Path(f'{iso_dir}/new.jsonl.meta.json').read_text(encoding='utf-8')))
+        self.run_tool('join.py', str(iso_dir / 'old.jsonl'), str(iso_dir / 'new.jsonl'),
+                      '--contract', str(iso_dir / 'checkpoints.json'), '--inputs', str(iso_dir / 'inputs.jsonl'),
+                      '--split-stages', '-o', str(iso_dir / 'sweep.jsonl'))
+        bare_fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso_dir}/sweep.jsonl.meta.json',
+                                  str(iso_dir / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (iso_dir / 'fingerprint.json').write_text(bare_fp.stdout, encoding='utf-8')
+        self._write_groups_from_fp(json.loads(bare_fp.stdout), iso_dir / 'groups.json')
+        bare_aud = self.run_tool('audit.py', str(iso_dir), '--main', str(run_dir), '--json')
+        self.assertEqual(bare_aud.returncode, 1, bare_aud.stdout)
+        bare_chk = next(c for c in json.loads(bare_aud.stdout)['checks'] if c['name'] == 'isolated')
+        self.assertEqual(bare_chk['status'], 'FAIL')
+        self.assertIn('isolated_from_sha is missing', bare_chk['detail'])
 
     def test_verify_cmd_ts_old_side_catches_not_localized(self) -> None:
         node = pinned_node()

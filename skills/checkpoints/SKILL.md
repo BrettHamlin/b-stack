@@ -182,10 +182,10 @@ python3 <this skill's folder>/conformance/check_conformance.py --cmd '<your driv
 Copy `run/checkpoints.json`, `run/checkpoints.json.verified.json`, `run/inputs.jsonl`, `run/old.jsonl`, and `run/old.jsonl.meta.json` into `isolated/`. Feed each new-side stage the old side's previous-stage value (only when the previous stage had no `view`/`ignore`, did not error, and is plain data of the right shape; otherwise pass the new side's own previous value and count it as unisolated):
 
 - **Python (`capture_py.py`)**: pass `--isolated-from isolated/old.jsonl`. Records `isolated: true`, `isolated_from_sha`, and `not_isolated`.
-- **TypeScript (`record.ts`)**: call `setIsolatedFrom("isolated/old.jsonl")` (or `setIsolated(true)`).
-- **Swift (`record.swift`)**: call `try rec.setIsolatedFrom("isolated/old.jsonl")` (or `rec.setIsolated(true)`).
+- **TypeScript (`record.ts`)**: call `setIsolatedFrom("isolated/old.jsonl")`.
+- **Swift (`record.swift`)**: call `try rec.setIsolatedFrom("isolated/old.jsonl")`.
 
-Join `isolated/` with `join.py --split-stages` so each stage becomes its own record (`<id>@<stage>`) and early bugs cannot mask later ones. `audit.py isolated --main run` checks it against `run/`, verifies `isolated: true`, `isolated_from_sha` (when recorded, and always for `capture_py`), and `--split-stages`. `audit.py --handback .` fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
+Join `isolated/` with `join.py --split-stages` so each stage becomes its own record (`<id>@<stage>`) and early bugs cannot mask later ones. `audit.py isolated --main run` checks it against `run/`, verifies `isolated: true`, `isolated_from_sha` (every recorder must record which old capture fed it; `setIsolated(true)` alone does not, and fails the audit), and `--split-stages`. `audit.py --handback .` fails if any unisolated later stage was never compared on the same input in `run/` or `directed/`.
 
 ### Directed input-handling probes (`directed/`)
 
