@@ -44,13 +44,18 @@ def b_neg(o, x):      o = dict(o); o['tax'] = -o['tax']; return o         # sign
 def b_float(o, x):    o = dict(o); o['rate'] = round(o['rate'] + 0.1, 10); return o  # float field +0.1
 def b_extra(o, x):    o = dict(o); o['debug'] = True; return o            # extra field
 def b_list(o, x):     o = dict(o); o['lines'] = o['lines'][:-1]; return o # list item missing
+def b_shift(o, x):    # fixed-length insertion at a variable position (reproduces SHIFTED)
+    o = dict(o)
+    pos = x['shift_pos'] % (len(o['text']) - 1)
+    o['text'] = o['text'][:pos] + '[MARK]' + o['text'][pos:]
+    return o
 
 BUGS = [
     ('dst', 'calc', b_dst), ('big', 'calc', b_tax), ('cents', 'calc', b_cents), ('pct', 'calc', b_pct),
     ('utc', 'format', b_utc), ('nodate', 'parse', b_missing), ('zero', 'calc', b_zero),
     ('badint', 'parse', b_value_err), ('long', 'format', b_trunc), ('pad', 'format', b_space),
     ('lower', 'format', b_case), ('refund', 'calc', b_neg), ('ratechg', 'calc', b_float),
-    ('dbg', 'parse', b_extra), ('multi', 'calc', b_list),
+    ('dbg', 'parse', b_extra), ('multi', 'calc', b_list), ('shift', 'format', b_shift),
 ]
 BUG_BY_TAG = {t: (t, s, f) for t, s, f in BUGS}
 
@@ -104,7 +109,7 @@ def gen(seed, n):
         name = ''.join(rng.choice('abcdefghij') for _ in range(rng.randint(1, 40)))
         x = {'id': f'd{i:05d}', 'n': rng.randint(1, 10 ** rng.randint(1, 7)),
              'date': f'20{rng.randint(10, 39)}-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}',
-             'name': name.capitalize(), 'tags': sorted(tags)}
+             'name': name.capitalize(), 'shift_pos': rng.randint(1, 80), 'tags': sorted(tags)}
         docs.append(x)
     return docs
 
@@ -166,12 +171,17 @@ for x in docs:
         (bug,) = b
         keys_per_bug[bug].add(key_of[x['id']])
         bug_of_key[key_of[x['id']]].add(bug)
-# Keys a PROPORTIONAL warning merges count as one group (the script proposes that merge itself).
+# Keys a PROPORTIONAL or SHIFTED warning merges count as one group (the script proposes those merges itself).
 merged_into = {}
 for w in res['warnings']:
     if w['type'] == 'PROPORTIONAL':
         for k in w['keys']:
             merged_into[k] = 'PROP:' + w['keys'][0]
+    elif w['type'] == 'SHIFTED':
+        for k in w['keys']:
+            merged_into[k] = 'SHIFT:' + w['keys'][0]
+if not any(w['type'] == 'SHIFTED' and w.get('len_gap') == 'len+6' for w in res['warnings']):
+    violate('shifted_warning', ['bug:shift'], True, False, 'no-shifted')
 for bug, keys in sorted(keys_per_bug.items()):
     keys = {merged_into.get(k, k) for k in keys}
     if len(keys) != 1:

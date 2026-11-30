@@ -41,6 +41,11 @@ History and grouping-health checks:
     PROPORTIONAL  two or more keys on one stage and field where most of each key's
                inputs (more than half) have the same actual/expected ratio (within 1%):
                one bug split across gap buckets
+    SHIFTED    two or more changed string keys on one stage and field with the same
+               nonzero length gap, differing only in offset bucket: one bug at
+               different positions
+    UNIVERSAL  one key covering at least 95% of all inputs: likely a global
+               difference (setting, header) or checkpoint noise
     INPUTS DIFFER  the previous run used a different set of input ids; SPLIT,
                MERGE and masking/regression need the same batch rerun, so
                SPLIT and MERGE are skipped and NEW groups count as unknown
@@ -51,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -69,6 +75,8 @@ DEFAULT_STUCK_RUNS = 3
 DEFAULT_TOO_FINE_LIMIT = 50
 PROPORTIONAL_TOL = 0.01
 PROPORTIONAL_SHARE = 0.5
+OFFSET_BUCKETS = frozenset({'0-15', '16-63', '64-255', '256+', 'end'})
+UNIVERSAL_SHARE = 0.95
 
 
 class FingerprintError(Exception):
@@ -99,7 +107,8 @@ def exact_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     if is_number(a) and is_number(b):
-        if math.isnan(a) and math.isnan(b):
+        # Integers can be far past float range; only floats can be NaN.
+        if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
             return True
         return a == b
     if isinstance(a, dict) and isinstance(b, dict):
@@ -116,13 +125,17 @@ def exact_equal(a: Any, b: Any) -> bool:
 def bucket_signed_gap(diff: int | float) -> str:
     if diff == 0:
         return '0'
-    if math.isnan(diff) or math.isinf(diff):
+    if isinstance(diff, float) and (math.isnan(diff) or math.isinf(diff)):
         return str(diff)
     sign = '+' if diff > 0 else '-'
     mag = abs(diff)
-    exp = math.floor(math.log10(mag))
-    unit = 10 ** exp
-    lead = int(mag / unit + 1e-12)
+    if isinstance(mag, int):
+        # Exact for any size; float division would overflow past about 1.8e308.
+        digits = str(mag)
+        exp, lead = len(digits) - 1, int(digits[0])
+    else:
+        exp = math.floor(math.log10(mag))
+        lead = int(mag / 10 ** exp + 1e-12)
     if lead >= 10:
         lead = 1
         exp += 1
@@ -134,8 +147,11 @@ def bucket_signed_gap(diff: int | float) -> str:
 
 
 def bucket_number_gap(expected: int | float, actual: int | float) -> str:
-    if expected != 0 and actual != 0 and math.isfinite(expected) and math.isfinite(actual):
-        ratio = actual / expected
+    try:
+        ratio = actual / expected if expected != 0 and actual != 0 and math.isfinite(expected) and math.isfinite(actual) else None
+    except OverflowError:  # integers too large for a float ratio
+        ratio = None
+    if ratio is not None:
         if math.isclose(ratio, -1.0, rel_tol=1e-9, abs_tol=0.0):
             return 'x-1'
         for exp in RATIO_EXPONENTS:
@@ -172,7 +188,10 @@ def bucket_string_diff(expected: str, actual: str) -> str:
 
 def try_parse_float(value: Any) -> float | None:
     if is_number(value):
-        return float(value) if math.isfinite(value) else None
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:  # an integer past float range has no float form to compare
+            return None
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -202,6 +221,11 @@ def format_only_detail(expected: Any, actual: Any) -> str | None:
             return 'whitespace'
         if norm_whitespace(norm_utc(expected)) == norm_whitespace(norm_utc(actual)):
             return 'utc-suffix+whitespace'
+    # Same number written differently ("1.50" vs 1.5, "42" vs 42). Two numbers that already compare
+    # unequal are different values, even when their float forms match: 2**60 and 1152921504606847000
+    # are both 1.152921504606847e18 as floats, but the second is a precision bug, not a format.
+    if is_number(expected) and is_number(actual):
+        return None
     exp_num = try_parse_float(expected)
     act_num = try_parse_float(actual)
     if exp_num is not None and act_num is not None and exp_num == act_num:
@@ -210,15 +234,14 @@ def format_only_detail(expected: Any, actual: Any) -> str | None:
 
 
 def normalize_error(error: str) -> str:
-    first_line = error.strip().splitlines()[0].strip() if error.strip() else 'unknown'
-    if ':' in first_line:
-        prefix = first_line.split(':', 1)[0].strip()
-        if prefix and len(prefix) <= 40 and ' ' not in prefix:
-            return prefix
+    """Error type plus its message with the input-specific parts (quoted text, numbers) masked, so
+    `OrderError: unknown region 'ZZ'` and `... 'QQ'` share a key but `OrderError: bad quantity 0`
+    doesn't: one exception type often has several causes."""
+    first_line = error.strip().split('\n')[0].strip() if error.strip() else 'unknown'
     cleaned = QUOTED_RE.sub('<str>', first_line)
     cleaned = NUM_RE.sub('<n>', cleaned)
     cleaned = SPACE_RE.sub(' ', cleaned).strip()
-    return cleaned[:40] if cleaned else 'unknown'
+    return cleaned[:60] if cleaned else 'unknown'
 
 
 def first_diff(expected: Any, actual: Any, path: str = '') -> tuple[str, str, str]:
@@ -296,9 +319,12 @@ def record_ratio(record: dict[str, Any]) -> float | None:
         expected, actual = stage.get('expected'), stage.get('actual')
         if not exact_equal(expected, actual):
             exp_leaf, act_leaf = first_diff_leaf(expected, actual)
-            if (is_number(exp_leaf) and is_number(act_leaf) and exp_leaf != 0
-                    and math.isfinite(exp_leaf) and math.isfinite(act_leaf)):
-                return act_leaf / exp_leaf
+            if is_number(exp_leaf) and is_number(act_leaf) and exp_leaf != 0:
+                try:
+                    if math.isfinite(exp_leaf) and math.isfinite(act_leaf):
+                        return act_leaf / exp_leaf
+                except OverflowError:  # integers past float range
+                    return None
             return None
     return None
 
@@ -315,9 +341,11 @@ def proportional_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict
         if not ratios:
             continue
         mid = ratios[len(ratios) // 2]
+        # A ratio of exactly 0 is "the new side gives 0" (a dropped discount, a missing fee): the gap is
+        # the whole expected value, so it lands in a different bucket for every size, like any ratio.
         near = sum(1 for r in ratios if abs(r - mid) <= PROPORTIONAL_TOL * mid)
         # A group can also hold inputs with a second bug on the same field; a majority must agree.
-        if mid <= 0 or abs(mid - 1) < PROPORTIONAL_TOL or near <= PROPORTIONAL_SHARE * len(items):
+        if mid < 0 or abs(mid - 1) < PROPORTIONAL_TOL or near <= PROPORTIONAL_SHARE * len(items):
             continue
         by_field[f'{stage} | {field}'].append((mid, key))
     warnings = []
@@ -345,6 +373,79 @@ def proportional_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict
     return warnings
 
 
+def shifted_warnings(grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Two or more changed string keys on one stage and field sharing a length gap and differing only
+    in offset bucket: probably one bug at different positions. len=0 counts too: padded or fixed-width
+    output (a right-aligned amount missing its comma) keeps the length while the position moves."""
+    by_len: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for key in grouped:
+        stage, field, kind, detail = key.split(' | ', 3)
+        if kind != 'changed':
+            continue
+        parts = detail.split()
+        if len(parts) != 2:
+            continue
+        offset_bucket, len_part = parts
+        if offset_bucket not in OFFSET_BUCKETS or not len_part.startswith('len'):
+            continue
+        by_len[(stage, field, len_part)].append(key)
+
+    warnings: list[dict[str, Any]] = []
+    for (stage, field, len_part), keys in sorted(by_len.items()):
+        if len(keys) >= 2:
+            sorted_keys = sorted(keys)
+            warnings.append({
+                'type': 'SHIFTED',
+                'keys': sorted_keys,
+                'stage': stage,
+                'field': field,
+                'len_gap': len_part,
+                'message': (
+                    f'SHIFTED: {len(sorted_keys)} keys on {stage} | {field} share {len_part} '
+                    'and differ only in offset bucket; probably one bug at different positions'
+                ),
+            })
+    return warnings
+
+
+def universal_warnings(groups_out: list[dict[str, Any]], total: int) -> list[dict[str, Any]]:
+    """One key covering at least 95% of all inputs: likely a global difference or checkpoint noise."""
+    if total < 2:
+        return []
+    warnings: list[dict[str, Any]] = []
+    for group in groups_out:
+        count = group['count']
+        if count >= 2 and (count / total) >= UNIVERSAL_SHARE:
+            warnings.append({
+                'type': 'UNIVERSAL',
+                'key': group['key'],
+                'count': count,
+                'total': total,
+                'message': (
+                    f'UNIVERSAL: {group["key"]} covers {count}/{total} ({format_pct(count / total)}) inputs: '
+                    'every input fails the same way; probably a global difference (a setting, a header) '
+                    "or noise in the checkpoint; check the checkpoint's view/ignore before assigning a worker"
+                ),
+            })
+    return warnings
+
+
+CALL_INDEX_RE = re.compile(r'#\d+$')
+
+
+def stage_base(name: str) -> str:
+    """A per-item stage is recorded as name#1, name#2, ...; the key uses the stage, not which call."""
+    return CALL_INDEX_RE.sub('', name)
+
+
+def first_failing_stage(record: dict[str, Any]) -> str | None:
+    """The full name (with any #n) of the first stage that errors or differs."""
+    for stage in record.get('stages', []):
+        if (stage.get('error') not in (None, '')) or not exact_equal(stage.get('expected'), stage.get('actual')):
+            return stage.get('name')
+    return None
+
+
 def fingerprint_record(record: dict[str, Any]) -> str | None:
     """Return the fingerprint key for a failing record, or None if all stages pass."""
     stages = record.get('stages')
@@ -353,7 +454,7 @@ def fingerprint_record(record: dict[str, Any]) -> str | None:
     for stage in stages:
         if not isinstance(stage, dict) or not isinstance(stage.get('name'), str):
             raise FingerprintError(f'record {record.get("id")!r}: each stage needs a string "name"')
-        name = stage['name']
+        name = stage_base(stage['name'])
         error = stage.get('error')
         if error is not None and error != '':
             if not isinstance(error, str):
@@ -534,10 +635,11 @@ def summarize(
         for prev_group in prev_run['groups']:
             if isinstance(prev_group, dict) and isinstance(prev_group.get('key'), str):
                 prev_keys.add(prev_group['key'])
+                exact = prev_group.get('first_stage') if isinstance(prev_group.get('first_stage'), dict) else {}
                 for pid in prev_group.get('ids', []):
                     if isinstance(pid, str):
                         prev_fail_ids.add(pid)
-                        prev_fail_stage[pid] = prev_group['key'].split(' | ', 1)[0]
+                        prev_fail_stage[pid] = exact.get(pid) or prev_group['key'].split(' | ', 1)[0]
         for pid in prev_run.get('pass_ids', []):
             if isinstance(pid, str):
                 prev_pass_ids.add(pid)
@@ -578,6 +680,8 @@ def summarize(
             'shortest_id': shortest,
             'ids': ids,
             'tags': top_tags,
+            # Exact first stage per input (with #n), so a later run can order per-item stages.
+            'first_stage': {item['id']: first_failing_stage(item) for item in sorted(items, key=lambda i: i['id'])},
         }
         if prev_run is not None:
             if key in prev_keys:
@@ -587,10 +691,14 @@ def summarize(
                 # Regression: it passed last run, or failed at a later stage, so this stage used to match.
                 # Same stage: it failed here before too, in a different way.
                 since = {'masking': 0, 'regression': 0, 'same_stage': 0, 'unknown': 0}
-                stage = key.split(' | ', 1)[0]
                 for item in items:
                     order = [st.get('name') for st in item['stages']]
+                    stage = first_failing_stage(item)
                     before = prev_fail_stage.get(item['id'])
+                    if before is not None and before not in order and stage_base(before) == before:
+                        # An older run without exact stages: compare by stage, first call.
+                        order = [stage_base(n) for n in order]
+                        stage = stage_base(stage)
                     if item['id'] in prev_pass_ids:
                         since['regression'] += 1
                     elif before is None or before not in order:
@@ -608,6 +716,8 @@ def summarize(
     warnings = compute_warnings(groups_out, runs, stuck_runs=stuck_runs, too_fine_limit=too_fine_limit,
                                 same_inputs=same_inputs)
     warnings.extend(proportional_warnings(grouped))
+    warnings.extend(shifted_warnings(grouped))
+    warnings.extend(universal_warnings(groups_out, len(records)))
 
     return {
         'total': len(records),
@@ -692,6 +802,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar='N',
         help=f'Max count-1/2 keys before TOO FINE warning (default: {DEFAULT_TOO_FINE_LIMIT})',
     )
+    parser.add_argument(
+        '--provenance',
+        metavar='FILE',
+        help='Optional join sidecar (.meta.json) to record provenance hashes in --json output',
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -702,11 +817,31 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.input and args.input != '-':
             try:
-                raw_lines = Path(args.input).read_text(encoding='utf-8').splitlines()
+                raw_bytes = Path(args.input).read_bytes()
             except OSError as exc:
                 raise FingerprintError(f'cannot read {args.input}: {exc}') from exc
+            # Split on newline only: str.splitlines also breaks on U+2028, U+0085 and others, which
+            # are legal inside JSON strings.
+            raw_lines = raw_bytes.decode('utf-8').split('\n')
         else:
-            raw_lines = sys.stdin.read().splitlines()
+            raw_text = sys.stdin.read()
+            raw_bytes = raw_text.encode('utf-8')
+            raw_lines = raw_text.split('\n')
+
+        provenance: dict[str, Any] | None = None
+        if args.provenance:
+            try:
+                prov_bytes = Path(args.provenance).read_bytes()
+                json.loads(prov_bytes.decode('utf-8'))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FingerprintError(f'cannot read --provenance {args.provenance}: {exc}') from exc
+            provenance = {
+                'input_sha': hashlib.sha256(raw_bytes).hexdigest(),
+                'join_meta_sha': hashlib.sha256(prov_bytes).hexdigest(),
+                'since': [str(Path(p).resolve()) for p in (args.since or [])],
+                'stuck_runs': args.stuck_runs,
+                'too_fine': args.too_fine,
+            }
 
         history = load_history(args.since) if args.since else []
         records = parse_jsonl(raw_lines)
@@ -716,6 +851,8 @@ def main(argv: list[str] | None = None) -> int:
             stuck_runs=args.stuck_runs,
             too_fine_limit=args.too_fine,
         )
+        if provenance is not None:
+            result['provenance'] = provenance
     except FingerprintError as exc:
         print(f'fingerprint.py: {exc}', file=sys.stderr)
         return 2

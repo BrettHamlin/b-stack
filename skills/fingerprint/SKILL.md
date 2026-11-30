@@ -11,9 +11,9 @@ When a large batch of checks fails against an answer key (porting a library or s
 
 Before running the first sweep, derive the checkpoints and feature tags from the old code:
 
-- **Checkpoints:** take the stage boundaries and each stage's returned fields from the old code's structure. If the old code is one big function with no stage boundaries, add seams first (record intermediate values at a few points), or refactor the old code into stages before porting it.
+- **Checkpoints:** use the [checkpoints](../checkpoints/SKILL.md) skill to derive and verify stage boundaries from the old code: propose candidates (`propose.py`), confirm them with a one-line `why`, verify determinism and localization (`verify.py`), capture both sides (`capture_py.py` and `record.ts`), join them (`join.py`), add the isolated-stage sweep and directed probes, and check the hand-back with `audit.py --handback`. If `propose.py` flags `MONOLITH`, add seams or refactor the old code into stages before porting it.
 - **Tags:** list the old code's branch conditions (each `if` or `match` on input data, such as leap year, daylight-saving transition, or remote zip). Each condition becomes a feature tag the generator must attach to matching inputs and a feature the generator must be able to produce.
-- **Confirm with coverage:** run branch coverage on the old code during a sweep (for Python, `coverage run --branch`). Any branch never reached is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
+- **Confirm with coverage:** check the line and branch coverage in `capture_py.py`'s `old.jsonl.meta.json` sidecar after a sweep. Any uncovered branch or line is a trigger the generator does not make yet; widen the generator until those branches are hit. Coverage shows where you are blind, not that you can see (the same line can behave differently on different inputs).
 - **What this cannot find:** differences introduced by the new language or its libraries (rounding, date libraries, regex engines) have no branch in the old code; they show up only as failure clusters in the AI-reads-the-groups step. Coverage and branch lists also cannot know which inputs matter most to the business; a person decides that.
 
 ## 1. The goal
@@ -41,7 +41,7 @@ AI then works on the few dozen groups:
 - names the pattern,
 - merges groups the key split wrongly (for example, 1 hour early and 1 hour late on daylight-saving dates are probably one bug),
 - spots triggers the tags missed, and
-- writes each worker's brief from the group's shortest example.
+- writes each worker's brief: the stage and field, the shortest example's id with the exact old and new values, the trigger (checked by a script against every member of the group, single-key groups included, and against passing inputs; report `checked=N, misses=M` per group and per sweep, normal, isolated and directed, loading each group's member ids from its fingerprint output rather than assigning members by the trigger itself), and the file and function in the old code where the rule lives (for a bad-input failure, both where the input is decoded and where it's rejected). Say what differs, not how to fix it; the worker reads the rule and verifies the fix.
 
 AI never assigns the key itself, because its labels vary from run to run.
 
@@ -50,7 +50,7 @@ AI never assigns the key itself, because its labels vary from run to run.
 - **One group can hide two bugs:** after the fix, the group shrinks instead of vanishing; the leftovers become their own group.
 - **Two groups can be one bug:** both vanish after one fix; some wasted work, nothing broken.
 
-The sweep reruns after every fix, so grouping mistakes correct themselves. Start coarse; split a group only when a fix leaves leftovers.
+The sweep reruns after every fix, so grouping mistakes correct themselves. Start coarse; split a group only when a fix leaves leftovers. When you read a key as holding more than one cause, check each input against each cause's trigger before handing it out, give each cause its own brief (one example with both outcomes, and its rule's location), and give the worker the ids you couldn't place.
 
 ## 5. Reading the next sweep
 
@@ -87,7 +87,9 @@ When run with previous sweeps, `fingerprint.py` reports warnings when the groupi
 - **MERGE** (two or more keys went to 0 in the same run): they were probably one bug that the key split apart. Merge them in the grouping rules if the pattern recurs. Judging whether a proposed merge is right stays with a reviewer from another model family or a person.
 - **TOO FINE** (more than 50 keys each with count 1 or 2): the key probably still holds input-specific detail (an unbucketed number, raw text, or id). Coarsen or bucket the leaking field.
 - **INPUTS DIFFER** (the previous run's ids aren't the current run's ids): rerun the previous batch with the same seed to compare.
-- **PROPORTIONAL** (two or more keys on one stage and field where most of each key's inputs share one `actual / expected` ratio, within 1%): a gap that grows with the value, like "10% too high", lands in a different gap bucket for every size of value. They are probably one bug. This one needs no history.
+- **PROPORTIONAL** (two or more keys on one stage and field where most of each key's inputs share one `actual / expected` ratio, within 1%): a gap that grows with the value, like "10% too high", lands in a different gap bucket for every size of value. They are probably one bug. A ratio of `0` (the new side gives 0, such as a discount it never applies) is the same pattern. This one needs no history.
+- **SHIFTED** (two or more `changed` string keys on one stage and field with the same length gap, differing only in offset bucket): a fixed-length insertion or deletion that lands at different positions in the string (such as a changed HTML tag around footnotes) splits across offset buckets. `len=0` counts too, because padded or fixed-width output (a right-aligned amount missing its comma) keeps the length while the difference moves. Same-length edits are weaker evidence of one bug, so check every affected input by script before accepting the merge.
+- **UNIVERSAL** (one key covering at least 95% of all inputs): every input fails the same way, which is usually a global difference (a setting, a header) or noise in the checkpoint. Check the checkpoint's `view` and `ignore` rules before assigning a worker.
 
 Two cases no key can get right from one failure, so expect them and let the next rerun sort them out:
 
@@ -96,13 +98,57 @@ Two cases no key can get right from one failure, so expect them and let the next
 
 ## Running the script
 
+End-to-end pipeline with [checkpoints](../checkpoints/SKILL.md), run from the work folder (`run/`, `isolated/`, `directed/`):
+
 ```sh
-python3 <this skill's folder>/fingerprint.py sweep.jsonl
-python3 <this skill's folder>/fingerprint.py sweep.jsonl --json > run1.json
-python3 <this skill's folder>/fingerprint.py sweep2.jsonl --since run1.json
-python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since run1.json --since run2.json
-python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since history.json
+# capture_py.py (old) + record.ts or capture_py.py (new) -> join.py -> fingerprint.py -> groups.json -> audit.py
+python3 <checkpoints skill folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
+# new side writes run/new.jsonl (and run/new.jsonl.meta.json) using <checkpoints skill folder>/record.ts or capture_py.py
+python3 <checkpoints skill folder>/join.py run/old.jsonl run/new.jsonl --contract run/checkpoints.json --inputs run/inputs.jsonl -o run/sweep.jsonl
+python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --json --provenance run/sweep.jsonl.meta.json > run/fingerprint.json
+# write run/groups.json, repeat for isolated/ and directed/, then verify the full work folder before handing back:
+python3 <checkpoints skill folder>/audit.py --handback .
 ```
+
+### `groups.json` format (AI-reads-the-groups output)
+
+When handing out work from a fingerprint run, write `groups.json` so `audit.py` can verify every key and every warning was addressed:
+
+```json
+{
+  "groups": [
+    {"name": "dst-offset", "keys": ["convert | epoch_s | changed | -3000", "convert | epoch_s | changed | +3000"], "brief": "DST transition shifts epoch by 1 hour"}
+  ],
+  "warnings": [
+    {"warning_type": "PROPORTIONAL", "keys": ["calc | total | changed | +100", "calc | total | changed | +2000"], "decision": "accept", "reason": "All inputs share x1.1 ratio", "checked_inputs": 140, "unexplained_ids": []}
+  ]
+}
+```
+
+- Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
+- Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
+- Every `decision: "accept"` must show by script, on every affected input, that the stated cause explains the whole difference: apply only the change the cause predicts to the old output and compare the full result with the new output, so a second difference in the same field can't hide behind the first. Include `checked_inputs` (>= the total count of its keys in `fingerprint.json`) and `unexplained_ids` (list, may be empty). If `unexplained_ids` is non-empty, place those ids in their own group (`{"name": ..., "keys": [], "ids": [...], "brief": ...}`).
+- Do not hand back until `audit.py --handback .` passes (`audit.py` checks `run/`, `isolated/`, and `directed/` and reruns both `verify.py` and `fingerprint.py`, so an edited `fingerprint.json` or hand-written verify stamp cannot pass).
+
+### The hand-back
+
+Take every number and every "matches" claim from this run's files (`fingerprint.json`, the captures), not from memory or an earlier run. Then, alongside the groups:
+
+- **Masking & isolated sweep:** for each group, name the later groups it can hide, with a count per pair from the isolated sweep (of the inputs that first fail on A, how many also fail on B), and report both the normal sweep's groups and the isolated-stage sweep's groups (noting any stage that could not be isolated, and any input whose old value couldn't reach the new side exactly, such as a number the new language rounds when it parses; leave those out of isolated counts). Say which inputs never reach the later stages (the old code rejects them first), so the later stages' clean results only cover the rest.
+- **Coverage:** report `lines_hit/lines_total`, `branches_hit/branches_total`, and the uncovered `file:line` locations from `old.jsonl.meta.json`.
+- **Directed probes & not covered:** note which bugs came from directed input-handling batches, what the sweep's inputs never produce (value ranges, shapes, characters), and any trigger found by reading examples rather than by a tag. A case probed by hand outside an audited sweep is listed as probed, not covered. Don't set a difference aside as out of scope unless the task or contract says so; quote where it does, and say whether the difference reaches the program's output. When a crash stops a batch, give how many inputs the original run answered out of the total.
+
+Later runs, with history:
+
+```sh
+mkdir -p history
+cp run/fingerprint.json history/run1.json     # before rerunning: the next command overwrites run/fingerprint.json
+python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --json --provenance run/sweep.jsonl.meta.json \
+  --since history/run1.json > run/fingerprint.json
+python3 <this skill's folder>/fingerprint.py run/sweep.jsonl --since history/run1.json --since history/run2.json
+```
+
+Keep each earlier run outside `run/` until the audit passes: the provenance records every `--since` file and `audit.py` reloads them, so a deleted or overwritten history file fails the hand-back.
 
 `selftest.py` is this script's own answer key: it plants known bugs in a random pipeline, checks the grouping against them, and fingerprints any check that fails (`python3 <this skill's folder>/selftest.py [seed]`, exit 1 on a failure). Run it after changing `fingerprint.py`.
 
@@ -114,7 +160,7 @@ Input is JSONL on stdin or from a file path, written by your harness: for each i
 
 Stages are in pipeline order. A line where every stage has no error and `expected` matches `actual` is a pass.
 
-Key format: `stage | field | kind | detail`.
+Key format: `stage | field | kind | detail`. A per-item stage recorded as `price#1`, `price#2`, ... keys as `price`, so one bug keys the same whichever item it hit; each group's `first_stage` keeps the exact `#n` per input, which the masking check uses to order per-item stages by call.
 
 - `kind` is `error`, `missing`, `extra`, `format-only`, or `changed`.
 - `format-only` fires when raw values differ but match after simple normalisation. It is still a failure (the value is right, its representation isn't, and `"42"` for `42` is often a real type bug in a port), but usually a different bug from a wrong value: ISO UTC suffix (`+00:00` or `-00:00` to `Z`), whitespace normalisation (CRLF to LF, trim, collapse spaces and tabs), or numeric format equivalence (`"1.50"` vs `"1.5"`, `"42"` vs `42`).

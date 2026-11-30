@@ -1,0 +1,385 @@
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+
+export interface CheckpointEvent {
+  name: string;
+  value: unknown;
+  error: string | null;
+}
+
+export interface CaptureRecord {
+  id: string;
+  checkpoints: CheckpointEvent[];
+}
+
+export interface EntryCheck {
+  checked: number;
+  disagreements: string[];
+}
+
+export interface CaptureMeta {
+  contract_sha: string | null;
+  entry_check?: EntryCheck;
+  inputs_sha: string | null;
+  isolated?: boolean;
+  output_sha: string | null;
+  records: number;
+  tool: "record.ts";
+  verify_stamp_sha: string | null;
+}
+
+let defaultMaxDepth = 6;
+let defaultOutputPath: string | null = null;
+let contractHash: string | null = null;
+let verifyStampHash: string | null = null;
+let inputsHash: string | null = null;
+let isolatedMode = false;
+let recordCount = 0;
+let entryChecked = 0;
+let entryDisagreements: string[] = [];
+let currentId: string | null = null;
+let lastId: string | null = null;
+let currentEvents: CheckpointEvent[] = [];
+
+export function setMaxDepth(depth: number): void {
+  if (!Number.isInteger(depth) || depth < 1) {
+    throw new Error("maxDepth must be an integer >= 1");
+  }
+  defaultMaxDepth = depth;
+}
+
+const startedTargets = new Set<string>();
+
+export function setOutput(path: string | null): void {
+  defaultOutputPath = path;
+  // Start the file empty: end() appends, so rerunning a harness would otherwise duplicate every record.
+  if (path) fs.writeFileSync(path, "", "utf8");
+  recordCount = 0;
+  entryChecked = 0;
+  entryDisagreements = [];
+  lastId = null;
+}
+
+export function setIsolated(enabled: boolean = true): void {
+  isolatedMode = enabled;
+}
+
+export function confirmEntry(matches: boolean): void {
+  const id = currentId ?? lastId;
+  if (id === null) {
+    throw new Error("confirmEntry() called before begin(id)");
+  }
+  entryChecked += 1;
+  if (!matches) {
+    entryDisagreements.push(id);
+  }
+  if (currentId === null && defaultOutputPath) {
+    writeMeta(defaultOutputPath);
+  }
+}
+
+function sha256Bytes(data: string | Buffer): string {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeJsonValue(item));
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort(compareCodePoints);
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    out[k] = canonicalizeJsonValue(rec[k]);
+  }
+  return out;
+}
+
+export function contractSha(path: string): string {
+  const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+  const canonical = JSON.stringify(canonicalizeJsonValue(raw));
+  return sha256Bytes(Buffer.from(canonical, "utf8"));
+}
+
+// Field paths the contract says to drop, per checkpoint name (top-level "ignore" first, then the
+// checkpoint's own), applied after serialization exactly as capture_py.py does.
+let ignoreByName = new Map<string, string[]>();
+
+function parseIgnorePath(pattern: string): string[] {
+  const tokens: string[] = [];
+  for (const part of pattern.split(".")) {
+    if (!part) continue;
+    let rest = part;
+    while (rest.length) {
+      const pos = rest.indexOf("[]");
+      if (pos === -1) {
+        tokens.push(rest);
+        break;
+      }
+      if (pos > 0) tokens.push(rest.slice(0, pos));
+      tokens.push("[]");
+      rest = rest.slice(pos + 2);
+    }
+  }
+  return tokens;
+}
+
+function dropPath(value: unknown, tokens: string[]): unknown {
+  if (!tokens.length) return value;
+  const [head, ...rest] = tokens;
+  if (head === "[]") {
+    if (!Array.isArray(value)) return value;
+    return rest.length ? value.map((item) => dropPath(item, rest)) : [];
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const rec = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(rec)) {
+    if (!rest.length) {
+      if (head === "*" || k === head) continue;
+      out[k] = rec[k];
+    } else {
+      out[k] = head === "*" || k === head ? dropPath(rec[k], rest) : rec[k];
+    }
+  }
+  return out;
+}
+
+export function applyIgnore(value: unknown, patterns: string[] | undefined): unknown {
+  let out = value;
+  for (const pat of patterns ?? []) {
+    const tokens = parseIgnorePath(pat);
+    if (tokens.length) out = dropPath(out, tokens);
+  }
+  return out;
+}
+
+export function setContract(path: string): string {
+  contractHash = contractSha(path);
+  const contract = JSON.parse(fs.readFileSync(path, "utf8"));
+  const depth = contract.serialize?.max_depth;
+  if (depth !== undefined) setMaxDepth(depth);
+  const shared: string[] = Array.isArray(contract.ignore) ? contract.ignore : [];
+  ignoreByName = new Map();
+  for (const cp of contract.checkpoints ?? []) {
+    const own: string[] = Array.isArray(cp.ignore) ? cp.ignore : [];
+    ignoreByName.set(cp.name, [...shared, ...own.filter((p) => !shared.includes(p))]);
+  }
+  const stampPath = `${path}.verified.json`;
+  verifyStampHash = fs.existsSync(stampPath) ? sha256Bytes(fs.readFileSync(stampPath)) : null;
+  return contractHash;
+}
+
+export function setInputs(path: string): string {
+  inputsHash = sha256Bytes(fs.readFileSync(path));
+  return inputsHash;
+}
+
+function writeMeta(target: string): void {
+  if (contractHash === null) return;
+  const outSha = fs.existsSync(target) ? sha256Bytes(fs.readFileSync(target)) : null;
+  const meta: CaptureMeta = {
+    contract_sha: contractHash,
+    inputs_sha: inputsHash,
+    output_sha: outSha,
+    records: recordCount,
+    tool: "record.ts",
+    verify_stamp_sha: verifyStampHash,
+  };
+  if (isolatedMode) {
+    meta.isolated = true;
+    if (entryChecked > 0) {
+      meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
+    }
+  } else {
+    meta.entry_check = { checked: entryChecked, disagreements: [...entryDisagreements] };
+  }
+  fs.writeFileSync(`${target}.meta.json`, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+}
+
+export function finish(outputPath?: string): void {
+  const target = outputPath ?? defaultOutputPath;
+  if (target) {
+    writeMeta(target);
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function serialize(
+  value: unknown,
+  maxDepth: number = defaultMaxDepth,
+  depth: number = 0,
+  seen: Set<object> = new Set(),
+): unknown {
+  if (value === null || value === undefined) return null;
+  const t = typeof value;
+  if (t === "boolean" || t === "string") return value;
+  if (t === "number") {
+    const n = value as number;
+    if (!Number.isFinite(n)) return String(n);
+    // JSON.stringify writes integers past 2^53 in shortest form (2^60 becomes 1152921504606847000),
+    // which Python reads back as a different integer. Write the exact digits the double holds.
+    const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+    if (Number.isInteger(n) && !Number.isSafeInteger(n) && raw) return raw(BigInt(n).toString());
+    return n;
+  }
+  if (t === "bigint") return { __type__: "bigint", value: (value as bigint).toString() };
+  if (t !== "object") return String(value);
+
+  const obj = value as object;
+  if (obj instanceof Uint8Array) {
+    return { __type__: "bytes", hex: bytesToHex(obj) };
+  }
+  if (obj instanceof Date) {
+    return { __type__: "Date", iso: obj.toISOString() };
+  }
+
+  // Built-ins use the Python type names capture_py.py writes, so cut-off markers match across sides.
+  const jsName = obj.constructor?.name || "Object";
+  const typeName = ({ Object: "dict", Map: "dict", Array: "list", Set: "set" } as Record<string, string>)[jsName] ?? jsName;
+  if (seen.has(obj)) return `<cycle:${typeName}>`;
+  if (depth >= maxDepth) return `<max_depth:${typeName}>`;
+
+  const nextSeen = new Set(seen);
+  nextSeen.add(obj);
+  const nextDepth = depth + 1;
+
+  if (Array.isArray(obj)) {
+    return obj.map((item) => serialize(item, maxDepth, nextDepth, nextSeen));
+  }
+  if (obj instanceof Set) {
+    const items = Array.from(obj, (item) => serialize(item, maxDepth, nextDepth, nextSeen));
+    items.sort((a, b) => compareCodePoints(canonicalJson(a), canonicalJson(b)));
+    return items;
+  }
+  if (obj instanceof Map) {
+    const entries = Array.from(obj.entries()).map(([k, v]) => [String(k), v] as const);
+    entries.sort((a, b) => compareCodePoints(a[0], b[0]));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of entries) {
+      out[k] = serialize(v, maxDepth, nextDepth, nextSeen);
+    }
+    return out;
+  }
+
+  const record = obj as Record<string, unknown>;
+  const proto = Object.getPrototypeOf(obj);
+  const isPlain = proto === null || proto === Object.prototype;
+  const keys = Object.keys(record);
+  if (!isPlain && !keys.includes("__type__")) {
+    keys.push("__type__");
+  }
+  keys.sort(compareCodePoints);
+
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    if (k === "__type__" && !isPlain && !(k in record)) {
+      out[k] = jsName;
+    } else {
+      out[k] = serialize(record[k], maxDepth, nextDepth, nextSeen);
+    }
+  }
+  return out;
+}
+
+function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
+  const totals = new Map<string, number>();
+  for (const ev of events) {
+    totals.set(ev.name, (totals.get(ev.name) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return events.map((ev) => {
+    const total = totals.get(ev.name) ?? 0;
+    if (total > 1) {
+      const n = (seen.get(ev.name) ?? 0) + 1;
+      seen.set(ev.name, n);
+      return { name: `${ev.name}#${n}`, value: ev.value, error: ev.error };
+    }
+    return { name: ev.name, value: ev.value, error: ev.error };
+  });
+}
+
+// The error text capture_py.py records: "<Type>: <message>" with the message trimmed, or just
+// "<Type>" when the message is empty. Name the error class after the Python exception.
+export function errorText(err: unknown): string {
+  const e = err as { name?: unknown; message?: unknown };
+  // A subclass keeps name "Error" unless it sets one; fall back to the class name, as Python reports its type.
+  const ctor = (err as { constructor?: { name?: unknown } })?.constructor?.name;
+  const own = typeof e?.name === "string" && e.name ? e.name : "Error";
+  const name = own === "Error" && typeof ctor === "string" && ctor ? ctor : own;
+  const msg = typeof e?.message === "string" ? e.message.trim() : String(err).trim();
+  return msg ? `${name}: ${msg}` : name;
+}
+
+export function begin(id: string): void {
+  currentId = id;
+  currentEvents = [];
+}
+
+export function checkpoint(name: string, value: unknown, error: string | null = null): void {
+  if (currentId === null) {
+    throw new Error("checkpoint() called before begin(id)");
+  }
+  currentEvents.push({
+    name,
+    value: error ? null : applyIgnore(serialize(value, defaultMaxDepth), ignoreByName.get(name)),
+    error: error ?? null,
+  });
+}
+
+export function end(outputPath?: string): string {
+  if (currentId === null) {
+    throw new Error("end() called before begin(id)");
+  }
+  const numbered = numberCheckpoints(currentEvents);
+  const record: CaptureRecord = {
+    checkpoints: numbered.map((ev) => ({
+      error: ev.error,
+      name: ev.name,
+      value: ev.value,
+    })),
+    id: currentId,
+  };
+  const line = `${canonicalJson(record)}\n`;
+  const target = outputPath ?? defaultOutputPath;
+  recordCount += 1;
+  if (target) {
+    // The first record this process writes to a file replaces it, so a rerun never mixes in an old capture.
+    if (startedTargets.has(target)) {
+      fs.appendFileSync(target, line, "utf8");
+    } else {
+      fs.writeFileSync(target, line, "utf8");
+      startedTargets.add(target);
+    }
+    writeMeta(target);
+  } else {
+    process.stdout.write(line);
+  }
+  lastId = currentId;
+  currentId = null;
+  currentEvents = [];
+  return line;
+}
