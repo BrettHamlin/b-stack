@@ -604,7 +604,18 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
         iso_meta, _ = _read_json(meta_path(iso_dir / 'new.jsonl'))
         skipped = (iso_meta or {}).get('not_isolated')
         if isinstance(skipped, list) and skipped:
-            add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
+            # A later stage left unisolated loses the unmasking, so the hand-back must say so on purpose:
+            # isolated/groups.json names it under "not_isolated" with a reason. The first stage never needs it.
+            iso_groups, _ = _read_json(iso_dir / 'groups.json')
+            acked = {
+                a.get('name') for a in ((iso_groups or {}).get('not_isolated') or [])
+                if isinstance(a, dict) and isinstance(a.get('reason'), str) and a['reason'].strip()
+            }
+            unacked = [e.get('name') for e in skipped if e.get('reason') != 'no earlier checkpoint' and e.get('name') not in acked]
+            if unacked:
+                add('not_isolated', 'FAIL', f'later stages ran unisolated without an entry in isolated/groups.json "not_isolated" (name and reason): {", ".join(map(str, unacked))}')
+            else:
+                add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
         elif skipped is None and iso_meta is not None:
             add('not_isolated', 'NOTE', 'the new side did not list unisolated stages (record.ts); list them in the hand-back')
 

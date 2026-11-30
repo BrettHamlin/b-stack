@@ -4787,6 +4787,32 @@ class CheckpointsTests(unittest.TestCase):
         hb_text = self.run_tool('audit.py', '--handback', str(work))
         self.assertIn('NOTE not_isolated: s1 (no earlier checkpoint)', hb_text.stdout)
 
+        # A later stage that ran unisolated can hide a bug: the hand-back fails until isolated/groups.json
+        # acknowledges it by name with a reason. The first stage needs no acknowledgement.
+        masked = self.root / 'hb_unisolated_later'
+        shutil.copytree(work, masked)
+        m_meta_p = masked / 'isolated' / 'new.jsonl.meta.json'
+        m_meta = json.loads(m_meta_p.read_text(encoding='utf-8'))
+        m_meta['not_isolated'].append({'name': 's2', 'reason': 'previous checkpoint is recorded through a view or ignore, not its real value'})
+        m_meta_p.write_text(json.dumps(m_meta), encoding='utf-8')
+        res_m = self.run_tool('audit.py', '--handback', str(masked), '--json')
+        self.assertEqual(res_m.returncode, 1, res_m.stdout)
+        chk_m = next(c for c in json.loads(res_m.stdout)['checks'] if c['name'] == 'not_isolated')
+        self.assertEqual(chk_m['status'], 'FAIL')
+        self.assertIn('s2', chk_m['detail'])
+        self.assertNotIn('s1', chk_m['detail'])
+        m_groups_p = masked / 'isolated' / 'groups.json'
+        m_groups = json.loads(m_groups_p.read_text(encoding='utf-8'))
+        m_groups['not_isolated'] = [{'name': 's2', 'reason': ''}]
+        m_groups_p.write_text(json.dumps(m_groups), encoding='utf-8')
+        self.assertEqual(self.run_tool('audit.py', '--handback', str(masked), '--json').returncode, 1)
+        m_groups['not_isolated'] = [{'name': 's2', 'reason': 's1 output is checked in run/; s2 covered only there'}]
+        m_groups_p.write_text(json.dumps(m_groups), encoding='utf-8')
+        res_ack = self.run_tool('audit.py', '--handback', str(masked), '--json')
+        self.assertEqual(res_ack.returncode, 0, res_ack.stdout)
+        notes = [(c['status'], c['detail']) for c in json.loads(res_ack.stdout)['checks'] if c['name'] == 'not_isolated']
+        self.assertEqual(notes, [('NOTE', 's1 (no earlier checkpoint); s2 (previous checkpoint is recorded through a view or ignore, not its real value)')])
+
         # isolated/ fed from a different old capture than the one it is audited with fails isolated.
         stale = self.root / 'hb_stale_source'
         shutil.copytree(work, stale)
