@@ -5197,12 +5197,9 @@ class CheckpointsTests(unittest.TestCase):
               let staged: any = null;
               let stagedErr: string | null = null;
               try {{
-                const p = parseOrder(row.order);
-                checkpoint("parse", p);
-                const disc = applyDiscount(p);
-                checkpoint("discount", disc);
-                staged = computeTotal(disc);
-                checkpoint("total", staged);
+                const p = checkpoint("parse", parseOrder(row.order));
+                const disc = checkpoint("discount", applyDiscount(p));
+                staged = checkpoint("total", computeTotal(disc));
               }} catch (err) {{
                 stagedErr = errorText(err);
                 checkpoint("parse", null, stagedErr);
@@ -5322,14 +5319,14 @@ class CheckpointsTests(unittest.TestCase):
             }
             func applyDiscount(_ d: [String: Any]) -> [String: Any] {
                 var out = d
-                let sub = d["sub"] as! Int
-                let vip = d["vip"] as! Bool
+                let sub = (d["sub"] as? Int) ?? 0
+                let vip = (d["vip"] as? Bool) ?? false
                 out["after_disc"] = vip ? (sub * 90) / 100 : sub
                 return out
             }
             func computeTotal(_ d: [String: Any]) -> [String: Any] {
-                let after = d["after_disc"] as! Int
-                let exempt = d["tax_exempt"] as! Bool
+                let after = (d["after_disc"] as? Int) ?? 0
+                let exempt = (d["tax_exempt"] as? Bool) ?? false
                 return ["total": exempt ? after : (after * 110) / 100]
             }
             func runOrder(_ o: [String: Any]) throws -> [String: Any] {
@@ -5354,12 +5351,9 @@ class CheckpointsTests(unittest.TestCase):
                         var stagedTotal: Int? = nil
                         var stagedErr: String? = nil
                         do {
-                            let p = try parseOrder(order)
-                            rec.checkpoint("parse", p)
-                            let disc = applyDiscount(p)
-                            rec.checkpoint("discount", disc)
-                            let tot = computeTotal(disc)
-                            rec.checkpoint("total", tot)
+                            let p = rec.checkpoint("parse", try parseOrder(order))
+                            let disc = rec.checkpoint("discount", applyDiscount(p))
+                            let tot = rec.checkpoint("total", computeTotal(disc))
                             stagedTotal = tot["total"] as? Int
                         } catch {
                             stagedErr = errorText(error)
@@ -5528,6 +5522,160 @@ class CheckpointsTests(unittest.TestCase):
         iso_chk = next(c for c in json.loads(stale_aud.stdout)['checks'] if c['name'] == 'isolated')
         self.assertEqual(iso_chk['status'], 'FAIL')
         self.assertIn('isolated_from_sha', iso_chk['detail'])
+
+    def test_verify_cmd_ts_old_side_catches_not_localized(self) -> None:
+        node = pinned_node()
+        inputs = self.write_jsonl('ts_loc_in.jsonl', [
+            {'id': 'i1', 'x': 10},
+            {'id': 'i2', 'x': 20},
+            {'id': 'i3', 'x': 30},
+        ])
+        contract_path = self.root / 'ts_loc.json'
+        contract_path.write_text(json.dumps({
+            'entry': 'ts.run',
+            'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'ts.s1', 'why': 'First stage'},
+                {'name': 's2', 'target': 'ts.s2', 'why': 'Second stage'},
+            ],
+        }), encoding='utf-8')
+
+        # Leaky harness: s2 updates shared state read by s1 on the next input.
+        # Forwarding checkpoint()'s return value lets live perturbation propagate into that state,
+        # so verify.py --cmd must report NOT LOCALIZED on s2 (first diff appears at s1 on i2).
+        leaky_ts = self.root / 'ts_leaky.ts'
+        leaky_ts.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            setOutput(oPath!);
+            let sharedBias = 0;
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              const raw1 = {{ v: row.x + sharedBias }};
+              const a = checkpoint("s1", raw1) ?? raw1;
+              const raw2 = {{ total: a.v * 2 }};
+              const b = checkpoint("s2", raw2) ?? raw2;
+              sharedBias = b.total;
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        v_bad = self.run_tool(
+            'verify.py', str(contract_path), str(inputs),
+            '--cmd', f'{node} {leaky_ts} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_bad.returncode, 1, v_bad.stdout + v_bad.stderr)
+        d_bad = json.loads(v_bad.stdout)
+        by_name = {c['name']: c for c in d_bad['checkpoints']}
+        self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED', d_bad)
+        self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
+        self.assertEqual(by_name['s2']['example_id'], 'i2')
+
+        # Clean harness (no shared state leak): verify.py --cmd reports OK on both stages.
+        clean_ts = self.root / 'ts_clean.ts'
+        clean_ts.write_text(
+            leaky_ts.read_text(encoding='utf-8').replace('sharedBias = b.total;', '// no cross-input state'),
+            encoding='utf-8',
+        )
+        v_ok = self.run_tool(
+            'verify.py', str(contract_path), str(inputs),
+            '--cmd', f'{node} {clean_ts} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        self.assertTrue(all(c['status'] == 'OK' for c in json.loads(v_ok.stdout)['checkpoints']))
+
+    def test_verify_cmd_swift_old_side_catches_not_localized(self) -> None:
+        build_dir = self._swift_test_cache_dir()
+        mod_cache = build_dir / 'module-cache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        record_swift = CHECKPOINTS / 'record.swift'
+
+        inputs = self.write_jsonl('swift_loc_in.jsonl', [
+            {'id': 'i1', 'x': 10},
+            {'id': 'i2', 'x': 20},
+            {'id': 'i3', 'x': 30},
+        ])
+        contract_path = self.root / 'swift_loc.json'
+        contract_path.write_text(json.dumps({
+            'entry': 'SwiftLoc.run',
+            'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 's1', 'why': 'First stage'},
+                {'name': 's2', 'target': 's2', 'why': 'Second stage'},
+            ],
+        }), encoding='utf-8')
+
+        def compile_swift(name: str, src_text: str) -> Path:
+            src_path = self.root / f'{name}.swift'
+            src_path.write_text(textwrap.dedent(src_text), encoding='utf-8')
+            key = hashlib.sha256(record_swift.read_bytes() + src_path.read_bytes()).hexdigest()[:16]
+            binary = build_dir / f'{name}-{key}'
+            if not binary.is_file():
+                comp = subprocess.run(
+                    ['swiftc', '-module-cache-path', str(mod_cache), str(record_swift), str(src_path), '-o', str(binary)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+            return binary
+
+        # Leaky harness: s2 updates sharedBias read by s1 on the next input.
+        # Forwarding rec.checkpoint()'s return value lets live perturbation propagate into sharedBias,
+        # so verify.py --cmd must report NOT LOCALIZED on s2 (first diff at s1 on i2).
+        leaky_src = '''
+            import Foundation
+            @main
+            struct SwiftLeaky {
+                static func main() throws {
+                    let args = CommandLine.arguments
+                    let rec = CheckpointRecorder.shared
+                    _ = try rec.setContract(args[1])
+                    _ = try rec.setInputs(args[2])
+                    try rec.setOutput(args[3])
+                    var sharedBias = 0
+                    let text = try String(contentsOfFile: args[2], encoding: .utf8)
+                    for line in text.split(separator: "\\n", omittingEmptySubsequences: true) {
+                        let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+                        let id = row["id"] as! String
+                        let x = row["x"] as! Int
+                        rec.begin(id)
+                        let a: [String: Int] = rec.checkpoint("s1", ["v": x + sharedBias])
+                        let b: [String: Int] = rec.checkpoint("s2", ["total": (a["v"] ?? 0) * 2])
+                        sharedBias = b["total"] ?? -1
+                        rec.confirmEntry(true)
+                        _ = try rec.end()
+                    }
+                    try rec.finish()
+                }
+            }
+        '''
+        leaky_bin = compile_swift('swift_leaky', leaky_src)
+        v_bad = self.run_tool(
+            'verify.py', str(contract_path), str(inputs),
+            '--cmd', f'{leaky_bin} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_bad.returncode, 1, v_bad.stdout + v_bad.stderr)
+        d_bad = json.loads(v_bad.stdout)
+        by_name = {c['name']: c for c in d_bad['checkpoints']}
+        self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED', d_bad)
+        self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
+        self.assertEqual(by_name['s2']['example_id'], 'i2')
+
+        # Clean harness (no cross-input shared state): verify.py --cmd reports OK on both stages.
+        clean_bin = compile_swift(
+            'swift_clean',
+            leaky_src.replace('sharedBias = b["total"] ?? -1', '// no cross-input state'),
+        )
+        v_ok = self.run_tool(
+            'verify.py', str(contract_path), str(inputs),
+            '--cmd', f'{clean_bin} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        self.assertTrue(all(c['status'] == 'OK' for c in json.loads(v_ok.stdout)['checkpoints']))
 
 
 if __name__ == '__main__':

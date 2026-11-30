@@ -102,16 +102,25 @@ To allow `verify.py` to test localization on any old-side language without langu
 - `<name>`: perturb every occurrence of checkpoint `<name>` in each input.
 - `<name>#<n>` (`n >= 1`): perturb only the `n`-th occurrence (1-based) of checkpoint `<name>` in each input.
 
-When a checkpoint matches (and `error` is `null`), apply a deterministic, type-aware perturbation to its serialized (post-`ignore`) value:
+`checkpoint(name, value)` returns the value so the harness forwards it to downstream stages (`const parsed = checkpoint("parse", parseRecord(x))`). When a checkpoint matches (and `error` is `null`), apply the deterministic, type-aware perturbation below:
 
-| Serialized JSON type | Perturbed value |
+| Type | Perturbed value |
 |---|---|
 | `null` | `"__perturbed__"` |
 | `boolean` | `!value` |
-| `number` | `value + 1` |
+| `number` (finite) | `value + 1` |
 | `string` | `value + "x"` |
 | `array` | drop the last element if non-empty; `["__perturbed__"]` if empty |
-| `object` | drop the last key in Unicode code-point order if non-empty; `{"__perturbed__":1}` if empty |
+| `object` / string-keyed dict | drop the last key in Unicode code-point order if non-empty; `{"__perturbed__":1}` if empty |
+
+### Live vs recorded-value perturbation
+
+- **Live perturbation** (preferred): for JSON-like values that can be perturbed in place without breaking the host language's type system (`boolean`, finite `number`, `string`, `array`, plain object / non-empty string-keyed dict), perturb the live value, record its serialized (post-`ignore`) form, and return the perturbed live value so downstream stages see it. If an `ignore` path swallows the live change (the post-`ignore` serialized value is unchanged), fall back to recorded-value perturbation.
+- **Recorded-value perturbation** (fallback): for values that cannot be perturbed live (class/struct instances, `null`, `Date`, `bytes`, `Set`/`Map`, non-finite floats, or empty statically-typed collections in Swift), apply the table above to the serialized (post-`ignore`) JSON value and return the original live value unchanged.
+
+What `OK` from `verify.py` means in each mode:
+- **Live perturbation** (harness forwards `checkpoint()`'s return value and the value is perturbed live, or Python `capture_py.py` plain `return` capture): `OK` proves the checkpoint is deterministic, visible, and **localized** (the planted change appeared first at this stage and downstream stages saw it without leaking back into an earlier stage).
+- **Recorded-value perturbation** (fallback above, Python `capture: "arg:..."`/`view`/`ignore`, or a harness that ignores `checkpoint()`'s return value): `OK` proves the checkpoint is **visible and deterministic only**, not that a change at that stage stays local downstream.
 
 ## 5. Sidecar metadata (`<out>.meta.json`)
 

@@ -404,30 +404,76 @@ export function perturbSerialized(value: unknown): unknown {
   return "__perturbed__";
 }
 
+function perturbLive(value: unknown): { ok: true; value: unknown } | { ok: false } {
+  const t = typeof value;
+  if (t === "boolean") return { ok: true, value: !(value as boolean) };
+  if (t === "number") {
+    const n = value as number;
+    if (!Number.isFinite(n)) return { ok: false };
+    return { ok: true, value: n + 1 };
+  }
+  if (t === "string") return { ok: true, value: `${value as string}x` };
+  if (Array.isArray(value)) {
+    return { ok: true, value: value.length ? value.slice(0, -1) : ["__perturbed__"] };
+  }
+  if (value !== null && t === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === null || proto === Object.prototype) {
+      const rec = value as Record<string, unknown>;
+      const keys = Object.keys(rec).sort(compareCodePoints);
+      if (!keys.length) return { ok: true, value: { __perturbed__: 1 } };
+      const dropKey = keys[keys.length - 1]!;
+      const out: Record<string, unknown> = {};
+      for (const k of keys) {
+        if (k !== dropKey) out[k] = rec[k];
+      }
+      return { ok: true, value: out };
+    }
+  }
+  return { ok: false };
+}
+
 export function begin(id: string): void {
   currentId = id;
   currentEvents = [];
   currentCallCounts = new Map();
 }
 
-export function checkpoint(name: string, value: unknown, error: string | null = null): void {
+export function checkpoint<T>(name: string, value: T, error: string | null = null): T {
   if (currentId === null) {
     throw new Error("checkpoint() called before begin(id)");
   }
   const occ = (currentCallCounts.get(name) ?? 0) + 1;
   currentCallCounts.set(name, occ);
-  let serialized = error ? null : applyIgnore(serialize(value, defaultMaxDepth), ignoreByName.get(name));
-  if (!error) {
-    const spec = activePerturbSpec();
-    if (spec && spec.name === name && (spec.occ === null || spec.occ === occ)) {
-      serialized = perturbSerialized(serialized);
+  if (error) {
+    currentEvents.push({ name, value: null, error });
+    return value;
+  }
+  const patterns = ignoreByName.get(name);
+  const cleanSerialized = applyIgnore(serialize(value, defaultMaxDepth), patterns);
+  let recorded = cleanSerialized;
+  let returned: T = value;
+  const spec = activePerturbSpec();
+  if (spec && spec.name === name && (spec.occ === null || spec.occ === occ)) {
+    const live = perturbLive(value);
+    if (live.ok) {
+      const liveSerialized = applyIgnore(serialize(live.value, defaultMaxDepth), patterns);
+      if (canonicalJson(liveSerialized) !== canonicalJson(cleanSerialized)) {
+        recorded = liveSerialized;
+        returned = live.value as T;
+      } else {
+        recorded = perturbSerialized(cleanSerialized);
+      }
+    } else {
+      recorded = perturbSerialized(cleanSerialized);
     }
   }
   currentEvents.push({
     name,
-    value: serialized,
-    error: error ?? null,
+    value: recorded,
+    error: null,
   });
+  return returned;
 }
 
 export function end(outputPath?: string): string {

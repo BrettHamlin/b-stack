@@ -380,6 +380,53 @@ public func applyIgnore(_ value: JSONValue, patterns: [String]) -> JSONValue {
     return out
 }
 
+private protocol _PerturbableArray {
+    func _dropLastElement() -> Any?
+}
+
+extension Array: _PerturbableArray {
+    func _dropLastElement() -> Any? {
+        isEmpty ? nil : Array(dropLast())
+    }
+}
+
+private protocol _PerturbableStringDict {
+    func _dropLastCodePointKey() -> Any?
+}
+
+extension Dictionary: _PerturbableStringDict where Key == String {
+    func _dropLastCodePointKey() -> Any? {
+        guard let lastKey = keys.sorted(by: compareCodePoints).last else { return nil }
+        var copy = self
+        copy.removeValue(forKey: lastKey)
+        return copy
+    }
+}
+
+private func perturbLive<T>(_ value: T) -> T? {
+    if let b = value as? Bool { return (!b) as? T }
+    if let i = value as? Int { return (i + 1) as? T }
+    if let i = value as? Int8 { return (i &+ 1) as? T }
+    if let i = value as? Int16 { return (i &+ 1) as? T }
+    if let i = value as? Int32 { return (i &+ 1) as? T }
+    if let i = value as? Int64 { return (i + 1) as? T }
+    if let u = value as? UInt { return (u + 1) as? T }
+    if let u = value as? UInt8 { return (u &+ 1) as? T }
+    if let u = value as? UInt16 { return (u &+ 1) as? T }
+    if let u = value as? UInt32 { return (u &+ 1) as? T }
+    if let u = value as? UInt64 { return (u + 1) as? T }
+    if let d = value as? Double, d.isFinite { return (d + 1.0) as? T }
+    if let f = value as? Float, f.isFinite { return (f + 1.0) as? T }
+    if let s = value as? String { return (s + "x") as? T }
+    if let arr = value as? _PerturbableArray, let next = arr._dropLastElement() as? T {
+        return next
+    }
+    if let dict = value as? _PerturbableStringDict, let next = dict._dropLastCodePointKey() as? T {
+        return next
+    }
+    return nil
+}
+
 public func perturbSerialized(_ value: JSONValue) -> JSONValue {
     switch value {
     case .null:
@@ -581,24 +628,52 @@ public final class CheckpointRecorder {
         return parsePerturbSpec(ProcessInfo.processInfo.environment["CHECKPOINTS_PERTURB"])
     }
 
-    public func checkpoint(_ name: String, _ value: Any?, error: String? = nil) {
+    private func _recordCheckpoint<T>(_ name: String, _ value: T, error: String?) -> T {
         precondition(currentId != nil, "checkpoint() called before begin(id)")
         let occ = (currentCallCounts[name] ?? 0) + 1
         currentCallCounts[name] = occ
 
-        var serialized: JSONValue
-        if error != nil {
-            serialized = .null
-        } else {
-            serialized = serializeCheckpointValue(value, maxDepth: maxDepth)
-            if let patterns = ignoreByName[name], !patterns.isEmpty {
-                serialized = applyIgnore(serialized, patterns: patterns)
-            }
-            if let spec = activePerturb(), spec.name == name, (spec.occ == nil || spec.occ == occ) {
-                serialized = perturbSerialized(serialized)
+        if let err = error {
+            currentEvents.append(CheckpointEvent(name: name, value: .null, error: err))
+            return value
+        }
+
+        let patterns = ignoreByName[name] ?? []
+        var cleanSerialized = serializeCheckpointValue(value, maxDepth: maxDepth)
+        if !patterns.isEmpty {
+            cleanSerialized = applyIgnore(cleanSerialized, patterns: patterns)
+        }
+        var recorded = cleanSerialized
+        var returned = value
+
+        if let spec = activePerturb(), spec.name == name, (spec.occ == nil || spec.occ == occ) {
+            if let live = perturbLive(value) {
+                var liveSerialized = serializeCheckpointValue(live, maxDepth: maxDepth)
+                if !patterns.isEmpty {
+                    liveSerialized = applyIgnore(liveSerialized, patterns: patterns)
+                }
+                if canonicalJSON(liveSerialized) != canonicalJSON(cleanSerialized) {
+                    recorded = liveSerialized
+                    returned = live
+                } else {
+                    recorded = perturbSerialized(cleanSerialized)
+                }
+            } else {
+                recorded = perturbSerialized(cleanSerialized)
             }
         }
-        currentEvents.append(CheckpointEvent(name: name, value: serialized, error: error))
+        currentEvents.append(CheckpointEvent(name: name, value: recorded, error: nil))
+        return returned
+    }
+
+    @discardableResult
+    public func checkpoint<T>(_ name: String, _ value: T, error: String? = nil) -> T {
+        return _recordCheckpoint(name, value, error: error)
+    }
+
+    @discardableResult
+    public func checkpoint(_ name: String, _ value: Any?, error: String? = nil) -> Any? {
+        return _recordCheckpoint(name, value, error: error)
     }
 
     private func numberCheckpoints(_ events: [CheckpointEvent]) -> [CheckpointEvent] {

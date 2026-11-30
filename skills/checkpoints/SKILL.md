@@ -81,7 +81,7 @@ Options: `--depth N` (default `1`), `--package PKG`, `--json`, `--write FILE`. R
 
 ### Any other old-side language
 
-Read the old pipeline, identify its stage boundaries, and write `run/checkpoints.json` by hand with a one-line `why` for each stage. Instrument the old harness with that language's recorder (`record.ts`, `record.swift`, or a custom recorder passing `conformance/check_conformance.py`). Step 2 verifies determinism and localization mechanically.
+Read the old pipeline, identify its stage boundaries, and write `run/checkpoints.json` by hand with a one-line `why` for each stage. Instrument the old harness with that language's recorder (`record.ts`, `record.swift`, or a custom recorder passing `conformance/check_conformance.py`) and forward `checkpoint()`'s return value into downstream stages so `verify.py --cmd` can apply live perturbations.
 
 ## 2. Verify the contract (`verify.py`)
 
@@ -94,7 +94,7 @@ python3 <this skill's folder>/verify.py run/checkpoints.json run/inputs.jsonl \
   --cmd 'node old_harness.ts {contract} {inputs} {out}'
 ```
 
-`verify.py` substitutes `{contract}`, `{inputs}`, `{out}` (and sets `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS`, `CHECKPOINTS_OUT`, and `CHECKPOINTS_PERTURB` in the environment). It runs the command twice to check determinism, then once per checkpoint with `CHECKPOINTS_PERTURB=<name>` to verify localization through the recorder's perturbation hook. The stamp records `cmd` and `cmd_cwd`, and `audit.py` reruns `verify.py --cmd` and checks that its clean capture matches `old.jsonl`.
+`verify.py` substitutes `{contract}`, `{inputs}`, `{out}` (and sets `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS`, `CHECKPOINTS_OUT`, and `CHECKPOINTS_PERTURB` in the environment). It runs the command twice to check determinism, then once per checkpoint with `CHECKPOINTS_PERTURB=<name>` through the recorder's perturbation hook. The stamp records `cmd` and `cmd_cwd`, and `audit.py` reruns `verify.py --cmd` and checks that its clean capture matches `old.jsonl`.
 
 ### Python old side (`--path`)
 
@@ -106,7 +106,11 @@ Runs the same three mechanical checks via Python monkeypatching (live perturbati
 
 1. **Non-empty `why`**: `MISSING WHY` if empty or missing.
 2. **Self-vs-self**: `NONDETERMINISTIC` (with the first differing field) if two runs differ.
-3. **Planted change**: `OK` (first diff is this checkpoint), `NOT LOCALIZED` (first diff appeared at another checkpoint), or `INVISIBLE` (no difference on any input — also catches a recorder that ignores `CHECKPOINTS_PERTURB`).
+3. **Planted change**: `OK` (first diff is this checkpoint), `NOT LOCALIZED` (first diff appeared at another checkpoint, e.g. a later stage leaked into an earlier stage through shared state on a later input), or `INVISIBLE` (no difference on any input — also catches a recorder that ignores `CHECKPOINTS_PERTURB`).
+
+What `OK` means depends on whether perturbation ran live or on the recorded value (see [FORMAT.md](FORMAT.md)):
+- **Live perturbation** (a harness that forwards `checkpoint()`'s return value on JSON-like types, or Python `capture_py.py` plain `return` capture): `OK` means the checkpoint is deterministic, visible, and **localized** (the change appeared first at this stage and downstream stages saw it).
+- **Recorded-value perturbation** (fallback for non-JSON-like values such as class/struct instances, `ignore`-masked live changes, Python `capture: "arg:..."`/`view`/`ignore`, or a harness that ignores `checkpoint()`'s return value): `OK` means the checkpoint is **visible and deterministic only**, not that a change at that stage stays local downstream.
 
 `verify.py` always writes `<contract>.verified.json` and exits `0` only if every checkpoint is `OK`.
 
@@ -134,17 +138,15 @@ setInputs(inputsPath);
 setOutput(outPath); // truncates file; writes <outPath>.meta.json
 for (const item of inputs) {
   begin(item.id);
-  const parsed = parseRecord(item.record);
-  checkpoint("parse", parsed);
-  const totals = computeTotals(parsed);
-  checkpoint("totals", totals);
+  const parsed = checkpoint("parse", parseRecord(item.record));
+  const totals = checkpoint("totals", computeTotals(parsed));
   confirmEntry(JSON.stringify(totals) === JSON.stringify(runPayroll(item.record)));
   end();
 }
 finish();
 ```
 
-Call `confirmEntry(matches)` once per input (`audit.py` fails if `checked !== records` or any input disagrees). On error, call `checkpoint(stage, null, errorText(err))` and stop that input. `setContract` loads `serialize.max_depth` and `ignore` paths automatically; `checkpoint()` applies `CHECKPOINTS_PERTURB` automatically.
+Call `confirmEntry(matches)` once per input (`audit.py` fails if `checked !== records` or any input disagrees). On error, call `checkpoint(stage, null, errorText(err))` and stop that input. `setContract` loads `serialize.max_depth` and `ignore` paths automatically; `checkpoint()` applies `CHECKPOINTS_PERTURB` live for JSON-like values (returning the perturbed value to forward downstream) and falls back to recorded-value perturbation for other types.
 
 ### Swift (`record.swift`)
 
@@ -157,10 +159,8 @@ _ = try rec.setInputs(inputsPath)
 try rec.setOutput(outPath)
 for item in inputs {
     rec.begin(item.id)
-    let parsed = try parseRecord(item.record)
-    rec.checkpoint("parse", parsed)
-    let totals = computeTotals(parsed)
-    rec.checkpoint("totals", totals)
+    let parsed = rec.checkpoint("parse", try parseRecord(item.record))
+    let totals = rec.checkpoint("totals", computeTotals(parsed))
     rec.confirmEntry(totals == (try runPayroll(item.record)))
     _ = try rec.end()
 }
