@@ -38,6 +38,13 @@ SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 
 VALID_BUG_POOL = ('threshold', 'safe_int', 'unicode_ws', 'non_bmp', 'signed_tie')
 MALFORMED_BUG_POOL = ('missing_key', 'wrong_type', 'nan_rate')
+BUG_GROUP_PREFIX = {
+    'unicode_ws': 'parse | code | ',
+    'threshold': 'price_step | bulk | ',
+    'safe_int': 'price_step | total | ',
+    'signed_tie': 'discount_step | rounded_rate | ',
+    'non_bmp': 'format_step | - | ',
+}
 
 
 def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -287,15 +294,27 @@ def run_selftest(seed: int) -> list[str]:
         samples_path.write_text('\n'.join(json.dumps(s) for s in samples) + '\n', encoding='utf-8')
 
         # 1. Valid tier run
-        v_inputs, v_sweep, _v_fp, v_meta = _run_chain(
+        v_inputs, v_sweep, v_fp, v_meta = _run_chain(
             tdp / 'valid', contract_path, samples_path, old_dir, new_dir, 'valid', seed,
         )
         v_found = _detect_found_bugs(v_inputs, v_sweep)
+        v_keys = [g['key'] for g in v_fp.get('groups', [])]
         for bug in valid_bugs:
             if bug not in v_found:
                 errors.append(f'seed {seed}: valid tier missed planted bug {bug!r} (found={sorted(v_found)})')
+            prefix = BUG_GROUP_PREFIX[bug]
+            if not any(k.startswith(prefix) for k in v_keys):
+                errors.append(
+                    f'seed {seed}: valid tier fingerprint missing group {prefix!r} for {bug!r} (keys={v_keys})'
+                )
         if mal_bug in v_found:
             errors.append(f'seed {seed}: valid tier leaked malformed bug {mal_bug!r}')
+        # Valid tier must have no fingerprint group from the malformed parse bugs.
+        for k in v_keys:
+            if k.startswith('parse | __error__ | ') or k.startswith('parse | - | error | '):
+                errors.append(f'seed {seed}: valid tier leaked malformed fingerprint group {k!r}')
+            if 'unicode_ws' not in valid_bugs and k.startswith('parse | '):
+                errors.append(f'seed {seed}: valid tier had unexpected parse group {k!r}')
         # Verify valid tier inputs stayed strictly type-preserving.
         for rec in v_inputs:
             req = rec['req']
@@ -311,12 +330,15 @@ def run_selftest(seed: int) -> list[str]:
             errors.append(f'seed {seed}: valid tier missing automatic br: tags')
 
         # 2. Malformed tier run
-        m_inputs, m_sweep, _m_fp, m_meta = _run_chain(
+        m_inputs, m_sweep, m_fp, m_meta = _run_chain(
             tdp / 'malformed', contract_path, samples_path, old_dir, new_dir, 'malformed', seed,
         )
         m_found = _detect_found_bugs(m_inputs, m_sweep)
+        m_keys = [g['key'] for g in m_fp.get('groups', [])]
         if mal_bug not in m_found:
             errors.append(f'seed {seed}: malformed tier missed planted bug {mal_bug!r} (found={sorted(m_found)})')
+        if not any(k.startswith('parse | __error__ | ') or k.startswith('parse | - | error | ') for k in m_keys):
+            errors.append(f'seed {seed}: malformed tier fingerprint missing parse error group (keys={m_keys})')
         if m_meta.get('tier') != 'malformed':
             errors.append(f'seed {seed}: unexpected malformed sidecar tier {m_meta.get("tier")!r}')
 

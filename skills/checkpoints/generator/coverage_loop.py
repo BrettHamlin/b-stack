@@ -21,13 +21,8 @@ import tempfile
 import time
 from typing import Any, Callable
 
-_CHECKPOINTS_DIR = Path(__file__).resolve().parents[1]
-if str(_CHECKPOINTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_CHECKPOINTS_DIR))
-
-from common import resolve_dotted  # noqa: E402
-
-from .mutate import mutate_random  # noqa: E402
+from ..common import resolve_dotted
+from .mutate import mutate_random
 
 
 @dataclass

@@ -5233,6 +5233,7 @@ class TestCheckpointGenerator(unittest.TestCase):
             self.assertTrue(any('\u2028' in r['req']['code'] for r in rows))
 
     def test_valid_and_malformed_tier_contents(self) -> None:
+        import math as _math
         from checkpoints.generator.mutate import generate_edge_mutations
         from checkpoints.generator.shape import infer_shape
         base = {'region': 'CA', 'items': [{'sku': 'SKU1', 'qty': 5, 'unit_cents': 100}]}
@@ -5252,20 +5253,48 @@ class TestCheckpointGenerator(unittest.TestCase):
                 self.assertIsInstance(it['qty'], int, f'valid tier non-int qty: {lbl}')
                 self.assertNotIsInstance(it['qty'], bool, f'valid tier bool qty: {lbl}')
 
-        mal_labels = {lbl for _, lbl in mal_muts}
-        self.assertTrue(any('wrong_' in l for l in mal_labels))
-        self.assertTrue(any('missing_key' in l for l in mal_labels))
-        self.assertTrue(any('extra_key' in l for l in mal_labels))
-        self.assertTrue(any(':nan' in l for l in mal_labels))
-        self.assertTrue(any(not isinstance(v, dict) for v, _ in mal_muts))
+        mal_vals = [v for v, _ in mal_muts]
+        # Verify actual payload values for every malformed category, not just labels.
+        self.assertTrue(any(not isinstance(v, dict) for v in mal_vals), 'missing non-dict root value')
+        dicts = [v for v in mal_vals if isinstance(v, dict)]
+        self.assertTrue(any(d == {} for d in dicts), 'missing empty dict value')
+        self.assertTrue(
+            any(d and (('region' not in d) != ('items' not in d)) for d in dicts),
+            'missing single-key deletion (absent required key)',
+        )
+        self.assertTrue(any('__extra__' in d or '__proto__' in d for d in dicts), 'missing extra key')
+        self.assertTrue(
+            any('region' in d and not isinstance(d['region'], str) for d in dicts),
+            'missing wrong-type region value',
+        )
+        self.assertTrue(
+            any('items' in d and not isinstance(d['items'], list) for d in dicts),
+            'missing wrong-type items value',
+        )
+        item_qtys = [
+            it['qty'] for d in dicts if isinstance(d.get('items'), list)
+            for it in d['items'] if isinstance(it, dict) and 'qty' in it
+        ]
+        self.assertTrue(
+            any(isinstance(q, str) or isinstance(q, bool) or q is None for q in item_qtys),
+            'missing wrong-type qty value',
+        )
+        self.assertTrue(
+            any(isinstance(q, float) and _math.isnan(q) for q in item_qtys),
+            'missing NaN qty value',
+        )
+        self.assertTrue(
+            any(isinstance(q, float) and _math.isinf(q) for q in item_qtys),
+            'missing Infinity qty value',
+        )
 
     def test_python_tracer_coverage_loop_and_automatic_tags(self) -> None:
         import importlib
         from checkpoints.generator.coverage_loop import OldTracer, grow_corpus
-        from checkpoints.generator.generate import generate_inputs
         from checkpoints.generator.shape import infer_shape
         with tempfile.TemporaryDirectory() as td:
-            (Path(td) / 'toy_gen_mod.py').write_text(
+            tdp = Path(td)
+            (tdp / 'toy_gen_mod.py').write_text(
                 'def run(req):\n'
                 '    bonus = 10 if req["mode"] == "VIP" else 0\n'
                 '    n = req["n"]\n'
@@ -5290,22 +5319,44 @@ class TestCheckpointGenerator(unittest.TestCase):
                     tracer, seeds, shape, _random.Random(42), max_evals=400, max_stale=150, tier='valid',
                 )
                 self.assertEqual(stats.coverage['branches_hit'], stats.coverage['branches_total'])
-                all_tags = {t for e in corpus for t in e.trace.tags}
-                self.assertTrue(any(t.startswith('br:run:L') for t in all_tags))
-                self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in all_tags))
 
-                contract = {
+                contract_path = tdp / 'checkpoints.json'
+                contract_path.write_text(json.dumps({
                     'entry': 'toy_gen_mod.run',
                     'input': 'req',
                     'checkpoints': [{'name': 'run', 'target': 'toy_gen_mod.run'}],
-                }
-                records, gen_stats = generate_inputs(contract, seeds, count=60, seed=5, tier='valid', max_cov_evals=300)
-                self.assertEqual(len(records), 60)
-                self.assertEqual(gen_stats['coverage_mode'], 'python_trace')
-                self.assertEqual(
-                    gen_stats['final_coverage']['branches_hit'],
-                    gen_stats['final_coverage']['branches_total'],
+                }), encoding='utf-8')
+                samples_path = tdp / 'samples.jsonl'
+                samples_path.write_text(json.dumps({'id': 's0', 'req': seeds[0]}) + '\n', encoding='utf-8')
+                out_path = tdp / 'inputs.jsonl'
+                proc = subprocess.run(
+                    [sys.executable, str(self.gen_cli), str(contract_path),
+                     '--samples', str(samples_path), '--path', td,
+                     '--tier', 'valid', '-n', '60', '--seed', '5',
+                     '--max-cov-evals', '300', '-o', str(out_path)],
+                    capture_output=True, text=True,
                 )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                sidecar = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
+                self.assertEqual(sidecar['coverage_mode'], 'python_trace')
+                self.assertEqual(
+                    sidecar['final_coverage']['branches_hit'],
+                    sidecar['final_coverage']['branches_total'],
+                )
+                # Assert br: and err: tags appear on the emitted JSONL rows and match each row's input.
+                rows = [json.loads(l) for l in out_path.read_text(encoding='utf-8').split('\n') if l.strip()]
+                self.assertEqual(len(rows), 60)
+                emitted_tags = {t for r in rows for t in r.get('tags', [])}
+                self.assertTrue(any(t.startswith('br:run:L') for t in emitted_tags))
+                self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in emitted_tags))
+                for r in rows:
+                    n = r['req']['n']
+                    tags = r['tags']
+                    self.assertTrue(any(t.startswith('br:run:L') for t in tags), r)
+                    if n <= 0:
+                        self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in tags), r)
+                    else:
+                        self.assertFalse(any(t.startswith('err:') for t in tags), r)
             finally:
                 sys.path.remove(td)
                 sys.modules.pop('toy_gen_mod', None)
@@ -5348,18 +5399,26 @@ class TestCheckpointGenerator(unittest.TestCase):
             rows = [json.loads(l) for l in out_cov.read_text(encoding='utf-8').split('\n') if l.strip()]
             self.assertTrue(any('br:n_big' in r['tags'] for r in rows))
             self.assertTrue(any('br:n_neg' in r['tags'] for r in rows))
+            # Verify each emitted row's tags match the exact branches reported for that row's input.
+            for r in rows:
+                n = r['req']['n']
+                expected_branch = 'br:n_neg' if n <= 0 else ('br:n_big' if n >= 10 else 'br:n_mid')
+                self.assertEqual(r['tags'], sorted(['br:root', expected_branch]), r)
 
+            # Automatic fallback after a failed Python import (without --no-coverage or --coverage-cmd).
             out_fb = tdp / 'fallback.jsonl'
             proc_fb = subprocess.run(
                 [sys.executable, str(self.gen_cli), str(contract_path),
                  '--samples', str(samples_path), '--tier', 'valid',
-                 '--no-coverage', '-n', '30', '-o', str(out_fb)],
+                 '-n', '30', '-o', str(out_fb)],
                 capture_output=True, text=True,
             )
             self.assertEqual(proc_fb.returncode, 0, proc_fb.stdout + proc_fb.stderr)
-            self.assertIn('no coverage', (proc_fb.stdout + proc_fb.stderr).lower())
+            self.assertIn('no coverage', proc_fb.stderr.lower())
+            self.assertIn('nonexistent.entry', proc_fb.stderr)
             fb_meta = json.loads(Path(f'{out_fb}.meta.json').read_text(encoding='utf-8'))
             self.assertEqual(fb_meta['coverage_mode'], 'none')
+            self.assertIn('nonexistent.entry', fb_meta.get('coverage_fallback_reason', ''))
 
     def test_shrink_subcommand_keeps_real_join_and_fingerprint_key(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -5368,18 +5427,23 @@ class TestCheckpointGenerator(unittest.TestCase):
             new_dir = tdp / 'new_src'
             old_dir.mkdir()
             new_dir.mkdir()
+            # Two distinct bugs: empty items produces a different key on `empty_flag`, while qty==10
+            # produces `step | bonus | changed | -1`. A shrinker that accepts any divergence would
+            # shrink to `{"items": []}` (different key) instead of `{"items": [{"qty": 10}]}`.
             (old_dir / 'pkg.py').write_text(
                 'def step(req):\n'
-                '    has_bulk = any(it["qty"] >= 10 for it in req["items"])\n'
-                '    return {"bonus": 1 if has_bulk else 0}\n'
+                '    items = req["items"]\n'
+                '    has_bulk = any(it["qty"] >= 10 for it in items)\n'
+                '    return {"bonus": 1 if has_bulk else 0, "empty_flag": 1 if not items else 0}\n'
                 'def run(req):\n'
                 '    return step(req)\n',
                 encoding='utf-8',
             )
             (new_dir / 'pkg.py').write_text(
                 'def step(req):\n'
-                '    has_bulk = any(it["qty"] > 10 for it in req["items"])\n'
-                '    return {"bonus": 1 if has_bulk else 0}\n'
+                '    items = req["items"]\n'
+                '    has_bulk = any(it["qty"] > 10 for it in items)\n'
+                '    return {"bonus": 1 if has_bulk else 0, "empty_flag": 0}\n'
                 'def run(req):\n'
                 '    return step(req)\n',
                 encoding='utf-8',
@@ -5388,8 +5452,27 @@ class TestCheckpointGenerator(unittest.TestCase):
             contract.write_text(json.dumps({
                 'entry': 'pkg.run',
                 'input': 'req',
-                'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'bulk bonus'}],
+                'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'bulk bonus and empty check'}],
             }), encoding='utf-8')
+            cap_py = self.cp_dir / 'capture_py.py'
+            new_cmd = (
+                f'{sys.executable} {cap_py} {contract} {{inputs}} '
+                f'--path {new_dir} --unverified --no-coverage -o {{out}}'
+            )
+
+            # Confirm the smaller candidate `{"items": []}` really produces a different non-None key.
+            alt_row = json.dumps({'id': 'alt', 'req': {'items': []}})
+            proc_alt = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', alt_row, '--contract', str(contract),
+                 '--path', str(old_dir), '--new-cmd', new_cmd,
+                 '--max-evals', '20', '--json'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_alt.returncode, 0, proc_alt.stdout + proc_alt.stderr)
+            alt_key = json.loads(proc_alt.stdout)['key']
+            self.assertEqual(alt_key, 'step | empty_flag | changed | -1')
+
             failing_row = json.dumps({
                 'id': 'f0',
                 'req': {
@@ -5397,11 +5480,6 @@ class TestCheckpointGenerator(unittest.TestCase):
                     'items': [{'qty': 3}, {'qty': 10}, {'qty': 5}, {'qty': 0}],
                 },
             })
-            cap_py = self.cp_dir / 'capture_py.py'
-            new_cmd = (
-                f'{sys.executable} {cap_py} {contract} {{inputs}} '
-                f'--path {new_dir} --unverified --no-coverage -o {{out}}'
-            )
             proc = subprocess.run(
                 [sys.executable, str(self.gen_cli), 'shrink',
                  '--input', failing_row,
@@ -5414,7 +5492,29 @@ class TestCheckpointGenerator(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             res = json.loads(proc.stdout)
             self.assertEqual(res['key'], 'step | bonus | changed | -1')
+            self.assertNotEqual(res['minimized'], {'items': []})
             self.assertEqual(res['minimized'], {'items': [{'qty': 10}]})
+
+    def test_generate_cli_direct_invocation_and_package_import(self) -> None:
+        # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.
+        env_clean = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+        proc_cli = subprocess.run(
+            [sys.executable, str(self.gen_cli), '--help'],
+            capture_output=True, text=True, env=env_clean,
+        )
+        self.assertEqual(proc_cli.returncode, 0, proc_cli.stdout + proc_cli.stderr)
+        self.assertIn('--tier', proc_cli.stdout)
+
+        env_pkg = dict(env_clean, PYTHONPATH=str(self.skills_dir))
+        proc_imp = subprocess.run(
+            [sys.executable, '-c',
+             'import checkpoints.generator.generate as g; '
+             'import checkpoints.generator.coverage_loop as c; '
+             'print(g.generate_inputs.__name__, c.OldTracer.__name__)'],
+            capture_output=True, text=True, env=env_pkg,
+        )
+        self.assertEqual(proc_imp.returncode, 0, proc_imp.stdout + proc_imp.stderr)
+        self.assertIn('generate_inputs OldTracer', proc_imp.stdout)
 
     def test_generator_selftest_passes_on_seeds(self) -> None:
         for seed in ('1', '2', '3'):

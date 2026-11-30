@@ -27,29 +27,15 @@ import tempfile
 import time
 from typing import Any, Callable
 
-_THIS_DIR = Path(__file__).resolve().parent
-_CHECKPOINTS_DIR = _THIS_DIR.parent
-_SKILLS_DIR = _CHECKPOINTS_DIR.parent
-_FINGERPRINT_DIR = _SKILLS_DIR / 'fingerprint'
-for _p in (str(_CHECKPOINTS_DIR), str(_SKILLS_DIR), str(_FINGERPRINT_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-from capture_py import capture_records  # noqa: E402
-from common import CheckpointsError, add_sys_paths, load_contract, load_jsonl, meta_path, sha256_file  # noqa: E402
-from fingerprint import fingerprint_record  # noqa: E402
-from join import join_captures  # noqa: E402
-
-from checkpoints.generator.coverage_loop import (  # noqa: E402
-    CommandCoverageAdapter,
-    CorpusEntry,
-    OldTracer,
-    TraceResult,
-    grow_corpus,
-)
-from checkpoints.generator.mutate import generate_edge_mutations, mutate_random  # noqa: E402
-from checkpoints.generator.shape import generate_valid, infer_shape, load_hints  # noqa: E402
-from checkpoints.generator.shrink import shrink_input  # noqa: E402
+def _ensure_import_paths() -> None:
+    """Ensure skills/, skills/checkpoints/, and skills/fingerprint/ are importable when run directly."""
+    checkpoints_dir = Path(__file__).resolve().parent.parent
+    skills_dir = checkpoints_dir.parent
+    fingerprint_dir = skills_dir / 'fingerprint'
+    for p in (str(checkpoints_dir), str(skills_dir), str(fingerprint_dir)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
 
 
 def _jsonl_dumps(obj: Any) -> str:
@@ -66,13 +52,16 @@ def _dedupe_key(value: Any) -> str:
 
 
 def _select_clean_bases(
-    corpus: list[CorpusEntry],
+    corpus: list[Any],
     shape: dict[str, Any],
     rng: random.Random,
     *,
     max_bases: int = 8,
 ) -> list[Any]:
     """Select diverse, non-erroring base inputs for systematic edge mutation."""
+    _ensure_import_paths()
+    from checkpoints.generator.shape import generate_valid
+
     clean = [e for e in corpus if e.trace.error is None]
     selected: list[Any] = []
     seen_profiles: set[frozenset[str]] = set()
@@ -126,6 +115,17 @@ def generate_inputs(
     """Run the shared generator and return (jsonl_records, stats_dict)."""
     if tier not in ('valid', 'malformed', 'all'):
         raise ValueError(f'unknown tier {tier!r}; expected valid, malformed, or all')
+
+    _ensure_import_paths()
+    from checkpoints.generator.coverage_loop import (
+        CommandCoverageAdapter,
+        CorpusEntry,
+        OldTracer,
+        TraceResult,
+        grow_corpus,
+    )
+    from checkpoints.generator.mutate import generate_edge_mutations, mutate_random
+    from checkpoints.generator.shape import generate_valid, infer_shape
 
     t_total = time.monotonic()
     rng = random.Random(seed)
@@ -317,6 +317,9 @@ def generate_inputs(
 
 def _load_single_input_row(input_arg: str, input_field: str, rec_id: str | None) -> tuple[str, Any]:
     """Load a failing input from an inline JSON object string or a JSONL file path."""
+    _ensure_import_paths()
+    from common import load_jsonl
+
     text = input_arg.strip()
     if text.startswith('{'):
         row = json.loads(text)
@@ -338,6 +341,9 @@ def _load_single_input_row(input_arg: str, input_field: str, rec_id: str | None)
 
 def _make_cmd_capturer(cmd_template: str, contract_path: str, input_field: str) -> Callable[[Any], dict[str, Any]]:
     """Build a single-input capturer calling a shell command template with {contract}, {inputs}, {out}."""
+    _ensure_import_paths()
+    from common import load_jsonl
+
     def capture_one(cand: Any) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as td:
             in_path = Path(td) / 'in.jsonl'
@@ -415,6 +421,13 @@ def _main_shrink(argv: list[str]) -> int:
     if not args.new_cmd and not args.new_worker:
         print('generate.py shrink: pass --new-cmd or --new-worker', file=sys.stderr)
         return 2
+
+    _ensure_import_paths()
+    from capture_py import capture_records
+    from common import add_sys_paths, load_contract
+    from fingerprint import fingerprint_record
+    from join import join_captures
+    from checkpoints.generator.shrink import shrink_input
 
     add_sys_paths(args.path)
     contract = load_contract(args.contract)
@@ -502,6 +515,10 @@ def _main_generate(argv: list[str]) -> int:
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
     parser.add_argument('--stats', metavar='FILE', help='Optional JSON file to write generation stats')
     args = parser.parse_args(argv)
+
+    _ensure_import_paths()
+    from common import CheckpointsError, add_sys_paths, load_contract, load_jsonl, meta_path, sha256_file
+    from checkpoints.generator.shape import load_hints
 
     try:
         add_sys_paths(args.path)
