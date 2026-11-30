@@ -4084,11 +4084,20 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(audit_statuses()['new_capture'], 'FAIL')
         new_meta_p.write_text(json.dumps({**nm, 'entry_check': {'checked': nm['records'], 'disagreements': ['f1']}}), encoding='utf-8')
         self.assertEqual(audit_statuses()['new_capture'], 'FAIL')
-        # Isolated-stage sweep without entry_check -> PASS
+        # An isolated-stage sweep has no entry_check of its own: it fails alone, passes only with --main
+        # pointing at a normal sweep of the same inputs that passes in full, and fails if that one is
+        # isolated too (so marking the main sweep isolated can't skip the entry check).
+        new_meta_p.write_text(orig_new_meta, encoding='utf-8')
+        main_dir = self.root / 'main_run'
+        shutil.copytree(run_dir, main_dir)
         iso_meta = {k: v for k, v in nm.items() if k != 'entry_check'}
         iso_meta['isolated'] = True
         new_meta_p.write_text(json.dumps(iso_meta), encoding='utf-8')
-        self.assertEqual(self.run_tool('audit.py', str(run_dir), '--json').returncode, 0)
+        self.assertEqual(audit_statuses()['isolated'], 'FAIL')
+        with_main = self.run_tool('audit.py', str(run_dir), '--main', str(main_dir), '--json')
+        self.assertEqual(with_main.returncode, 0, with_main.stdout)
+        Path(f'{main_dir / "new.jsonl"}.meta.json').write_text(json.dumps(iso_meta), encoding='utf-8')
+        self.assertEqual(self.run_tool('audit.py', str(run_dir), '--main', str(main_dir), '--json').returncode, 1)
         new_meta_p.write_text(orig_new_meta, encoding='utf-8')
 
         # 7g. Edit contract after verify -> verify_stamp fails

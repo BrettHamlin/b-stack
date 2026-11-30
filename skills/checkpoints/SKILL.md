@@ -176,7 +176,7 @@ for (const row of oldRows) {
 finish();
 ```
 
-Reuse the verified `checkpoints.json` and `old.jsonl` from the normal sweep (no need to re-verify when the contract and inputs are unchanged; pass `--contract ../run/checkpoints.json --old ../run/old.jsonl` to `audit.py` or copy them into the isolated folder). `audit.py` accepts `isolated: true` without `entry_check`. Report both sweeps' groups, and list any stage that cannot accept old-side input (different types) as not isolated.
+Reuse the verified `checkpoints.json` and `old.jsonl` from the normal sweep (no need to re-verify when the contract and inputs are unchanged; pass `--contract ../run/checkpoints.json --old ../run/old.jsonl` to `audit.py` or copy them into the isolated folder). An isolated sweep has no entry check of its own, because its stages get the old side's input, so audit it with `--main DIR` pointing at the normal sweep's run folder: `audit.py isolated --main run`. It passes only when that normal sweep passes in full, entry check included, on the same contract and inputs. Report both sweeps' groups, and list any stage that cannot accept old-side input (different types) as not isolated.
 
 ### Directed input-handling probes
 

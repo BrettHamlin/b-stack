@@ -98,8 +98,10 @@ def audit_run(
     joined_path: Path,
     fingerprint_path: Path,
     groups_path: Path,
+    main_paths: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
+    saw_isolated = False
 
     def add(name: str, status: str, detail: str) -> None:
         checks.append({'name': name, 'status': status, 'detail': detail})
@@ -160,6 +162,7 @@ def audit_run(
             continue
         assert m_data is not None
         is_isolated = side == 'new' and m_data.get('isolated') is True
+        saw_isolated = saw_isolated or is_isolated
         entry_err = None if is_isolated else _check_entry_check(m_data, side)
         cov_err, cov_note = _check_coverage(m_data) if side == 'old' else (None, '')
         if m_data.get('unverified') is True:
@@ -179,6 +182,25 @@ def audit_run(
                 'PASS',
                 f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}{cov_note}{iso_note}',
             )
+
+    # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
+    # only passes next to a normal sweep that does: --main points at that run, which must pass in full,
+    # without being isolated itself, on the same contract and inputs.
+    if saw_isolated:
+        if main_paths is None:
+            add('isolated', 'FAIL', 'isolated-stage sweep: pass --main DIR, the normal sweep of the same inputs, so its entry check is audited')
+        else:
+            main_result = audit_run(**main_paths)
+            main_new, _ = _read_json(meta_path(main_paths['new_path']))
+            new_meta = cap_metas.get('new') or {}
+            if not main_result['ok']:
+                add('isolated', 'FAIL', f'--main run fails its own audit ({main_paths["new_path"].parent})')
+            elif not main_new or main_new.get('isolated') is True:
+                add('isolated', 'FAIL', '--main run is itself an isolated sweep')
+            elif main_new.get('contract_sha') != new_meta.get('contract_sha') or main_new.get('inputs_sha') != new_meta.get('inputs_sha'):
+                add('isolated', 'FAIL', '--main run used a different contract or inputs')
+            else:
+                add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
 
     # 5. Capture inputs must match each other AND the verify stamp's inputs_sha
     old_in = cap_metas['old'].get('inputs_sha') if cap_metas['old'] else None
@@ -378,6 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--joined', help='Path to joined sweep JSONL')
     parser.add_argument('--fingerprint', help='Path to fingerprint --json output')
     parser.add_argument('--groups', help='Path to groups.json')
+    parser.add_argument('--main', metavar='DIR', help='For an isolated-stage sweep: the normal sweep run dir of the same inputs')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Emit JSON instead of lines')
     args = parser.parse_args(argv)
 
@@ -412,6 +435,15 @@ def main(argv: list[str] | None = None) -> int:
         joined_path=joined_p,
         fingerprint_path=fp_p,
         groups_path=groups_p,
+        main_paths=None if not args.main else {
+            'contract_path': Path(args.main) / 'checkpoints.json',
+            'stamp_path': verify_stamp_path(Path(args.main) / 'checkpoints.json'),
+            'old_path': Path(args.main) / 'old.jsonl',
+            'new_path': Path(args.main) / 'new.jsonl',
+            'joined_path': Path(args.main) / 'sweep.jsonl',
+            'fingerprint_path': Path(args.main) / 'fingerprint.json',
+            'groups_path': Path(args.main) / 'groups.json',
+        },
     )
 
     if args.as_json:
