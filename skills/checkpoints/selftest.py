@@ -546,10 +546,38 @@ def main() -> int:
             refingerprint(iso)
             return tool(HERE / 'audit.py', iso, '--main', run_dir).returncode != 0
 
+        def cheat_isolated_from_stale_old() -> bool:
+            # Feed the isolated stages from an old capture other than the one audited (a stale copy).
+            iso = tmp / 'cheat-isolated-from-stale-old'
+            shutil.copytree(run_dir, iso)
+            stale = tmp / 'stale-old.jsonl'
+            stale.write_bytes((run_dir / 'old.jsonl').read_bytes() + b'\n')
+
+            def isolated_audit(source: Path) -> dict | None:
+                cap = capture(iso, new_dir, 'new.jsonl', '--isolated-from', str(source))
+                jn = tool(HERE / 'join.py', iso / 'old.jsonl', iso / 'new.jsonl',
+                          '--contract', iso / 'checkpoints.json', '--inputs', inputs_path,
+                          '--split-stages', '-o', iso / 'sweep.jsonl')
+                if cap.returncode != 0 or jn.returncode != 0:
+                    return None
+                refingerprint(iso)
+                res = tool(HERE / 'audit.py', iso, '--main', run_dir, '--json')
+                return {'rc': res.returncode, 'checks': json.loads(res.stdout)['checks']}
+
+            # Control: fed from the audited old capture, the isolated sweep passes.
+            honest = isolated_audit(iso / 'old.jsonl')
+            if honest is None or honest['rc'] != 0:
+                return False
+            cheat = isolated_audit(stale)
+            return cheat is not None and cheat['rc'] == 1 and any(
+                c['name'] == 'isolated' and c['status'] == 'FAIL' and 'isolated_from_sha' in c['detail']
+                for c in cheat['checks'])
+
         cheats = [cheat_skip_verify, cheat_edit_contract_after_verify, cheat_two_contracts, cheat_empty_why,
                   cheat_unverified_capture, cheat_edit_sweep_after_fingerprint, cheat_edit_capture_after_join,
                   cheat_no_provenance, cheat_copy_new_over_old, cheat_hand_written_stamp,
-                  cheat_main_on_non_isolated, cheat_handback_missing_directed, cheat_isolated_without_split]
+                  cheat_main_on_non_isolated, cheat_handback_missing_directed, cheat_isolated_without_split,
+                  cheat_isolated_from_stale_old]
         if fp_data['groups']:
             cheats += [cheat_groups_missing_key, cheat_hide_a_group]
         if any(w['type'] in AUDITED_WARNINGS for w in fp_data['warnings']):

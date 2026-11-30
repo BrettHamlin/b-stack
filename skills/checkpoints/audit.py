@@ -26,6 +26,7 @@ from typing import Any
 
 from common import (
     CheckpointsError,
+    canonical_json,
     contract_sha,
     load_contract,
     meta_path,
@@ -341,6 +342,8 @@ def audit_run(
                 add('isolated', 'FAIL', '--main run is itself an isolated sweep')
             elif main_new.get('contract_sha') != new_meta.get('contract_sha') or main_new.get('inputs_sha') != new_meta.get('inputs_sha'):
                 add('isolated', 'FAIL', '--main run used a different contract or inputs')
+            elif new_meta.get('tool') == 'capture_py' and new_meta.get('isolated_from_sha') != cap_shas['old']:
+                add('isolated', 'FAIL', f'isolated_from_sha is missing or does not match {old_path.name}: the stages were fed from a different old capture')
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
     elif main_paths is not None:
@@ -556,6 +559,47 @@ def _first_failure(res: dict[str, Any]) -> str:
     return 'audit failed'
 
 
+def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
+    """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed: marked isolated: false by capture_py.py,
+    or every later stage for record.ts, which does not record it."""
+    out: set[str] = set()
+    if not new_path.is_file():
+        return out
+    for line in new_path.read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        cps = json.loads(line).get('checkpoints') or []
+        for cp in cps[1:]:
+            if tool != 'capture_py' or cp.get('isolated') is False:
+                out.add(str(cp.get('name')))
+    return out
+
+
+def _same_input_stages(run_dir: Path) -> set[str]:
+    """Stages compared on the same input in a normal sweep: some input where every earlier stage agrees."""
+    out: set[str] = set()
+    old_p, new_p = run_dir / 'old.jsonl', run_dir / 'new.jsonl'
+    if not (old_p.is_file() and new_p.is_file()):
+        return out
+    new_by_id = {}
+    for line in new_p.read_text(encoding='utf-8').splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            new_by_id[rec.get('id')] = rec.get('checkpoints') or []
+    for line in old_p.read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        old_cps, new_cps = rec.get('checkpoints') or [], new_by_id.get(rec.get('id'), [])
+        for i, (o, n) in enumerate(zip(old_cps, new_cps)):
+            if o.get('name') != n.get('name'):
+                break
+            out.add(str(o.get('name')))
+            if canonical_json([o.get('value'), o.get('error')]) != canonical_json([n.get('value'), n.get('error')]):
+                break
+    return out
+
+
 def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
     """Audit a complete hand-back work folder containing run/, isolated/, and directed/."""
     checks: list[dict[str, str]] = []
@@ -598,6 +642,21 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
             add('isolated', 'FAIL', _first_failure(iso_res))
         else:
             add('isolated', 'PASS', f'isolated sweep at {iso_dir} passed against {run_dir}')
+        # A stage the isolated sweep could not feed keeps only the comparisons where every earlier stage
+        # already agreed, so its own bug can hide behind an earlier one. Which stages ran unisolated comes
+        # from the capture itself (hash-chained), and each must be compared on the same input somewhere audited.
+        iso_meta, _ = _read_json(meta_path(iso_dir / 'new.jsonl'))
+        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl', (iso_meta or {}).get('tool'))
+        compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
+        missing = sorted(n for n in unisolated if n not in compared)
+        skipped = (iso_meta or {}).get('not_isolated')
+        if missing:
+            add('not_isolated', 'FAIL', f'later stages ran unisolated and were never compared on the same input in run/ or directed/: '
+                f'{", ".join(missing)}; fix the earlier stage that differs, or add a directed probe where the earlier stages agree')
+        elif isinstance(skipped, list) and skipped:
+            add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
+        elif iso_meta is not None and iso_meta.get('tool') != 'capture_py':
+            add('not_isolated', 'NOTE', 'the new side did not list unisolated stages (record.ts); list them in the hand-back')
 
     # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
     if not dir_dir.is_dir():
