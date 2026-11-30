@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import importlib
 import json
 import math
@@ -11,6 +12,7 @@ import sys
 from typing import Any
 import xml.etree.ElementTree as ET
 
+TOOL_VERSION = '1'
 DEFAULT_MAX_DEPTH = 6
 MEM_ADDR_RE = re.compile(r'0x[0-9a-fA-F]{6,16}\b')
 TIMESTAMP_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
@@ -106,6 +108,34 @@ def apply_view(value: Any, view_spec: str | None) -> Any:
 
 def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: str | Path) -> str:
+    try:
+        return sha256_bytes(Path(path).read_bytes())
+    except OSError as exc:
+        raise CheckpointsError(f'cannot read {path}: {exc}') from exc
+
+
+def contract_sha(path: str | Path) -> str:
+    """SHA-256 of the contract file's canonical JSON (sorted keys, compact UTF-8)."""
+    try:
+        raw = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckpointsError(f'cannot read contract {path}: {exc}') from exc
+    return sha256_bytes(canonical_json(raw).encode('utf-8'))
+
+
+def verify_stamp_path(contract_path: str | Path) -> Path:
+    return Path(f'{contract_path}.verified.json')
+
+
+def meta_path(file_path: str | Path) -> Path:
+    return Path(f'{file_path}.meta.json')
 
 
 def _slot_attrs(obj: Any) -> dict[str, Any] | None:

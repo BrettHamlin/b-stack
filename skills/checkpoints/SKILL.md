@@ -11,9 +11,10 @@ When porting or migrating a system against an old answer key, record what each p
 
 1. **Propose** (`propose.py`): run the old entry point on a sample of inputs to measure its direct package callees, call counts, output sizes, determinism, and line coverage.
 2. **Confirm with `why`**: read each proposed function, write a one-line `why` explaining what stage it represents, choose `capture`/`view`/`ignore` where needed, and trim `checkpoints.json`. Code measures, AI explains; no second AI reviewer is needed because step 3 checks the proposal mechanically.
-3. **Verify** (`verify.py`): run the old side twice (self-vs-self) and once per checkpoint with a planted perturbation to confirm every checkpoint is deterministic, visible, and localized.
-4. **Capture**: run `capture_py.py` on the old side and call `record.ts` at the same stage boundaries on the new side.
-5. **Join**: run `join.py` to produce `fingerprint.py`'s JSONL, or `join.py check` for a sub-second single-input diff in the inner loop.
+3. **Verify** (`verify.py`): run the old side twice (self-vs-self) and once per checkpoint with a planted perturbation to confirm every checkpoint has a `why` and is deterministic, visible, and localized. Writes `<contract>.verified.json`.
+4. **Capture**: run `capture_py.py` on the old side and call `record.ts` (with `setContract`) at the same stage boundaries on the new side. Both write `.meta.json` sidecars tied to the verified contract hash.
+5. **Join & fingerprint**: run `join.py` (writes `sweep.jsonl.meta.json`), then `fingerprint.py --json --provenance sweep.jsonl.meta.json > fingerprint.json`, and write `groups.json`.
+6. **Audit** (`audit.py`): verify the entire hash chain on disk. Do not hand back until `audit.py` passes.
 
 ## Contract: `checkpoints.json`
 
@@ -98,17 +99,16 @@ After running `propose.py --write checkpoints.json`, read each candidate functio
 python3 <this skill's folder>/verify.py checkpoints.json sample.jsonl --path src
 ```
 
-Runs two mechanical checks:
+Runs three mechanical checks:
 
-1. **Self-vs-self**: captures the old side twice and reports `NONDETERMINISTIC` for any checkpoint whose output differs between runs.
-2. **Planted change**: for each checkpoint in turn, perturbs what is captured (number `+1`, string `+'x'`, list/tuple drops last item, dict drops one key, bool flips, set drops one item, object/Element adds a marker), joins against the clean capture, and checks that the first differing stage is that checkpoint:
+1. **Non-empty `why`**: reports `MISSING WHY` for any checkpoint whose `why` is empty or missing.
+2. **Self-vs-self**: captures the old side twice and reports `NONDETERMINISTIC` for any checkpoint whose output differs between runs.
+3. **Planted change**: for each checkpoint in turn, perturbs what is captured (number `+1`, string `+'x'`, list/tuple drops last item, dict drops one key, bool flips, set drops one item, object/Element adds a marker), joins against the clean capture, and checks that the first differing stage is that checkpoint:
    - `OK`: first difference is this checkpoint.
    - `NOT LOCALIZED`: first difference appeared at another checkpoint (for example, perturbing a later stage leaked through shared module state into an earlier stage on a subsequent input).
    - `INVISIBLE`: perturbation produced no difference on any input (never reached or lost in serialization).
 
-For `arg:*` captures (and checkpoints with a `view`), `verify.py` perturbs the serialized snapshot rather than the live object so downstream code is not affected; in that case `verify.py` checks visibility and serialization, not downstream effect.
-
-Exits `0` only if every checkpoint is `OK`. For a `capture: "arg:..."`, `view`, or `ignore` checkpoint, verify perturbs the recorded snapshot rather than the live object, so `OK` there means the checkpoint is visible and serializes deterministically, not that a change at that stage would stay local downstream.
+`verify.py` always writes `<contract>.verified.json` (on pass or fail) with the contract's canonical SHA-256, inputs SHA-256, per-checkpoint statuses, and result. Exits `0` only if every checkpoint is `OK`. For a `capture: "arg:..."`, `view`, or `ignore` checkpoint, verify perturbs the recorded snapshot rather than the live object, so `OK` there means the checkpoint is visible and serializes deterministically, not that a change at that stage would stay local downstream.
 
 ## 3. Capture both sides
 
@@ -117,6 +117,8 @@ Exits `0` only if every checkpoint is `OK`. For a `capture: "arg:..."`, `view`, 
 ```sh
 python3 <this skill's folder>/capture_py.py checkpoints.json inputs.jsonl --path src -o old.jsonl
 ```
+
+`capture_py.py` refuses to run unless a passing `<contract>.verified.json` exists for the contract's current hash. It writes `<out>.meta.json` alongside `-o`. Pass `--unverified` only for propose-time experiments; it marks `"unverified": true` in the sidecar so `audit.py` rejects it.
 
 The same `checkpoints.json` works for any Python implementation with the same module names: to capture a Python new side (a rewrite, or a test double), run `capture_py.py` again with `--path` pointing at the new code.
 
@@ -129,8 +131,10 @@ Monkeypatching limit: `capture_py.py` patches the target attribute on its defini
 Import `record.ts` in the new implementation's harness (works in Bun or Node with no external dependencies) and call `checkpoint(name, value)` at each stage boundary with the same names, views, and ignored fields as `checkpoints.json`:
 
 ```ts
-import { begin, checkpoint, end, setOutput } from "./record.ts";
+import { begin, checkpoint, end, finish, setContract, setInputs, setOutput } from "./record.ts";
 
+setContract("checkpoints.json");
+setInputs("inputs.jsonl");
 setOutput("new.jsonl"); // omit to write to stdout
 for (const item of inputs) {
   begin(item.id);
@@ -140,6 +144,7 @@ for (const item of inputs) {
   checkpoint("totals", totals);
   end();
 }
+finish();
 ```
 
 Pass an error string as the third argument (`checkpoint("totals", null, err.message)`) and stop that input when a stage throws.
@@ -169,3 +174,11 @@ python3 <this skill's folder>/join.py check old.jsonl new.jsonl --id item-042 --
 ```
 
 Prints `{stage, field, first_diff_byte, len_old, len_new}` with no payload text (`--id` may be omitted when both files contain a single matching input). When the input matches on every checkpoint, `stage`, `field` and `first_diff_byte` are `null` and both lengths are `0`.
+
+## 5. Audit the full chain (`audit.py`)
+
+```sh
+python3 <this skill's folder>/audit.py run_dir/
+```
+
+`join.py` requires matching `.meta.json` sidecars on both captures and writes `<out>.meta.json`. Run `fingerprint.py sweep.jsonl --json --provenance sweep.jsonl.meta.json > fingerprint.json`, write `groups.json` (format in [fingerprint](../fingerprint/SKILL.md)), and run `audit.py`. It checks every link on disk (contract `why`, passing verify stamp for the current contract hash, verified capture sidecars, exact join file hashes, fingerprint provenance, complete `groups.json` key coverage, and a decision for every warning). Do not hand back until `audit.py` exits `0`.

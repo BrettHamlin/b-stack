@@ -101,12 +101,33 @@ Two cases no key can get right from one failure, so expect them and let the next
 End-to-end pipeline with [checkpoints](../checkpoints/SKILL.md):
 
 ```sh
-# capture_py.py (old) + record.ts (new) -> join.py -> fingerprint.py
+# capture_py.py (old) + record.ts (new) -> join.py -> fingerprint.py -> groups.json -> audit.py
 python3 skills/checkpoints/capture_py.py checkpoints.json inputs.jsonl -o old.jsonl
-# new side writes new.jsonl using skills/checkpoints/record.ts
+# new side writes new.jsonl (and new.jsonl.meta.json) using skills/checkpoints/record.ts
 python3 skills/checkpoints/join.py old.jsonl new.jsonl --contract checkpoints.json --inputs inputs.jsonl -o sweep.jsonl
-python3 <this skill's folder>/fingerprint.py sweep.jsonl
+python3 <this skill's folder>/fingerprint.py sweep.jsonl --json --provenance sweep.jsonl.meta.json > fingerprint.json
+# write groups.json, then verify the full chain before handing back:
+python3 skills/checkpoints/audit.py .
 ```
+
+### `groups.json` format (AI-reads-the-groups output)
+
+When handing out work from a fingerprint run, write `groups.json` so `audit.py` can verify every key and every warning was addressed:
+
+```json
+{
+  "groups": [
+    {"name": "dst-offset", "keys": ["convert | epoch_s | changed | -3000", "convert | epoch_s | changed | +3000"], "brief": "DST transition shifts epoch by 1 hour"}
+  ],
+  "warnings": [
+    {"warning_type": "PROPORTIONAL", "keys": ["calc | total | changed | +100", "calc | total | changed | +2000"], "decision": "accept", "reason": "All inputs share x1.1 ratio"}
+  ]
+}
+```
+
+- Every key in `fingerprint.json` must appear in **exactly one** entry in `groups` (each with non-empty `name`, `keys`, and `brief`).
+- Every `PROPORTIONAL`, `SHIFTED`, `UNIVERSAL`, `STUCK`, `SPLIT`, or `MERGE` warning in `fingerprint.json` must have a matching entry in `warnings` with `decision` (`"accept"` or `"reject"`) and a non-empty `reason`.
+- Do not hand back until `audit.py` passes.
 
 Later runs, with history:
 

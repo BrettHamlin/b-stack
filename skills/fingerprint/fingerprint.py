@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -757,6 +758,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar='N',
         help=f'Max count-1/2 keys before TOO FINE warning (default: {DEFAULT_TOO_FINE_LIMIT})',
     )
+    parser.add_argument(
+        '--provenance',
+        metavar='FILE',
+        help='Optional join sidecar (.meta.json) to record provenance hashes in --json output',
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -767,11 +773,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.input and args.input != '-':
             try:
-                raw_lines = Path(args.input).read_text(encoding='utf-8').splitlines()
+                raw_bytes = Path(args.input).read_bytes()
             except OSError as exc:
                 raise FingerprintError(f'cannot read {args.input}: {exc}') from exc
+            raw_lines = raw_bytes.decode('utf-8').splitlines()
         else:
-            raw_lines = sys.stdin.read().splitlines()
+            raw_text = sys.stdin.read()
+            raw_bytes = raw_text.encode('utf-8')
+            raw_lines = raw_text.splitlines()
+
+        provenance: dict[str, str] | None = None
+        if args.provenance:
+            try:
+                prov_bytes = Path(args.provenance).read_bytes()
+                json.loads(prov_bytes.decode('utf-8'))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FingerprintError(f'cannot read --provenance {args.provenance}: {exc}') from exc
+            provenance = {
+                'input_sha': hashlib.sha256(raw_bytes).hexdigest(),
+                'join_meta_sha': hashlib.sha256(prov_bytes).hexdigest(),
+            }
 
         history = load_history(args.since) if args.since else []
         records = parse_jsonl(raw_lines)
@@ -781,6 +802,8 @@ def main(argv: list[str] | None = None) -> int:
             stuck_runs=args.stuck_runs,
             too_fine_limit=args.too_fine,
         )
+        if provenance is not None:
+            result['provenance'] = provenance
     except FingerprintError as exc:
         print(f'fingerprint.py: {exc}', file=sys.stderr)
         return 2

@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 
 export interface CheckpointEvent {
@@ -11,8 +12,20 @@ export interface CaptureRecord {
   checkpoints: CheckpointEvent[];
 }
 
+export interface CaptureMeta {
+  contract_sha: string | null;
+  inputs_sha: string | null;
+  records: number;
+  tool: "record.ts";
+  verify_stamp_sha: string | null;
+}
+
 let defaultMaxDepth = 6;
 let defaultOutputPath: string | null = null;
+let contractHash: string | null = null;
+let verifyStampHash: string | null = null;
+let inputsHash: string | null = null;
+let recordCount = 0;
 let currentId: string | null = null;
 let currentEvents: CheckpointEvent[] = [];
 
@@ -25,6 +38,60 @@ export function setMaxDepth(depth: number): void {
 
 export function setOutput(path: string | null): void {
   defaultOutputPath = path;
+  recordCount = 0;
+}
+
+function sha256Bytes(data: string | Buffer): string {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeJsonValue(item));
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort(compareCodePoints);
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    out[k] = canonicalizeJsonValue(rec[k]);
+  }
+  return out;
+}
+
+export function contractSha(path: string): string {
+  const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+  const canonical = JSON.stringify(canonicalizeJsonValue(raw));
+  return sha256Bytes(Buffer.from(canonical, "utf8"));
+}
+
+export function setContract(path: string): string {
+  contractHash = contractSha(path);
+  const stampPath = `${path}.verified.json`;
+  verifyStampHash = fs.existsSync(stampPath) ? sha256Bytes(fs.readFileSync(stampPath)) : null;
+  return contractHash;
+}
+
+export function setInputs(path: string): string {
+  inputsHash = sha256Bytes(fs.readFileSync(path));
+  return inputsHash;
+}
+
+function writeMeta(target: string): void {
+  if (contractHash === null) return;
+  const meta: CaptureMeta = {
+    contract_sha: contractHash,
+    inputs_sha: inputsHash,
+    records: recordCount,
+    tool: "record.ts",
+    verify_stamp_sha: verifyStampHash,
+  };
+  fs.writeFileSync(`${target}.meta.json`, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+}
+
+export function finish(outputPath?: string): void {
+  const target = outputPath ?? defaultOutputPath;
+  if (target) {
+    writeMeta(target);
+  }
 }
 
 function canonicalJson(value: unknown): string {
@@ -167,8 +234,10 @@ export function end(outputPath?: string): string {
   };
   const line = `${canonicalJson(record)}\n`;
   const target = outputPath ?? defaultOutputPath;
+  recordCount += 1;
   if (target) {
     fs.appendFileSync(target, line, "utf8");
+    writeMeta(target);
   } else {
     process.stdout.write(line);
   }

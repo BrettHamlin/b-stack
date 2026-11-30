@@ -32,11 +32,15 @@ from common import (  # noqa: E402
     apply_ignore,
     apply_view,
     canonical_json,
+    contract_sha,
     load_contract,
     load_jsonl,
+    meta_path,
     number_checkpoints,
     resolve_dotted,
     serialize,
+    sha256_file,
+    verify_stamp_path,
 )
 
 
@@ -226,6 +230,32 @@ def capture_records(
                 pass
 
 
+def _check_verify_stamp(contract_path: str | Path, c_sha: str) -> str:
+    stamp_file = verify_stamp_path(contract_path)
+    if not stamp_file.is_file():
+        raise CheckpointsError(
+            f'contract {contract_path} has no verify stamp ({stamp_file}); '
+            'run verify.py first (or pass --unverified for propose-time experiments)'
+        )
+    try:
+        stamp = json.loads(stamp_file.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckpointsError(
+            f'invalid verify stamp {stamp_file}: {exc}; rerun verify.py'
+        ) from exc
+    if stamp.get('contract_sha') != c_sha:
+        raise CheckpointsError(
+            f'verify stamp {stamp_file} is stale (contract changed since verify.py ran); '
+            'rerun verify.py before capturing'
+        )
+    if stamp.get('result') != 'pass':
+        raise CheckpointsError(
+            f'verify stamp {stamp_file} recorded result={stamp.get("result")!r}; '
+            'fix failing checkpoints and rerun verify.py'
+        )
+    return sha256_file(stamp_file)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Capture checkpoint values from a Python target.')
     parser.add_argument('contract', help='Path to checkpoints.json')
@@ -233,11 +263,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--path', action='append', default=[], metavar='DIR',
                         help='Directory to prepend to sys.path (repeatable)')
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
+    parser.add_argument('--unverified', action='store_true',
+                        help='Allow capture without a passing verify stamp (for propose-time experiments only; fails audit.py)')
     args = parser.parse_args(argv)
 
     try:
         add_sys_paths(args.path)
         contract = load_contract(args.contract)
+        c_sha = contract_sha(args.contract)
+        stamp_sha: str | None = None
+        if not args.unverified:
+            stamp_sha = _check_verify_stamp(args.contract, c_sha)
+        else:
+            stamp_file = verify_stamp_path(args.contract)
+            if stamp_file.is_file():
+                stamp_sha = sha256_file(stamp_file)
+        in_sha = sha256_file(args.inputs)
         inputs = load_jsonl(args.inputs)
         records = capture_records(contract, inputs)
     except CheckpointsError as exc:
@@ -249,6 +290,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         try:
             Path(args.out).write_text(payload, encoding='utf-8')
+            meta: dict[str, Any] = {
+                'tool': 'capture_py',
+                'contract_sha': c_sha,
+                'verify_stamp_sha': stamp_sha,
+                'inputs_sha': in_sha,
+                'records': len(records),
+            }
+            if args.unverified:
+                meta['unverified'] = True
+            meta_path(args.out).write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         except OSError as exc:
             print(f'capture_py.py: cannot write {args.out}: {exc}', file=sys.stderr)
             return 2

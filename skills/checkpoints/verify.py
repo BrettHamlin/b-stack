@@ -31,9 +31,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from capture_py import capture_records  # noqa: E402
 from common import (  # noqa: E402
     CheckpointsError,
+    TOOL_VERSION,
     add_sys_paths,
+    contract_sha,
     load_contract,
     load_jsonl,
+    sha256_file,
+    verify_stamp_path,
 )
 from join import _split_name, check_pair, exact_equal  # noqa: E402
 
@@ -122,6 +126,15 @@ def verify_contract(contract: dict[str, Any], inputs: list[dict[str, Any]]) -> d
     results: list[dict[str, Any]] = []
     for cp in contract['checkpoints']:
         cp_name = cp['name']
+        why = cp.get('why')
+        if not isinstance(why, str) or not why.strip():
+            results.append({
+                'name': cp_name,
+                'target': cp['target'],
+                'status': 'MISSING WHY',
+                'detail': 'checkpoint has empty or missing "why"; fill a one-line explanation first',
+            })
+            continue
         if cp_name in nondet:
             results.append({
                 'name': cp_name,
@@ -215,8 +228,20 @@ def main(argv: list[str] | None = None) -> int:
         add_sys_paths(args.path)
         contract = load_contract(args.contract)
         inputs = load_jsonl(args.inputs)
+        c_sha = contract_sha(args.contract)
+        in_sha = sha256_file(args.inputs)
         result = verify_contract(contract, inputs)
-    except CheckpointsError as exc:
+        stamp = {
+            'contract_sha': c_sha,
+            'inputs_sha': in_sha,
+            'inputs_count': len(inputs),
+            'result': 'pass' if result['ok'] else 'fail',
+            'checkpoints': [{'name': c['name'], 'status': c['status']} for c in result['checkpoints']],
+            'tool_version': TOOL_VERSION,
+        }
+        stamp_file = verify_stamp_path(args.contract)
+        stamp_file.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    except (CheckpointsError, OSError) as exc:
         print(f'verify.py: {exc}', file=sys.stderr)
         return 2
 

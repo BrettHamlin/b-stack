@@ -27,8 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     CheckpointsError,
     canonical_json,
+    contract_sha,
     load_contract,
     load_jsonl,
+    meta_path,
+    sha256_file,
 )
 
 CALL_SUFFIX_RE = re.compile(r'^(.*)#(\d+)$')
@@ -343,21 +346,54 @@ def _run_check(argv: list[str]) -> int:
     return 0
 
 
+def _load_capture_meta(capture_path: str | Path, label: str) -> dict[str, Any]:
+    mpath = meta_path(capture_path)
+    if not mpath.is_file():
+        raise CheckpointsError(
+            f'missing {label} capture sidecar {mpath}; capture with capture_py.py -o or record.ts with setContract()'
+        )
+    try:
+        data = json.loads(mpath.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckpointsError(f'invalid {label} capture sidecar {mpath}: {exc}') from exc
+    if not isinstance(data, dict) or not isinstance(data.get('contract_sha'), str) or not data['contract_sha']:
+        raise CheckpointsError(f'{label} capture sidecar {mpath}: missing string "contract_sha"')
+    return data
+
+
 def _run_join(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog='join.py', description='Join old and new captures into fingerprint JSONL.',
         epilog='For one input, run: join.py check old.jsonl new.jsonl --id ID (see join.py check --help).')
     parser.add_argument('old', help='Old capture JSONL')
     parser.add_argument('new', help='New capture JSONL')
-    parser.add_argument('--contract', help='Optional checkpoints.json for stage order')
+    parser.add_argument('--contract', help='Optional checkpoints.json for validation')
     parser.add_argument('--inputs', help='Optional inputs JSONL to carry over tags')
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
     args = parser.parse_args(argv)
 
     try:
+        old_meta = _load_capture_meta(args.old, 'old')
+        new_meta = _load_capture_meta(args.new, 'new')
+        if old_meta['contract_sha'] != new_meta['contract_sha']:
+            raise CheckpointsError(
+                f'contract_sha mismatch between old ({old_meta["contract_sha"][:12]}) '
+                f'and new ({new_meta["contract_sha"][:12]}); recapture both sides with the same checkpoints.json'
+            )
+        c_sha = old_meta['contract_sha']
+        contract = None
+        if args.contract:
+            contract = load_contract(args.contract)
+            given_sha = contract_sha(args.contract)
+            if given_sha != c_sha:
+                raise CheckpointsError(
+                    f'--contract {args.contract} hash ({given_sha[:12]}) does not match '
+                    f'capture sidecars ({c_sha[:12]})'
+                )
         old_records = load_jsonl(args.old)
         new_records = load_jsonl(args.new)
-        contract = load_contract(args.contract) if args.contract else None
+        old_sha = sha256_file(args.old)
+        new_sha = sha256_file(args.new)
         tags_by_id = _load_tags(args.inputs)
         joined, warnings = join_captures(old_records, new_records, contract=contract, tags_by_id=tags_by_id)
     except CheckpointsError as exc:
@@ -372,6 +408,13 @@ def _run_join(argv: list[str]) -> int:
     if args.out:
         try:
             Path(args.out).write_text(payload, encoding='utf-8')
+            join_meta = {
+                'tool': 'join',
+                'contract_sha': c_sha,
+                'old_sha': old_sha,
+                'new_sha': new_sha,
+            }
+            meta_path(args.out).write_text(json.dumps(join_meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         except OSError as exc:
             print(f'join.py: cannot write {args.out}: {exc}', file=sys.stderr)
             return 2
