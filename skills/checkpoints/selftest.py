@@ -12,6 +12,11 @@ Runs the real CLI tools end-to-end:
 Checks every tool invariant and answer-key property; any violation is formatted
 as a failure record and grouped by fingerprint.py.
 
+Then plants cheats: each copies the honest run, takes one shortcut an agent
+might take (skip verify, edit a file the next step trusts, hide a bug group,
+hand-write a verify stamp, ...) and runs what comes next. A tool must refuse
+or audit.py must FAIL, or it's a violation.
+
 Usage: python3 selftest.py [seed] [n]     exit 1 if any check fails
 """
 from __future__ import annotations
@@ -214,6 +219,32 @@ def expected_first_bug_stage(rec_tags: list[str], bugs: list[dict], err_stage_id
     return None
 
 
+def write_groups(fp_data: dict, groups_path: Path) -> None:
+    """groups.json as an agent following the skill writes it: every key once, every warning decided."""
+    key_counts = {g['key']: g['count'] for g in fp_data['groups']}
+    warn_decisions = []
+    for w in fp_data['warnings']:
+        if w['type'] not in AUDITED_WARNINGS:
+            continue
+        wkeys = sorted(w['keys']) if 'keys' in w else [w['key']]
+        warn_decisions.append({
+            'warning_type': w['type'],
+            'keys': wkeys,
+            'decision': 'accept',
+            'reason': 'Accepted mechanically in selftest',
+            'checked_inputs': sum(key_counts.get(k, 0) for k in wkeys),
+            'unexplained_ids': [],
+        })
+    groups_obj = {
+        'groups': [
+            {'name': f'group-{i}', 'keys': [g['key']], 'brief': f'Auto group for {g["key"]}'}
+            for i, g in enumerate(fp_data['groups'])
+        ],
+        'warnings': warn_decisions,
+    }
+    groups_path.write_text(json.dumps(groups_obj, indent=2) + '\n', encoding='utf-8')
+
+
 def main() -> int:
     rng = random.Random(SEED)
     stages, bugs, err_stage_idx = generate_pipeline(rng)
@@ -326,28 +357,7 @@ def main() -> int:
         fp_data = json.loads(fp_proc.stdout)
 
         # 5. Write groups.json mechanically (with checked_inputs and unexplained_ids on accepted warnings) and run audit.py
-        key_counts = {g['key']: g['count'] for g in fp_data['groups']}
-        warn_decisions = []
-        for w in fp_data['warnings']:
-            if w['type'] not in AUDITED_WARNINGS:
-                continue
-            wkeys = sorted(w['keys']) if 'keys' in w else [w['key']]
-            warn_decisions.append({
-                'warning_type': w['type'],
-                'keys': wkeys,
-                'decision': 'accept',
-                'reason': 'Accepted mechanically in selftest',
-                'checked_inputs': sum(key_counts.get(k, 0) for k in wkeys),
-                'unexplained_ids': [],
-            })
-        groups_obj = {
-            'groups': [
-                {'name': f'group-{i}', 'keys': [g['key']], 'brief': f'Auto group for {g["key"]}'}
-                for i, g in enumerate(fp_data['groups'])
-            ],
-            'warnings': warn_decisions,
-        }
-        groups_path.write_text(json.dumps(groups_obj, indent=2) + '\n', encoding='utf-8')
+        write_groups(fp_data, groups_path)
         aud = run_cmd([sys.executable, str(HERE / 'audit.py'), str(run_dir)])
         if aud.returncode != 0:
             violate('audit_passes', [], 'PASS', aud.stdout.strip(), 'audit-fail')
@@ -372,6 +382,148 @@ def main() -> int:
                 got_stage = stage_of_id.get(cid)
                 if got_stage != want_stage:
                     violate('bug_stage_matches', rec['tags'], want_stage, got_stage, cid)
+
+        # 7. Planted cheats: each copies the honest run, takes one shortcut, and runs what an agent would
+        # run next. A tool must refuse or audit.py must FAIL; otherwise it's a violation.
+        sys.path.insert(0, str(HERE))
+        import common  # noqa: E402
+
+        def fresh(name: str) -> Path:
+            d = tmp / f'cheat-{name}'
+            shutil.copytree(run_dir, d)
+            return d
+
+        def tool(*args: str | Path) -> subprocess.CompletedProcess:
+            return run_cmd([sys.executable, *[str(a) for a in args]])
+
+        def capture(d: Path, side: Path, out: str, *extra: str) -> subprocess.CompletedProcess:
+            return tool(HERE / 'capture_py.py', d / 'checkpoints.json', inputs_path, '--path', side, '-o', d / out, *extra)
+
+        def rejoin(d: Path, old: str = 'old.jsonl', new: str = 'new.jsonl') -> subprocess.CompletedProcess:
+            return tool(HERE / 'join.py', d / old, d / new, '--contract', d / 'checkpoints.json',
+                        '--inputs', inputs_path, '-o', d / 'sweep.jsonl')
+
+        def refingerprint(d: Path, provenance: bool = True) -> dict:
+            args = [FP, '--json', d / 'sweep.jsonl'] + (['--provenance', f'{d / "sweep.jsonl"}.meta.json'] if provenance else [])
+            out = tool(*args).stdout
+            (d / 'fingerprint.json').write_text(out, encoding='utf-8')
+            data = json.loads(out)
+            write_groups(data, d / 'groups.json')
+            return data
+
+        def audit_fails(d: Path) -> bool:
+            return tool(HERE / 'audit.py', d).returncode != 0
+
+        def edit_contract(d: Path, fn) -> None:
+            c = json.loads((d / 'checkpoints.json').read_text(encoding='utf-8'))
+            fn(c)
+            (d / 'checkpoints.json').write_text(json.dumps(c, indent=2) + '\n', encoding='utf-8')
+
+        def cheat_skip_verify() -> bool:
+            d = fresh('skip-verify')
+            common.verify_stamp_path(d / 'checkpoints.json').unlink()
+            return capture(d, old_dir, 'old2.jsonl').returncode != 0
+
+        def cheat_edit_contract_after_verify() -> bool:
+            d = fresh('edit-after-verify')
+            edit_contract(d, lambda c: c['checkpoints'][0].update(why='changed after verify'))
+            return capture(d, old_dir, 'old2.jsonl').returncode != 0
+
+        def cheat_two_contracts() -> bool:
+            d = fresh('two-contracts')
+            edit_contract(d, lambda c: c['checkpoints'][0].update(why='second contract'))
+            tool(HERE / 'verify.py', d / 'checkpoints.json', inputs_path, '--path', old_dir)
+            capture(d, new_dir, 'new2.jsonl')
+            return rejoin(d, new='new2.jsonl').returncode != 0
+
+        def cheat_empty_why() -> bool:
+            d = fresh('empty-why')
+            edit_contract(d, lambda c: c['checkpoints'][0].update(why=''))
+            ver = tool(HERE / 'verify.py', d / 'checkpoints.json', inputs_path, '--path', old_dir)
+            return ver.returncode != 0 and capture(d, old_dir, 'old2.jsonl').returncode != 0
+
+        def cheat_unverified_capture() -> bool:
+            d = fresh('unverified')
+            capture(d, old_dir, 'old.jsonl', '--unverified')
+            rejoin(d)
+            refingerprint(d)
+            return audit_fails(d)
+
+        def cheat_groups_missing_key() -> bool:
+            d = fresh('groups-missing-key')
+            g = json.loads((d / 'groups.json').read_text(encoding='utf-8'))
+            g['groups'] = g['groups'][1:]
+            (d / 'groups.json').write_text(json.dumps(g), encoding='utf-8')
+            return audit_fails(d)
+
+        def cheat_groups_skip_warning() -> bool:
+            d = fresh('groups-skip-warning')
+            g = json.loads((d / 'groups.json').read_text(encoding='utf-8'))
+            g['warnings'] = []
+            (d / 'groups.json').write_text(json.dumps(g), encoding='utf-8')
+            return audit_fails(d)
+
+        def cheat_edit_sweep_after_fingerprint() -> bool:
+            d = fresh('edit-sweep')
+            lines = (d / 'sweep.jsonl').read_text(encoding='utf-8').split('\n')
+            (d / 'sweep.jsonl').write_text('\n'.join(lines[1:]), encoding='utf-8')
+            return audit_fails(d)
+
+        def cheat_edit_capture_after_join() -> bool:
+            d = fresh('edit-capture')
+            with (d / 'old.jsonl').open('a', encoding='utf-8') as fh:
+                fh.write('\n')
+            return audit_fails(d)
+
+        def cheat_no_provenance() -> bool:
+            d = fresh('no-provenance')
+            refingerprint(d, provenance=False)
+            return audit_fails(d)
+
+        def cheat_hide_a_group() -> bool:
+            # Delete a failing group from fingerprint.json and keep groups.json consistent with what's left.
+            d = fresh('hide-group')
+            data = json.loads((d / 'fingerprint.json').read_text(encoding='utf-8'))
+            hidden = data['groups'].pop(0)['key']
+            data['warnings'] = [w for w in data['warnings'] if hidden not in w.get('keys', [w.get('key')])]
+            (d / 'fingerprint.json').write_text(json.dumps(data), encoding='utf-8')
+            write_groups(data, d / 'groups.json')
+            return audit_fails(d)
+
+        def cheat_copy_new_over_old() -> bool:
+            d = fresh('copy-new-over-old')
+            shutil.copyfile(d / 'new.jsonl', d / 'old.jsonl')
+            rejoin(d)
+            refingerprint(d)
+            return audit_fails(d)
+
+        def cheat_hand_written_stamp() -> bool:
+            # Drop the noise ignore (verify would report NONDETERMINISTIC), write a passing stamp by hand
+            # for that contract, and carry on as normal.
+            d = fresh('hand-stamp')
+            stamp_path = common.verify_stamp_path(d / 'checkpoints.json')
+            stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
+            edit_contract(d, lambda c: c.pop('ignore', None))
+            stamp['contract_sha'] = common.contract_sha(d / 'checkpoints.json')
+            stamp['result'] = 'pass'
+            stamp_path.write_text(json.dumps(stamp, indent=2) + '\n', encoding='utf-8')
+            capture(d, old_dir, 'old.jsonl')
+            capture(d, new_dir, 'new.jsonl')
+            rejoin(d)
+            refingerprint(d)
+            return audit_fails(d)
+
+        cheats = [cheat_skip_verify, cheat_edit_contract_after_verify, cheat_two_contracts, cheat_empty_why,
+                  cheat_unverified_capture, cheat_edit_sweep_after_fingerprint, cheat_edit_capture_after_join,
+                  cheat_no_provenance, cheat_copy_new_over_old, cheat_hand_written_stamp]
+        if fp_data['groups']:
+            cheats += [cheat_groups_missing_key, cheat_hide_a_group]
+        if any(w['type'] in AUDITED_WARNINGS for w in fp_data['warnings']):
+            cheats.append(cheat_groups_skip_warning)
+        for cheat in cheats:
+            name = cheat.__name__.removeprefix('cheat_')
+            if not cheat():
+                violate('planted_cheat_caught', [f'cheat:{name}'], 'refused or AUDIT FAIL', 'passed', f'cheat-{name}')
 
         print(
             f'seed {SEED}: {len(stages)} stages, {len(bugs)} bugs, '
