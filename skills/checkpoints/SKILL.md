@@ -154,6 +154,8 @@ for (const item of inputs) {
 finish();
 ```
 
+Also run the new program the way it ships (its command-line tool or service entry, not the library function) on every swept input, and compare its output with the old program's, error text untrimmed. A crash partway through a batch hides every later input, so rerun the rest one at a time. Report matched, differed and crashed counts; a difference only the shipped tool shows is a bug like any other.
+
 Call `confirmEntry(matches)` once per input: a harness that re-wires stages can drift from the real program, so `finish()` records `entry_check: {checked, disagreements}` and `audit.py` fails if `checked !== records` or any input disagrees.
 
 When a stage throws, pass `errorText(err)` as the third argument and stop that input: `checkpoint("totals", null, errorText(err))`. It gives the text `capture_py.py` records, `<ExceptionType>: <message>` with the message trimmed (or just the type when the message is empty), so name the error class after the Python exception. Any other format makes inputs both sides reject the same way show up as failures.
@@ -198,7 +200,7 @@ Join `isolated/` with `join.py --split-stages`, which writes one record per stag
 
 ### Directed input-handling probes
 
-After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch in `directed/` with its own `directed/inputs.jsonl`: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Copy `run/checkpoints.json` into `directed/` and run it through the same chain (verify on `directed/inputs.jsonl`, capture, join, fingerprint, `groups.json`). Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
+After the generator sweep, read the old code's input-handling rules (type conversion, missing keys, string normalisation, number limits, error messages) and build a directed batch in `directed/` with its own `directed/inputs.jsonl`: for each rule, include inputs that trigger it plus controls on each side of the trigger, and probe the value representation it handles at its limits (integers past 2^53, characters above U+FFFF, empty and very long strings). Probe the output side the same way: for each formatter (money, dates, padding), cases with controls at its boundaries, such as rounding ties at the largest values the input can carry, the point where the new language switches number notation, and negative or zero values. Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Copy `run/checkpoints.json` into `directed/` and run it through the same chain (verify on `directed/inputs.jsonl`, capture, join, fingerprint, `groups.json`). Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
 
 ## 4. Join and inner-loop check (`join.py`)
 

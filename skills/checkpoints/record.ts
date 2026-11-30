@@ -48,6 +48,8 @@ export function setMaxDepth(depth: number): void {
   defaultMaxDepth = depth;
 }
 
+const startedTargets = new Set<string>();
+
 export function setOutput(path: string | null): void {
   defaultOutputPath = path;
   recordCount = 0;
@@ -356,7 +358,13 @@ export function end(outputPath?: string): string {
   const target = outputPath ?? defaultOutputPath;
   recordCount += 1;
   if (target) {
-    fs.appendFileSync(target, line, "utf8");
+    // The first record this process writes to a file replaces it, so a rerun never mixes in an old capture.
+    if (startedTargets.has(target)) {
+      fs.appendFileSync(target, line, "utf8");
+    } else {
+      fs.writeFileSync(target, line, "utf8");
+      startedTargets.add(target);
+    }
     writeMeta(target);
   } else {
     process.stdout.write(line);
