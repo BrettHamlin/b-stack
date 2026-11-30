@@ -344,7 +344,9 @@ def _run_check(argv: list[str]) -> int:
 
 
 def _run_join(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog='join.py', description='Join old and new captures into fingerprint JSONL.')
+    parser = argparse.ArgumentParser(
+        prog='join.py', description='Join old and new captures into fingerprint JSONL.',
+        epilog='For one input, run: join.py check old.jsonl new.jsonl --id ID (see join.py check --help).')
     parser.add_argument('old', help='Old capture JSONL')
     parser.add_argument('new', help='New capture JSONL')
     parser.add_argument('--contract', help='Optional checkpoints.json for stage order')

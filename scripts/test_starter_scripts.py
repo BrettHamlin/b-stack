@@ -2961,6 +2961,62 @@ class CheckpointsTests(unittest.TestCase):
             target.write_text(textwrap.dedent(content), encoding='utf-8')
         return pkg_dir
 
+    def test_shared_ignore_and_in_place_stage_end_to_end(self) -> None:
+        # The lesson's payroll case: overtime is computed in place (returns None) and an id field
+        # rides along on the same dict. Overtime is 2x instead of 1.5x on the new side.
+        src = """
+            def parse(rec):
+                return {'hours': rec['h'], 'rate': rec['r'], 'debug_id': id(rec)}
+            def add_ot(doc):
+                doc['ot'] = max(0, doc['hours'] - 40) * doc['rate'] * 1.5
+            def tax(doc):
+                return round((doc['hours'] * doc['rate'] + doc['ot']) * 0.2, 2)
+            def run(rec):
+                d = parse(rec)
+                add_ot(d)
+                return tax(d)
+        """
+        old = self.write_pkg('old', {'pay/__init__.py': src})
+        new = self.write_pkg('new', {'pay/__init__.py': src.replace('* 1.5', '* 2')})
+        inputs = self.write_jsonl('in.jsonl', [
+            {'id': f't{i}', 'rec': {'h': h, 'r': r}}
+            for i, (h, r) in enumerate([(h, r) for h in (30, 41, 45, 50, 60) for r in (10, 17, 25, 40)])])
+        contract = {'entry': 'pay.run', 'input': 'rec', 'checkpoints': [
+            {'name': 'parse', 'target': 'pay.parse'},
+            {'name': 'ot', 'target': 'pay.add_ot', 'capture': 'arg:0'},
+            {'name': 'tax', 'target': 'pay.tax'}]}
+        only_local = self.root / 'local.json'
+        only_local.write_text(json.dumps({**contract, 'checkpoints': [
+            {**contract['checkpoints'][0], 'ignore': ['debug_id']}, *contract['checkpoints'][1:]]}), encoding='utf-8')
+        shared = self.root / 'shared.json'
+        shared.write_text(json.dumps({**contract, 'ignore': ['debug_id']}), encoding='utf-8')
+
+        # Ignoring the id at parse only leaves it in the in-place snapshot: verify flags ot.
+        local = self.run_tool('verify.py', str(only_local), str(inputs), '--path', str(old), '--json')
+        self.assertEqual(local.returncode, 1, local.stderr)
+        status = {c['name']: c['status'] for c in json.loads(local.stdout)['checkpoints']}
+        self.assertEqual(status['ot'], 'NONDETERMINISTIC')
+
+        ok = self.run_tool('verify.py', str(shared), str(inputs), '--path', str(old), '--json')
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        o, n = self.root / 'o.jsonl', self.root / 'n.jsonl'
+        for side, out in ((old, o), (new, n)):
+            cap = self.run_tool('capture_py.py', str(shared), str(inputs), '--path', str(side), '-o', str(out))
+            self.assertEqual(cap.returncode, 0, cap.stderr)
+        joined = self.run_tool('join.py', str(o), str(n), '--contract', str(shared))
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json'], input=joined.stdout,
+                            capture_output=True, text=True)
+        result = json.loads(fp.stdout)
+        # Every failure is at the in-place stage, and the gap that grows with pay merges to one ratio.
+        self.assertTrue(result['groups'])
+        self.assertTrue(all(g['key'].startswith('ot | ot | changed') for g in result['groups']))
+        prop = [w for w in result['warnings'] if w['type'] == 'PROPORTIONAL']
+        self.assertEqual(len(prop), 1)
+        self.assertEqual(prop[0]['ratio'], 1.33)
+        self.assertEqual(sorted(prop[0]['keys']), sorted(g['key'] for g in result['groups']))
+
     def test_end_to_end_four_stage_pipeline_with_three_planted_bugs(self) -> None:
         old_code = '''
             def parse_record(raw):

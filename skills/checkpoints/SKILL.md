@@ -17,7 +17,13 @@ When porting or migrating a system against an old answer key, record what each p
 
 ## Contract: `checkpoints.json`
 
-Both sides must emit the same checkpoint names in the same data shape.
+Both sides must emit the same checkpoint names in the same data shape. Every script reads the input field name from the contract's `input`, so only `propose.py` (which runs before a contract exists) takes `--input-field`.
+
+Inputs are JSONL, one object per line with a string `id`, the field the contract names, and optional `tags` for fingerprint:
+
+```json
+{"id": "t-001", "tags": ["overtime"], "record": {"hours": 45, "rate": 20}}
+```
 
 ```json
 {
@@ -45,6 +51,7 @@ Both sides must emit the same checkpoint names in the same data shape.
     - `"arg:NAME"`: named parameter or keyword argument bound via `inspect.signature`, serialized after the call returns.
   - `view` (optional): a representation to compare instead of the raw value. `".method"` calls that method with no arguments (e.g. `".pformat"`); a dotted function path calls that function with the captured value (e.g. `"xml.etree.ElementTree.tostring"`). The view's result is serialized.
   - `ignore` (optional): list of field paths to drop after serialization, using the same path syntax `fingerprint.py` prints (dot-separated segments, `*` for any one dict key, `[]` for list items, e.g. `"reporter.stream.destination"`, `"items[].timestamp"`).
+- `ignore` (optional, top level): field paths dropped at every checkpoint, before each checkpoint's own `ignore`. Use it for noise that travels with an object from stage to stage, such as an id or cache field: ignoring it at one checkpoint leaves it in the next, and `verify.py` then reports that checkpoint NONDETERMINISTIC.
 - `serialize`: optional settings (`max_depth`, default `6`). Serialization rules (matched by `capture_py.py` and `record.ts`):
   - dict/Map keys sorted by Unicode code point;
   - sets sorted by canonical JSON (Unicode code point order);
@@ -83,7 +90,7 @@ The table reports `order`, `target`, defining `location` (`file:line`), `calls` 
 - **`returns-none`**: flagged when a candidate returns `None` on most calls; if a positional argument's serialized snapshot changed during the call, `propose.py` suggests `capture:arg:N`.
 - **Serialization warnings** (`ser:...`): flags return values containing objects, sets, XML elements, memory addresses (`0x...`), or timestamps.
 
-After running `propose.py --write checkpoints.json`, read each candidate function, fill its `why` field in one line, add `view`/`ignore`/`capture` as needed, and drop helper calls that are not real stage boundaries.
+After running `propose.py --write checkpoints.json`, read each candidate function, fill its `why` field in one line, add `view`/`ignore`/`capture` as needed, and drop helper calls that are not real stage boundaries. Keep any `capture: "arg:N"` that propose wrote for a `returns-none` stage unless reading the function shows a different argument changes.
 
 ## 2. Verify the contract (`verify.py`)
 
@@ -101,7 +108,7 @@ Runs two mechanical checks:
 
 For `arg:*` captures (and checkpoints with a `view`), `verify.py` perturbs the serialized snapshot rather than the live object so downstream code is not affected; in that case `verify.py` checks visibility and serialization, not downstream effect.
 
-Exits `0` only if every checkpoint is `OK`.
+Exits `0` only if every checkpoint is `OK`. For a `capture: "arg:..."`, `view`, or `ignore` checkpoint, verify perturbs the recorded snapshot rather than the live object, so `OK` there means the checkpoint is visible and serializes deterministically, not that a change at that stage would stay local downstream.
 
 ## 3. Capture both sides
 
@@ -110,6 +117,8 @@ Exits `0` only if every checkpoint is `OK`.
 ```sh
 python3 <this skill's folder>/capture_py.py checkpoints.json inputs.jsonl --path src -o old.jsonl
 ```
+
+The same `checkpoints.json` works for any Python implementation with the same module names: to capture a Python new side (a rewrite, or a test double), run `capture_py.py` again with `--path` pointing at the new code.
 
 Writes one JSONL line per input: `{"id": "...", "checkpoints": [{"name": "...", "value": ..., "error": null}]}`. Repeated calls to the same checkpoint within one input are numbered `name#1`, `name#2` in call order. If a checkpoint raises, its error is recorded and that input stops; an exception outside any checkpoint is recorded on `__entry__`.
 
@@ -159,4 +168,4 @@ For the fast inner loop on a single input:
 python3 <this skill's folder>/join.py check old.jsonl new.jsonl --id item-042 --contract checkpoints.json
 ```
 
-Prints `{stage, field, first_diff_byte, len_old, len_new}` with no payload text (`--id` may be omitted when both files contain a single matching input).
+Prints `{stage, field, first_diff_byte, len_old, len_new}` with no payload text (`--id` may be omitted when both files contain a single matching input). When the input matches on every checkpoint, `stage`, `field` and `first_diff_byte` are `null` and both lengths are `0`.

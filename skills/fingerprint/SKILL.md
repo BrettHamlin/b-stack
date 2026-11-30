@@ -108,8 +108,9 @@ python3 skills/checkpoints/join.py old.jsonl new.jsonl --contract checkpoints.js
 python3 <this skill's folder>/fingerprint.py sweep.jsonl
 ```
 
+Later runs, with history:
+
 ```sh
-python3 <this skill's folder>/fingerprint.py sweep.jsonl
 python3 <this skill's folder>/fingerprint.py sweep.jsonl --json > run1.json
 python3 <this skill's folder>/fingerprint.py sweep2.jsonl --since run1.json
 python3 <this skill's folder>/fingerprint.py sweep3.jsonl --since run1.json --since run2.json

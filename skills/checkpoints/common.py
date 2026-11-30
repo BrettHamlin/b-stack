@@ -309,6 +309,15 @@ def load_contract(path: str | Path) -> dict[str, Any]:
         view = item.get('view')
         if view is not None and (not isinstance(view, str) or not view.strip()):
             raise CheckpointsError(f'contract {path}: checkpoints[{idx}].view must be a non-empty string')
+    # A top-level "ignore" applies to every checkpoint: noise like ids or caches usually rides along
+    # with the same object from stage to stage.
+    shared_ignore = data.get('ignore')
+    if shared_ignore is not None:
+        if not isinstance(shared_ignore, list) or not all(isinstance(p, str) and p.strip() for p in shared_ignore):
+            raise CheckpointsError(f'contract {path}: "ignore" must be a list of non-empty strings')
+        for item in checkpoints:
+            own = item.get('ignore') or []
+            item['ignore'] = list(shared_ignore) + [p for p in own if p not in shared_ignore]
     ser = data.get('serialize', {})
     if not isinstance(ser, dict):
         raise CheckpointsError(f'contract {path}: "serialize" must be an object')
