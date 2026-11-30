@@ -52,7 +52,7 @@ def exact_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     if _is_number(a) and _is_number(b):
-        if math.isnan(a) and math.isnan(b):
+        if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
             return True
         return a == b
     if isinstance(a, dict) and isinstance(b, dict):

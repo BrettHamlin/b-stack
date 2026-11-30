@@ -41,7 +41,7 @@ AI then works on the few dozen groups:
 - names the pattern,
 - merges groups the key split wrongly (for example, 1 hour early and 1 hour late on daylight-saving dates are probably one bug),
 - spots triggers the tags missed, and
-- writes each worker's brief: the stage and field, the shortest example's id with both values, the trigger (checked against that example), and the file and function in the old code where the rule lives. Say what differs, not how to fix it; the worker reads the rule and verifies the fix.
+- writes each worker's brief: the stage and field, the shortest example's id with both values, the trigger (checked against that example), and the file and function in the old code where the rule lives (for a bad-input failure, both where the input is decoded and where it's rejected). Say what differs, not how to fix it; the worker reads the rule and verifies the fix.
 
 AI never assigns the key itself, because its labels vary from run to run.
 

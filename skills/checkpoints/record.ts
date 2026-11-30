@@ -263,6 +263,15 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
   });
 }
 
+// The error text capture_py.py records: "<Type>: <message>" with the message trimmed, or just
+// "<Type>" when the message is empty. Name the error class after the Python exception.
+export function errorText(err: unknown): string {
+  const e = err as { name?: unknown; message?: unknown };
+  const name = typeof e?.name === "string" && e.name ? e.name : "Error";
+  const msg = typeof e?.message === "string" ? e.message.trim() : String(err).trim();
+  return msg ? `${name}: ${msg}` : name;
+}
+
 export function begin(id: string): void {
   currentId = id;
   currentEvents = [];

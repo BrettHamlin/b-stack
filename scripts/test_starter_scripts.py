@@ -2699,6 +2699,22 @@ class FingerprintTests(unittest.TestCase):
         self.assertIn('NEW (masking: 2, regression: 0)', table.stdout)
         self.assertIn('NEW (masking: 0, regression: 1)', table.stdout)
 
+    def test_integers_beyond_float_range_key_without_crashing(self) -> None:
+        big = 10 ** 400
+        rows = [{'id': 'h', 'tags': [], 'stages': [{'name': 'calc', 'expected': {'n': big}, 'actual': {'n': big + 5}, 'error': None}]},
+                {'id': 'r', 'tags': [], 'stages': [{'name': 'calc', 'expected': {'n': big}, 'actual': {'n': 3 * big}, 'error': None}]},
+                {'id': 'same', 'tags': [], 'stages': [{'name': 'calc', 'expected': {'n': big}, 'actual': {'n': big}, 'error': None}]}]
+        result = self.run_json(rows)
+        self.assertEqual(result['passes'], 1)
+        self.assertEqual(sorted(g['key'] for g in result['groups']), ['calc | n | changed | +2e400', 'calc | n | changed | +5'])
+        old = self.root / 'big_old.jsonl'
+        new = self.root / 'big_new.jsonl'
+        old.write_text(json.dumps({'id': 'h', 'checkpoints': [{'name': 'calc', 'value': big, 'error': None}]}) + '\n', encoding='utf-8')
+        new.write_text(json.dumps({'id': 'h', 'checkpoints': [{'name': 'calc', 'value': big + 1, 'error': None}]}) + '\n', encoding='utf-8')
+        check = subprocess.run([sys.executable, str(CHECKPOINTS / 'join.py'), 'check', str(old), str(new)], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(json.loads(check.stdout)['stage'], 'calc')
+
     def test_error_keys_split_one_exception_type_by_message(self) -> None:
         err = lambda i, msg: {'id': i, 'tags': [], 'stages': [
             {'name': 'parse', 'expected': None, 'actual': None, 'error': msg}]}
@@ -3664,6 +3680,31 @@ class CheckpointsTests(unittest.TestCase):
             sys.path.remove(str(CHECKPOINTS))
         self.assertEqual(got, want)
         self.assertEqual(got, {'items': [{'v': 2}], 'keep': 1, 'nested': {'ok': 2}})
+
+    def test_record_ts_error_text_matches_capture_py(self) -> None:
+        bun = shutil.which('bun')
+        if not bun:
+            self.skipTest('bun not on PATH')
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            from capture_py import _format_error
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+
+        class OrderError(ValueError):
+            pass
+        cases = ['bad quantity -1 for ', '  padded  ', '']
+        want = [_format_error(OrderError(m)) for m in cases]
+        driver = self.root / 'err.ts'
+        driver.write_text(textwrap.dedent(f'''
+            import {{ errorText }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            class OrderError extends Error {{ override name = "OrderError"; }}
+            console.log(JSON.stringify({json.dumps(cases)}.map((m) => errorText(new OrderError(m)))));
+        '''), encoding='utf-8')
+        proc = subprocess.run([bun, 'run', str(driver)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), want)
+        self.assertEqual(want, ['OrderError: bad quantity -1 for', 'OrderError: padded', 'OrderError'])
 
     def test_in_place_arg_capture_propose_returns_none_and_verify(self) -> None:
         self.write_pkg('mut_pkg', {

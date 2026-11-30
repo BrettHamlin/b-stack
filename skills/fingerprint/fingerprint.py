@@ -107,7 +107,8 @@ def exact_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     if is_number(a) and is_number(b):
-        if math.isnan(a) and math.isnan(b):
+        # Integers can be far past float range; only floats can be NaN.
+        if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
             return True
         return a == b
     if isinstance(a, dict) and isinstance(b, dict):
@@ -124,13 +125,17 @@ def exact_equal(a: Any, b: Any) -> bool:
 def bucket_signed_gap(diff: int | float) -> str:
     if diff == 0:
         return '0'
-    if math.isnan(diff) or math.isinf(diff):
+    if isinstance(diff, float) and (math.isnan(diff) or math.isinf(diff)):
         return str(diff)
     sign = '+' if diff > 0 else '-'
     mag = abs(diff)
-    exp = math.floor(math.log10(mag))
-    unit = 10 ** exp
-    lead = int(mag / unit + 1e-12)
+    if isinstance(mag, int):
+        # Exact for any size; float division would overflow past about 1.8e308.
+        digits = str(mag)
+        exp, lead = len(digits) - 1, int(digits[0])
+    else:
+        exp = math.floor(math.log10(mag))
+        lead = int(mag / 10 ** exp + 1e-12)
     if lead >= 10:
         lead = 1
         exp += 1
@@ -142,8 +147,11 @@ def bucket_signed_gap(diff: int | float) -> str:
 
 
 def bucket_number_gap(expected: int | float, actual: int | float) -> str:
-    if expected != 0 and actual != 0 and math.isfinite(expected) and math.isfinite(actual):
-        ratio = actual / expected
+    try:
+        ratio = actual / expected if expected != 0 and actual != 0 and math.isfinite(expected) and math.isfinite(actual) else None
+    except OverflowError:  # integers too large for a float ratio
+        ratio = None
+    if ratio is not None:
         if math.isclose(ratio, -1.0, rel_tol=1e-9, abs_tol=0.0):
             return 'x-1'
         for exp in RATIO_EXPONENTS:
@@ -180,7 +188,10 @@ def bucket_string_diff(expected: str, actual: str) -> str:
 
 def try_parse_float(value: Any) -> float | None:
     if is_number(value):
-        return float(value) if math.isfinite(value) else None
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:  # an integer past float range has no float form to compare
+            return None
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -303,9 +314,12 @@ def record_ratio(record: dict[str, Any]) -> float | None:
         expected, actual = stage.get('expected'), stage.get('actual')
         if not exact_equal(expected, actual):
             exp_leaf, act_leaf = first_diff_leaf(expected, actual)
-            if (is_number(exp_leaf) and is_number(act_leaf) and exp_leaf != 0
-                    and math.isfinite(exp_leaf) and math.isfinite(act_leaf)):
-                return act_leaf / exp_leaf
+            if is_number(exp_leaf) and is_number(act_leaf) and exp_leaf != 0:
+                try:
+                    if math.isfinite(exp_leaf) and math.isfinite(act_leaf):
+                        return act_leaf / exp_leaf
+                except OverflowError:  # integers past float range
+                    return None
             return None
     return None
 
