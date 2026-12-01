@@ -63,6 +63,10 @@ class _RunState:
         self.perturb_spec = perturb_spec
         self.old_checkpoints = old_checkpoints
         self.call_counts: dict[str, int] = {}
+        # Checkpointed calls in progress, and how many times each name has returned or raised, so an
+        # isolated sweep never feeds a stage called inside another one or before its predecessor finished.
+        self.depth = 0
+        self.finished_counts: dict[str, int] = {}
         self.perturb_counts: dict[str, int] = {}
         self.events: list[dict[str, Any]] = []
         self.error_recorded = False
@@ -145,6 +149,14 @@ def _find_old_checkpoint_pos(old_cps: list[dict[str, Any]], name: str, call_num:
             if cp.get('name') == name:
                 return idx
     return None
+
+
+def _split_numbered(event_name: str) -> tuple[str, int]:
+    """'name#k' -> ('name', k); a plain 'name' is its first call."""
+    base, sep, num = event_name.rpartition('#')
+    if sep and num.isdigit():
+        return base, int(num)
+    return event_name, 1
 
 
 def _extract_captured(fn: Any, capture_spec: str, args: tuple[Any, ...], kwargs: dict[str, Any], result: Any) -> Any:
@@ -355,9 +367,14 @@ def capture_records(
                         iso_flag, iso_reason = False, 'checkpoint not found in old capture'
                     elif pos == 0:
                         iso_flag, iso_reason = False, 'no earlier checkpoint'
+                    elif state.depth > 0:
+                        iso_flag, iso_reason = False, "called inside another checkpoint's call"
                     else:
                         prev_cp = state.old_checkpoints[pos - 1]
-                        if prev_cp.get('error'):
+                        prev_name, prev_num = _split_numbered(prev_cp.get('name', ''))
+                        if state.finished_counts.get(prev_name, 0) < prev_num:
+                            iso_flag, iso_reason = False, 'previous checkpoint had not finished when this stage was called'
+                        elif prev_cp.get('error'):
                             iso_flag, iso_reason = False, 'previous checkpoint errored'
                         elif _recorded_through_view_or_ignore(spec_by_name, prev_cp):
                             iso_flag, iso_reason = False, 'previous checkpoint is recorded through a view or ignore, not its real value'
@@ -379,6 +396,7 @@ def capture_records(
                                 iso_flag = True
                     if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
                         not_isolated_out.setdefault(name, iso_reason)
+                state.depth += 1
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as exc:
@@ -392,6 +410,9 @@ def capture_records(
                         state.events.append(ev)
                         state.error_recorded = True
                     raise
+                finally:
+                    state.depth -= 1
+                    state.finished_counts[name] = state.finished_counts.get(name, 0) + 1
                 if capture_spec == 'return' and name in state.perturb:
                     result = state.perturb[name](result)
                 if not state.error_recorded:

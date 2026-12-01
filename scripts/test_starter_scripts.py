@@ -9,6 +9,7 @@ Usage: python3 scripts/test_starter_scripts.py
 """
 from pathlib import Path
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -4654,6 +4655,130 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(set(reasons), {'s1', 's2', 's3'})
         self.assertIn('shape', reasons['s2'])
         self.assertIn('shape', reasons['s3'])
+
+    NESTED = "called inside another checkpoint's call"
+    UNFINISHED = 'previous checkpoint had not finished when this stage was called'
+
+    def _isolated_pipeline(self, tag: str, old_src: str, new_src: str, names: list[str], x: int) -> tuple[list, list]:
+        """Capture old on x, then new with --isolated-from; return (checkpoints, not_isolated) of the new run."""
+        old_dir = self.write_pkg(f'{tag}_old', {'pipe/__init__.py': old_src})
+        new_dir = self.write_pkg(f'{tag}_new', {'pipe/__init__.py': new_src})
+        inputs = self.write_jsonl(f'{tag}_in.jsonl', [{'id': 'i1', 'x': x}])
+        contract = self.root / f'{tag}.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'pipe.{n}', 'why': f'Computes {n}'} for n in names]}), encoding='utf-8')
+        old_cap = self.root / f'{tag}_old.jsonl'
+        iso_cap = self.root / f'{tag}_iso.jsonl'
+        old = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_dir),
+                            '--unverified', '-o', str(old_cap))
+        self.assertEqual(old.returncode, 0, old.stderr)
+        iso = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '--unverified',
+                            '--isolated-from', str(old_cap), '-o', str(iso_cap))
+        self.assertEqual(iso.returncode, 0, iso.stderr)
+        rec = json.loads(iso_cap.read_text(encoding='utf-8').splitlines()[0])
+        meta = json.loads(Path(f'{iso_cap}.meta.json').read_text(encoding='utf-8'))
+        return ([[c['name'], c['value'], c.get('isolated'), c.get('isolated_reason')] for c in rec['checkpoints']],
+                [[n['name'], n['reason']] for n in meta.get('not_isolated', [])])
+
+    NEST_OLD = textwrap.dedent('''
+        def parse(x):
+            return x + 1
+        def inner(y):
+            return y * 2
+        def outer(y):
+            return inner(y) + 5
+    ''')
+    NEST_NEW = textwrap.dedent('''
+        def parse(x):
+            return x + 10
+        def inner(y):
+            return y * 3
+        def outer(y):
+            return inner(y) + 7
+    ''')
+
+    def test_isolated_from_does_not_feed_nested_stages(self) -> None:
+        # outer calls inner, so old return order is parse, inner, outer. Feeding outer its predecessor
+        # (old inner = 4) would hand it a value computed inside it. inner runs inside outer (R1); outer is
+        # called before inner has finished (R2). Both run on their real arguments.
+        run = 'def run(x):\n    return outer(parse(x))\n'
+        cps, not_iso = self._isolated_pipeline('isonest', self.NEST_OLD + run, self.NEST_NEW + run,
+                                               ['parse', 'inner', 'outer'], 1)
+        self.assertEqual(cps, [['parse', 11, False, 'no earlier checkpoint'],
+                               ['inner', 33, False, self.NESTED],
+                               ['outer', 40, False, self.UNFINISHED]])
+        self.assertEqual(not_iso, [['inner', self.NESTED], ['outer', self.UNFINISHED],
+                                   ['parse', 'no earlier checkpoint']])
+
+    def test_isolated_from_still_feeds_a_flat_pipeline(self) -> None:
+        # R3: total's predecessor parse has finished, so total gets old parse (2) and returns 2 * 3.
+        old = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        new = 'def parse(x):\n    return x + 10\ndef total(y):\n    return y * 3\ndef run(x):\n    return total(parse(x))\n'
+        cps, not_iso = self._isolated_pipeline('isoflat', old, new, ['parse', 'total'], 1)
+        self.assertEqual(cps, [['parse', 11, False, 'no earlier checkpoint'], ['total', 6, True, None]])
+        self.assertEqual(not_iso, [['parse', 'no earlier checkpoint']])
+
+    def test_isolated_from_feeds_a_top_stage_after_a_nested_group(self) -> None:
+        # R4: total runs after outer returned, so it gets old outer (3 * 2 + 5 = 11) and returns 11 - 2,
+        # though outer itself was not fed.
+        run = 'def run(x):\n    return total(outer(parse(x)))\n'
+        old = self.NEST_OLD + 'def total(z):\n    return z - 1\n' + run
+        new = self.NEST_NEW + 'def total(z):\n    return z - 2\n' + run
+        cps, not_iso = self._isolated_pipeline('isomixed', old, new, ['parse', 'inner', 'outer', 'total'], 2)
+        self.assertEqual(cps, [['parse', 12, False, 'no earlier checkpoint'],
+                               ['inner', 36, False, self.NESTED],
+                               ['outer', 43, False, self.UNFINISHED],
+                               ['total', 9, True, None]])
+        self.assertEqual(not_iso, [['inner', self.NESTED], ['outer', self.UNFINISHED],
+                                   ['parse', 'no earlier checkpoint']])
+
+    def test_isolated_from_counts_finished_calls_for_a_repeated_nested_stage(self) -> None:
+        # R5: old order is parse#1, inner#1, outer#1, parse#2, inner#2, outer#2. parse#2 follows outer#1,
+        # which has finished, so it is fed old outer#1 (9). outer#2's predecessor is inner#2, and inner has
+        # finished once, not twice, when outer#2 is called, so outer#2 is not fed old inner#2.
+        run = 'def run(x):\n    return outer(parse(x)) + outer(parse(x + 1))\n'
+        cps, not_iso = self._isolated_pipeline('isotwice', self.NEST_OLD + run, self.NEST_NEW + run,
+                                               ['parse', 'inner', 'outer'], 1)
+        self.assertEqual(cps, [['parse#1', 11, False, 'no earlier checkpoint'],
+                               ['inner#1', 33, False, self.NESTED],
+                               ['outer#1', 40, False, self.UNFINISHED],
+                               ['parse#2', 19, True, None],
+                               ['inner#2', 57, False, self.NESTED],
+                               ['outer#2', 64, False, self.UNFINISHED]])
+        self.assertEqual(not_iso, [['inner', self.NESTED], ['outer', self.UNFINISHED],
+                                   ['parse', 'no earlier checkpoint']])
+
+    def test_isolated_sweep_of_identical_compare_versions_code_finds_no_groups(self) -> None:
+        # fingerprint.summarize calls the other checkpointed stages. An isolated sweep of the same code on
+        # both sides must find nothing; feeding nested stages their return-order predecessor made false groups.
+        spec = importlib.util.spec_from_file_location('cv_run', FINGERPRINT.parent / 'compare_versions' / 'run.py')
+        cv_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cv_run)
+        batches = cv_run._make_batches(FINGERPRINT, n_batches=4, batch_size=15, seed=10)
+        inputs = self.write_jsonl('cv_in.jsonl', batches)
+        pkg = self.root / 'cv_pkg'
+        pkg.mkdir()
+        shutil.copy2(FINGERPRINT, pkg / 'fingerprint.py')
+        (pkg / 'fp_entry.py').write_text(
+            'import fingerprint\n\n'
+            'def run_batch(batch):\n'
+            '    return fingerprint.summarize(batch["records"], history=batch.get("history"))\n', encoding='utf-8')
+        contract = self.root / 'cv_contract.json'
+        shutil.copy2(cv_run.CONTRACT_TEMPLATE, contract)
+        old_cap = self.root / 'cv_old.jsonl'
+        iso_cap = self.root / 'cv_iso.jsonl'
+        sweep = self.root / 'cv_sweep.jsonl'
+        for args in (['capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified',
+                      '-o', str(old_cap)],
+                     ['capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified',
+                      '--isolated-from', str(old_cap), '-o', str(iso_cap)],
+                     ['join.py', str(old_cap), str(iso_cap), '--contract', str(contract), '--inputs', str(inputs),
+                      '--split-stages', '-o', str(sweep)]):
+            proc = self.run_tool(*args)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        fp = json.loads(subprocess.run([sys.executable, str(FINGERPRINT), '--json', str(sweep)],
+                                       capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([g['key'] for g in fp['groups']], [])
 
     def test_record_ts_matches_python_error_names_and_contract_max_depth(self) -> None:
         # A JS subclass keeps name "Error" unless set, so errorText uses the class name like Python's type name.

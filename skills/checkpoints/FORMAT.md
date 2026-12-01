@@ -171,5 +171,7 @@ In an isolated-stage sweep (`isolated/`), a new-side stage may be fed the old ca
 - The contract has no top-level `ignore`.
 - The old occurrence has `error: null` and does not have `view: true`.
 - Its serialized value contains no `"__type__"`, `"<cycle:"`, or `"<max_depth:"` markers (it is plain JSON data).
+- No other checkpointed call is still in progress when the stage is called. A stage called inside another one (nested) is not fed, with the reason `"called inside another checkpoint's call"`.
+- The previous stage `P` (or `P#k`) has finished, by returning or raising, at least k times in the new run when the stage is called (plain `P` counts as k = 1). Otherwise the reason is `"previous checkpoint had not finished when this stage was called"`. When an outer stage calls inner stages, its previous event in return order is an inner stage, which is not its input.
 
 Otherwise, pass the new side's own previous value and mark the checkpoint `isolated: false` with a non-empty `isolated_reason`.
