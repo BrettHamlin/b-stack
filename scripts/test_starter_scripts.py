@@ -11937,15 +11937,23 @@ class SweepTests(unittest.TestCase):
     def test_forbid_root_catches_a_case_alias_of_the_head(self) -> None:
         head = self.make_head('headdir')
         upper = self.root / 'HEADDIR'
-        if not upper.exists():
-            self.skipTest('this volume is case-sensitive, so a case alias is a different folder')
         body = f'import sys\nsys.path.insert(0, {str(upper / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
-        control, guarded, out = self.guarded_capture('case', body, head)
-        self.assertEqual(control.returncode, 0, control.stderr)
-        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
-        self.assertIn('inside the forbidden root', guarded.stderr)
-        self.assertIn(str(upper / 'impl'), guarded.stderr)
-        self.assertFalse(out.exists())
+        if upper.exists():
+            # Case-insensitive volume: HEADDIR is the head under another spelling, so the guard must refuse it.
+            control, guarded, out = self.guarded_capture('case', body, head)
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+            self.assertIn('inside the forbidden root', guarded.stderr)
+            self.assertIn(str(upper / 'impl'), guarded.stderr)
+            self.assertFalse(out.exists())
+        else:
+            # Case-sensitive volume: HEADDIR is a different folder, so a guard that folded case would wrongly
+            # refuse it. The guarded capture must succeed and match the unguarded one byte for byte.
+            self.make_head('HEADDIR')
+            control, guarded, out = self.guarded_capture('case', body, head)
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertEqual(guarded.returncode, 0, guarded.stdout + guarded.stderr)
+            self.assertEqual(out.read_bytes(), (out.parent / 'control.jsonl').read_bytes())
 
     def test_forbid_root_catches_a_re_export_from_the_head(self) -> None:
         head = self.make_head()
