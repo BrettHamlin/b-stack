@@ -635,9 +635,24 @@ def main(argv: list[str] | None = None) -> int:
           'worktree, new --work folder)')
     print(f'old side: {old_root} (detached at {plan.old_commit[:12]}); keep it until the sweep is recorded, '
           f'then: git worktree remove {q_old}')
+    gate = find_gate()
+    if gate:
+        print(f'gate is {gate}; run the line below as: {gate} record sweep ...')
+    else:
+        print("full-send's gate was not found (set TSTACK_GATE, or link tstack's skills into ~/.claude/skills, "
+              '~/.codex/skills or ~/.agents/skills); run the line below with its path in place of gate')
     print(f'gate record sweep --dir {shlex.quote(str(plan.work))} --new-cmd {shlex.quote(new_cmd_template(plan))} '
           f'--base {shlex.quote(plan.base)}')
     return 1 if total else 0
+
+
+def find_gate() -> Path | None:
+    """full-send's gate script: $TSTACK_GATE, else the full-send skill linked under ~/.claude, ~/.codex or
+    ~/.agents (the places the gate itself looks for the checkpoints audit)."""
+    given = os.environ.get('TSTACK_GATE')
+    candidates = [Path(given)] if given else [Path.home() / d / 'skills/full-send/scripts/gate'
+                                              for d in ('.claude', '.codex', '.agents')]
+    return next((c for c in candidates if c.is_file()), None)
 
 
 if __name__ == '__main__':

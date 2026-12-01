@@ -11413,6 +11413,28 @@ class SweepTests(unittest.TestCase):
                          (second / 'directed/inputs.jsonl').read_bytes())
         self.assertNotEqual((first / 'run/inputs.jsonl').read_bytes(), (other / 'run/inputs.jsonl').read_bytes())
 
+    def test_the_line_before_the_gate_command_says_where_the_gate_is(self) -> None:
+        # `gate` is not on PATH: the output names the installed gate's absolute path, or says it was not found.
+        repo = self.make_repo('flat')
+        home = self.root / 'home'
+        gate = home / '.claude/skills/full-send/scripts/gate'
+        gate.parent.mkdir(parents=True)
+        gate.write_text('#!/bin/sh\n', encoding='utf-8')
+        env = {**self.env, 'HOME': str(home)}
+        env.pop('TSTACK_GATE', None)
+        proc = self.sweep(repo, self.root / 'work', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        self.assertTrue(lines[-1].startswith('gate record sweep'), lines[-1])
+        self.assertEqual(lines[-2], f'gate is {gate}; run the line below as: {gate} record sweep ...')
+        gate.unlink()
+        proc = self.sweep(repo, self.root / 'work2', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        self.assertTrue(lines[-1].startswith('gate record sweep'), lines[-1])
+        self.assertIn("full-send's gate was not found", lines[-2])
+        self.assertIn('TSTACK_GATE', lines[-2])
+
     def test_sweep_probes_become_the_directed_inputs(self) -> None:
         probes = ''.join(json.dumps({'id': f'p-{n}', 'x': n}) + '\n' for n in (0, -1, 7, 10 ** 6))
         repo = self.make_repo('flat', contract_extra={'sweep_probes': 'probes.jsonl'})
