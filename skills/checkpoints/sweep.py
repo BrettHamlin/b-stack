@@ -279,11 +279,7 @@ def generate(plan: Plan, old_root: Path, folder: Path, count: int, seed: int, id
 
 def stamp_and_capture_old(plan: Plan, old_root: Path, folder: Path, template: str) -> None:
     contract, inputs = folder / 'checkpoints.json', folder / 'inputs.jsonl'
-    # Bootstrap: main's capture_py.py refuses to capture without a passing stamp, and verify.py --cmd runs it, so
-    # stamp once with --path first. Once capture_py.py no longer needs a stamp under --cmd (PR #52), this step is
-    # unnecessary but harmless: the --cmd stamp below replaces it.
-    run_step(f'verify.py --path (bootstrap) for {folder.name}/',
-             [*PY, VERIFY, contract, inputs, '--path', plan.old_python_path(old_root)], cwd=old_root)
+    # capture_py.py runs under verify.py --cmd with no earlier stamp, so no --path stamp comes first.
     run_step(f'verify.py --cmd for {folder.name}/', [*PY, VERIFY, contract, inputs, '--cmd', template], cwd=old_root)
     # Capture with the exact stamped command from cmd_cwd, as audit.py replays it.
     run_step(f'old-side capture for {folder.name}/', fill(template, folder, folder / 'old.jsonl', folder.name),

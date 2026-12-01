@@ -11591,5 +11591,26 @@ class SweepTests(unittest.TestCase):
         self.assertNotIn('\u2014', workers)
 
 
+    def test_the_old_side_stamps_with_verify_cmd_alone(self) -> None:
+        # capture_py.py runs under verify.py --cmd with no earlier stamp (PR #52), so sweep.py needs no --path
+        # bootstrap: the stamped command, run from the old worktree into a folder with no stamp, passes on its own.
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertEqual(stamp['paths'], [])
+        fresh = self.root / 'fresh'
+        fresh.mkdir()
+        for name in ('checkpoints.json', 'inputs.jsonl'):
+            shutil.copyfile(work / 'run' / name, fresh / name)
+        verify = subprocess.run([sys.executable, str(CHECKPOINTS / 'verify.py'), str(fresh / 'checkpoints.json'),
+                                 str(fresh / 'inputs.jsonl'), '--cmd', stamp['cmd']],
+                                cwd=stamp['cmd_cwd'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        again = json.loads((fresh / 'checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertEqual((again['result'], again['cmd']), ('pass', stamp['cmd']))
+
+
 if __name__ == '__main__':
     unittest.main()
