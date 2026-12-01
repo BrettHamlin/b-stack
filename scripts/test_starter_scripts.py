@@ -5169,6 +5169,13 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(by_x, {1: 10, 2: 25})
         self.assertEqual(locked['resolved_disagreements'], 1)
 
+        # Resolution that drops a required rule (R2) must be rejected by --require-rules R1,R2
+        res_drop_r2 = self.write_json('res_drop_r2.json', {did: 'A'})
+        proc_drop = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                                '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
+                                '--require-rules', 'R1,R2', '--resolutions', str(res_drop_r2))
+        self.assertEqual(proc_drop.returncode, 1)
+
     def test_grade_strict_types_f1_redraw_and_timeout_canary(self) -> None:
         vault = self.write_json('vault/k.json', {
             'canary': 'deadbeefcafebabe0123456789abcdef',
@@ -5267,7 +5274,7 @@ class AnswerKeyTests(unittest.TestCase):
         ]})
         rec1 = self.root / 'vault/rec1.json'
         self.assertEqual(self.run_kt('grade', '--key', str(k1), '--runner', f'{sys.executable} {runner}',
-                                     '--receipt-out', str(rec1)).returncode, 0)
+                                     '--files', str(f), '--receipt-out', str(rec1)).returncode, 0)
         manifest = self.root / 'vault/layers.json'
         self.assertEqual(self.run_kt('lock-layer', '--manifest', str(manifest), '--layer', 'model',
                                      '--key', str(k1), '--receipt', str(rec1), '--files', str(f)).returncode, 0)
@@ -5277,32 +5284,59 @@ class AnswerKeyTests(unittest.TestCase):
         f.write_text('x = 2\n')
         self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 1)
 
-        # Same cases with a different canary (same cases_sha256) must STILL fail --amend
-        k1_clone = self.write_json('vault/k1_clone.json', {'canary': 'f'*32, 'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1}
+        # Unrelated logic-only key cannot authorize amending model layer
+        k_logic = self.write_json('vault/k_logic.json', {'canary': '2'*32, 'cases': [
+            {'layer': 'logic', 'rule': 'R2', 'label': 'a', 'input': {'x': 2}, 'expected': 2}
         ]})
-        rec1_clone = self.root / 'vault/rec1_clone.json'
-        self.assertEqual(self.run_kt('grade', '--key', str(k1_clone), '--runner', f'{sys.executable} {runner}',
-                                     '--receipt-out', str(rec1_clone)).returncode, 0)
+        rec_logic = self.root / 'vault/rec_logic.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k_logic), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), '--receipt-out', str(rec_logic)).returncode, 0)
         self.assertEqual(
             self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
-                        '--amended-key', str(k1_clone), '--amended-receipt', str(rec1_clone)).returncode,
+                        '--amended-key', str(k_logic), '--amended-receipt', str(rec_logic)).returncode,
             1,
         )
 
-        # Genuine amended key with changed cases + passing receipt passes check-layers and lock-layer --amend
+        # Tampered stored cases_sha256 with identical cases must fail
+        k1_fake = self.write_json('vault/k1_fake.json', {'canary': 'f'*32, 'cases_sha256': 'a'*64, 'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1}
+        ]})
+        rec1_fake = self.root / 'vault/rec1_fake.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k1_fake), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), '--receipt-out', str(rec1_fake)).returncode, 0)
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key', str(k1_fake), '--amended-receipt', str(rec1_fake)).returncode,
+            1,
+        )
+
+        # Genuine amended key with changed model cases + passing receipt passes
         k2 = self.write_json('vault/k2.json', {'canary': '1'*32, 'cases': [
             {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
             {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
         ]})
         rec2 = self.root / 'vault/rec2.json'
         self.assertEqual(self.run_kt('grade', '--key', str(k2), '--runner', f'{sys.executable} {runner}',
-                                     '--receipt-out', str(rec2)).returncode, 0)
+                                     '--files', str(f), '--receipt-out', str(rec2)).returncode, 0)
         self.assertEqual(
             self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
                         '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
             0,
         )
+        # Editing model.py AFTER grading invalidates rec2 for both check-layers and lock-layer
+        f.write_text('x = 999\n')
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
+            1,
+        )
+        self.assertEqual(
+            self.run_kt('lock-layer', '--amend', '--manifest', str(manifest), '--layer', 'model',
+                        '--key', str(k2), '--receipt', str(rec2), '--files', str(f)).returncode,
+            1,
+        )
+        # Restore graded content and lock cleanly
+        f.write_text('x = 2\n')
         self.assertEqual(
             self.run_kt('lock-layer', '--amend', '--manifest', str(manifest), '--layer', 'model',
                         '--key', str(k2), '--receipt', str(rec2), '--files', str(f)).returncode,
@@ -5328,11 +5362,15 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(self.run_kt('overlap', '--notes', str(clean), '--original', str(orig),
                                      '--forbidden-names', 'parse_row').returncode, 0)
 
-        # Short exact limit (5 tokens) works accurately
+        # Short exact limit (5 tokens) and short normalized limit (5 tokens) both work
         short_copy = self.root / 'short.md'
         short_copy.write_text('Computes `total += (val * 3)` directly.\n')
         self.assertEqual(self.run_kt('overlap', '--notes', str(short_copy), '--original', str(orig),
                                      '--exact-limit', '5').returncode, 1)
+        short_norm = self.root / 'short_norm.md'
+        short_norm.write_text('`acc += (v * 9)`\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(short_norm), '--original', str(orig),
+                                     '--norm-limit', '5').returncode, 1)
 
         renamed = self.root / 'renamed.md'
         renamed.write_text(textwrap.dedent('''\

@@ -93,6 +93,14 @@ def _cases_digest(cases: list[dict]) -> str:
     return _sha256_bytes(_canon(normalized).encode())
 
 
+def _layer_cases_digest(cases: list[dict], layer: str) -> str | None:
+    """Content-only digest of cases belonging to `layer`, or None if no cases cover `layer`."""
+    layer_cases = [c for c in cases if c.get('layer') == layer]
+    if not layer_cases:
+        return None
+    return _cases_digest(layer_cases)
+
+
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
@@ -353,6 +361,13 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         )
         return 1
 
+    # Re-validate merged cases against schema and required rules (resolutions can change rules)
+    merged_errs, _ = validate_key_data({'cases': merged}, req)
+    if merged_errs:
+        for e in merged_errs:
+            print(f'ERROR merged: {e}', file=sys.stderr)
+        return 1
+
     canary = secrets.token_hex(16)
     cases_sha = _cases_digest(merged)
     locked = {
@@ -451,6 +466,14 @@ def cmd_grade(args: argparse.Namespace) -> int:
         cases = rd_cases
         redrawn = True
 
+    graded_files: dict[str, str] = {}
+    for fp in (args.files or []):
+        p = Path(fp).resolve()
+        if not p.is_file():
+            print(f'keytool: file not found: {p}', file=sys.stderr)
+            return 2
+        graded_files[str(p)] = _sha256_file(p)
+
     graded_cases_sha = _cases_digest(cases)
     payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]})
     runner_argv = shlex.split(args.runner)
@@ -495,6 +518,15 @@ def cmd_grade(args: argparse.Namespace) -> int:
                 status = 'protocol_error'
                 passed = [False] * len(cases)
 
+    # Verify graded files were not mutated while the runner executed
+    if graded_files:
+        for fp, before_sha in graded_files.items():
+            p = Path(fp)
+            if not p.is_file() or _sha256_file(p) != before_sha:
+                status = 'files_changed_during_grade'
+                passed = [False] * len(cases)
+                break
+
     accepted = (status == 'ok') and all(passed)
     failing_rules = sorted({c['rule'] for c, ok in zip(cases, passed) if not ok}, key=_rule_sort_key)
 
@@ -526,6 +558,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
         'total_count': len(cases),
         'failing_rules': failing_rules,
         'canary_leaked': canary_leaked,
+        'files': graded_files,
     }
     if args.receipt_out:
         _write_json(Path(args.receipt_out), receipt)
@@ -539,22 +572,47 @@ def cmd_grade(args: argparse.Namespace) -> int:
 
 # --- Subcommands: lock-layer & check-layers -------------------------------------------------------------------
 
-def _load_key_and_receipt(key_path: Path, receipt_path: Path) -> tuple[str, str]:
-    """Verify locked key + passing grade receipt and return (key_sha256, cases_sha256)."""
+def _load_key_and_receipt(key_path: Path, receipt_path: Path) -> tuple[str, str, list[dict], dict[str, str]]:
+    """Verify locked key + passing grade receipt and return (key_sha, recomputed_cases_sha, cases, receipt_files)."""
     try:
         key_data = json.loads(key_path.read_text())
         rec_data = json.loads(receipt_path.read_text())
     except Exception as exc:
         raise ValueError(f'cannot read key or receipt: {exc}') from exc
-    if not isinstance(key_data, dict) or not isinstance(key_data.get('cases'), list) or not key_data['cases']:
-        raise ValueError('locked key has no cases')
+    errs, _ = validate_key_data(key_data)
+    if errs:
+        raise ValueError(f'locked key failed validation: {errs[0]}')
+    cases = key_data['cases']
     key_sha = _sha256_file(key_path)
-    cases_sha = key_data.get('cases_sha256') or _cases_digest(key_data['cases'])
+    cases_sha = _cases_digest(cases)
+    stored_sha = key_data.get('cases_sha256')
+    if stored_sha is not None and stored_sha != cases_sha:
+        raise ValueError('locked key cases_sha256 does not match recomputed cases digest')
     if not isinstance(rec_data, dict) or rec_data.get('accepted') is not True:
         raise ValueError('grade receipt is not accepted')
     if rec_data.get('key_sha256') != key_sha:
         raise ValueError('grade receipt key_sha256 does not match locked key')
-    return key_sha, cases_sha
+    if rec_data.get('redrawn') is not True and rec_data.get('cases_sha256') != cases_sha:
+        raise ValueError('grade receipt cases_sha256 does not match locked key cases')
+    rec_files = rec_data.get('files')
+    if not isinstance(rec_files, dict) or not rec_files:
+        raise ValueError('grade receipt has no file hashes; run grade with --files <paths...>')
+    return key_sha, cases_sha, cases, rec_files
+
+
+def _verify_files_match_receipt(file_paths: list[Path], rec_files: dict[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in file_paths:
+        rp = str(p.resolve())
+        if not p.is_file():
+            raise ValueError(f'file not found: {rp}')
+        if rp not in rec_files:
+            raise ValueError(f'file {rp} was not hashed in the grade receipt')
+        cur_sha = _sha256_file(p)
+        if cur_sha != rec_files[rp]:
+            raise ValueError(f'file {rp} changed since grade receipt was recorded')
+        out[rp] = cur_sha
+    return out
 
 
 def cmd_lock_layer(args: argparse.Namespace) -> int:
@@ -571,36 +629,40 @@ def cmd_lock_layer(args: argparse.Namespace) -> int:
         manifest = {'layers': {}}
 
     try:
-        key_sha, cases_sha = _load_key_and_receipt(Path(args.key), Path(args.receipt))
+        key_sha, cases_sha, cases, rec_files = _load_key_and_receipt(Path(args.key), Path(args.receipt))
     except ValueError as exc:
         print(f'keytool: {exc}', file=sys.stderr)
         return 2
+
+    layer_cases_sha = _layer_cases_digest(cases, args.layer)
+    if layer_cases_sha is None:
+        print(f'keytool: locked key has no cases covering layer {args.layer!r}', file=sys.stderr)
+        return 1
 
     existing = manifest['layers'].get(args.layer)
     if existing is not None:
         if not args.amend:
             print(f'keytool: layer {args.layer!r} is already locked; pass --amend with a new amended key', file=sys.stderr)
             return 1
-        if cases_sha == existing.get('cases_sha256'):
-            print(f'keytool: --amend for layer {args.layer!r} requires a key with changed case content', file=sys.stderr)
+        if layer_cases_sha == existing.get('layer_cases_sha256'):
+            print(f'keytool: --amend for layer {args.layer!r} requires changed cases for that layer', file=sys.stderr)
             return 1
 
-    files: dict[str, str] = {}
-    for fp in args.files:
-        p = Path(fp).resolve()
-        if not p.is_file():
-            print(f'keytool: file not found: {p}', file=sys.stderr)
-            return 2
-        files[str(p)] = _sha256_file(p)
+    try:
+        files = _verify_files_match_receipt([Path(fp) for fp in args.files], rec_files)
+    except ValueError as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 1
 
     manifest['layers'][args.layer] = {
         'locked_at': _now_iso(),
         'key_sha256': key_sha,
         'cases_sha256': cases_sha,
+        'layer_cases_sha256': layer_cases_sha,
         'files': files,
     }
     _write_json(manifest_path, manifest)
-    print(f'LOCKED LAYER {args.layer}: {len(files)} file(s) (cases_sha256={cases_sha[:12]})')
+    print(f'LOCKED LAYER {args.layer}: {len(files)} file(s) (layer_cases_sha256={layer_cases_sha[:12]})')
     return 0
 
 
@@ -618,7 +680,8 @@ def cmd_check_layers(args: argparse.Namespace) -> int:
         return 2
 
     amended = set(args.amend or [])
-    amended_cases_sha = ''
+    amended_cases: list[dict] = []
+    amended_rec_files: dict[str, str] = {}
     if amended:
         if not args.amended_key or not args.amended_receipt:
             print(
@@ -628,7 +691,9 @@ def cmd_check_layers(args: argparse.Namespace) -> int:
             )
             return 2
         try:
-            _, amended_cases_sha = _load_key_and_receipt(Path(args.amended_key), Path(args.amended_receipt))
+            _, _, amended_cases, amended_rec_files = _load_key_and_receipt(
+                Path(args.amended_key), Path(args.amended_receipt)
+            )
         except ValueError as exc:
             print(f'keytool: invalid amended key/receipt: {exc}', file=sys.stderr)
             return 1
@@ -636,19 +701,28 @@ def cmd_check_layers(args: argparse.Namespace) -> int:
     violations: list[str] = []
     for layer, info in manifest.get('layers', {}).items():
         changed = []
+        layer_paths: list[Path] = []
         for fp, expected_sha in info.get('files', {}).items():
             p = Path(fp)
+            layer_paths.append(p)
             if not p.is_file():
                 changed.append(f'{fp} (deleted)')
             elif _sha256_file(p) != expected_sha:
                 changed.append(fp)
         if changed:
             if layer in amended:
-                if amended_cases_sha == info.get('cases_sha256'):
+                new_layer_sha = _layer_cases_digest(amended_cases, layer)
+                if new_layer_sha is None:
+                    violations.append(f'layer {layer} declared --amend but amended key has no cases for layer {layer}')
+                elif new_layer_sha == info.get('layer_cases_sha256'):
                     violations.append(
-                        f'layer {layer} declared --amend but amended key cases_sha256 matches prior key '
-                        f'(must use an amended key with updated cases)'
+                        f'layer {layer} declared --amend but amended key cases for layer {layer} are unchanged'
                     )
+                else:
+                    try:
+                        _verify_files_match_receipt(layer_paths, amended_rec_files)
+                    except ValueError as exc:
+                        violations.append(f'layer {layer} amendment receipt mismatch: {exc}')
             else:
                 violations.append(f'undeclared edit to accepted layer {layer}: {", ".join(changed)}')
 
@@ -706,6 +780,7 @@ def _max_exact_run(a: list[str], b: list[str], seed_k: int) -> int:
 
 def _max_norm_run(a: list[tuple[str, bool]], b: list[tuple[str, bool]], seed_k: int) -> tuple[int, int]:
     k = max(1, min(8, seed_k))
+    min_punct = min(6, max(1, seed_k // 3))
     if len(a) < k or len(b) < k:
         return 0, 0
     a_tok = [t for t, _ in a]
@@ -722,7 +797,7 @@ def _max_norm_run(a: list[tuple[str, bool]], b: list[tuple[str, bool]], seed_k: 
             while i + n < len(a_tok) and j + n < len(b_tok) and a_tok[i + n] == b_tok[j + n]:
                 n += 1
             punct = sum(1 for _, is_p in a[i:i + n] if is_p)
-            if punct >= 6 and n > best_len:
+            if punct >= min_punct and n > best_len:
                 best_len, best_punct = n, punct
     return best_len, best_punct
 
@@ -790,6 +865,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument('--redraw-cmd', default='')
     pg.add_argument('--feedback-out', default='')
     pg.add_argument('--receipt-out', default='')
+    pg.add_argument('--files', nargs='*', default=[], help='Candidate source files to bind to the grade receipt')
     pg.add_argument('--timeout', type=int, default=60)
     pg.add_argument('--json', action='store_true')
     pg.set_defaults(func=cmd_grade)

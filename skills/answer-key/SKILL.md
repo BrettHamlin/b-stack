@@ -76,12 +76,14 @@ python3 <this skill's folder>/keytool.py grade \
   --key "$VAULT/checkpoint.json" \
   --runner "<project JSON runner command>" \
   --attempt <n> \
+  --files <layer source files...> \
   --feedback-out FEEDBACK.md \
   --receipt-out "$VAULT/grade-receipt.json" \
   [--redraw-cmd "<generator command>"] [--timeout 60] [--json]
 ```
 
 - `--runner` is split with `shlex.split` (no shell pipes, `&&`, or env-var prefixes) and runs in the current directory with `--timeout` seconds (default `60`).
+- `--files` hashes the candidate's source files before and after grading and binds those hashes into the receipt (required for `lock-layer` and `check-layers --amend`; any edit during or after grading invalidates the receipt).
 - **Runner protocol:** reads `{"cases": [{"layer", "input"}, ...]}` on stdin and writes `{"status": "ok", "results": [{"ok": true, "value": ...}, ...]}` on stdout, with the exact same count and order as the input cases. `ok` must be JSON boolean `true` whenever the candidate ran without an unexpected crash — **including expected errors** (return `{"ok": true, "value": {"error": ["E_ID", 1]}}`). Comparison is strict JSON equality (`true != 1`, `1 != 1.0`).
 - **Redrawn inputs (`--redraw-cmd`):** when a reference or seeded generator exists, pass `--redraw-cmd "<cmd>"`. It is invoked as `<cmd> --attempt <n>` and must print `{"cases": [...]}` matching the key schema and covering every `(layer, rule)` pair in the locked key (otherwise `grade` exits 2).
 - **Feedback & exit codes:** `grade` writes **rule-id-only** feedback to `FEEDBACK.md` (never expected outputs, never failing inputs, never the canary).
