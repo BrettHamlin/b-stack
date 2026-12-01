@@ -43,9 +43,10 @@ from common import (
     load_jsonl,
     meta_path,
     sha256_file,
+    stage_base,
     verify_stamp_path,
 )
-from join import _split_name, check_pair, exact_equal
+from join import check_pair, exact_equal
 
 
 def perturb_value(value: Any) -> Any:
@@ -100,7 +101,7 @@ def perturb_value(value: Any) -> Any:
     return '__perturbed__'
 
 
-def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]]) -> dict[str, list[str]]:
+def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]], contract_names: Any = ()) -> dict[str, list[str]]:
     """Return {checkpoint_base_name: [failing_input_ids]} for any checkpoint that differs across runs."""
     bad: dict[str, list[str]] = {}
     for r1, r2 in zip(run1, run2):
@@ -117,7 +118,7 @@ def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]
                 and exact_equal(c1.get('value'), c2.get('value'))
             )
             if not same:
-                base, _ = _split_name(name)
+                base = stage_base(name, contract_names)
                 bad.setdefault(base, [])
                 if rec_id not in bad[base]:
                     bad[base].append(rec_id)
@@ -152,7 +153,7 @@ def _evaluate_perturbed(
         if stage is None:
             continue
         diff_count += 1
-        base, _ = _split_name(stage)
+        base = stage_base(stage, {c['name'] for c in contract['checkpoints']})
         if base != cp_name and mislocalized_stage is None:
             mislocalized_stage = stage
             mislocalized_id = c_rec['id']
@@ -251,7 +252,7 @@ def verify_contract_cmd(
     NONDET_FIELDS.clear()
     clean1, clean1_sha, _, clean1_tool, clean1_cov = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
     clean2, _, _, _, _ = _run_external_capture(cmd_template, contract_path, inputs_path, cwd=cwd)
-    nondet = _find_nondeterministic(clean1, clean2)
+    nondet = _find_nondeterministic(clean1, clean2, {c['name'] for c in contract['checkpoints']})
 
     results: list[dict[str, Any]] = []
     for cp in contract['checkpoints']:
@@ -302,7 +303,7 @@ def verify_contract(
     cov_data: dict[str, Any] = {}
     clean1 = capture_records(contract, inputs, coverage_out=cov_data, coverage_base_dir=coverage_base_dir)
     clean2 = capture_records(contract, inputs)
-    nondet = _find_nondeterministic(clean1, clean2)
+    nondet = _find_nondeterministic(clean1, clean2, {c['name'] for c in contract['checkpoints']})
 
     results: list[dict[str, Any]] = []
     for cp in contract['checkpoints']:

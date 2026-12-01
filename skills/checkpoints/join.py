@@ -19,7 +19,6 @@ import argparse
 import json
 import math
 from pathlib import Path
-import re
 import sys
 from typing import Any
 
@@ -30,17 +29,10 @@ from common import (
     load_contract,
     load_jsonl,
     meta_path,
+    is_marker,
     sha256_file,
+    stage_base,
 )
-
-CALL_SUFFIX_RE = re.compile(r'^(.*)#(\d+)$')
-
-
-def _split_name(name: str) -> tuple[str, int]:
-    match = CALL_SUFFIX_RE.match(name)
-    if match:
-        return match.group(1), int(match.group(2))
-    return name, 0
 
 
 def _is_number(value: Any) -> bool:
@@ -166,6 +158,9 @@ def join_pair(
     for name in _ordered_stage_names(old_cps, new_cps):
         o = old_map.get(name)
         n = new_map.get(name)
+        if n is not None and is_marker(n):
+            # An isolated run could not trust this input (feeding changed control flow): nothing to compare.
+            n = None
         if split_stages and (o is None or n is None):
             if uncompared_out is not None:
                 missing_side = 'new' if n is None else 'old'
@@ -260,7 +255,7 @@ def join_captures(
         new_rec = new_map[rec_id]
         if contract_names is not None:
             for cp in old_rec['checkpoints'] + new_rec['checkpoints']:
-                base, _ = _split_name(cp['name'])
+                base = stage_base(cp['name'], contract_names)
                 if base != '__entry__' and base not in contract_names:
                     unknown_names.add(base)
         joined.append(join_pair(

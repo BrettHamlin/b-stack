@@ -9,6 +9,7 @@ Usage: python3 scripts/test_starter_scripts.py
 """
 from pathlib import Path
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -3805,7 +3806,7 @@ class CheckpointsTests(unittest.TestCase):
         cap = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
         self.assertEqual(cap.returncode, 0, cap.stderr)
         rows = [json.loads(line) for line in cap.stdout.splitlines()]
-        self.assertEqual(rows[0]['checkpoints'][0], {'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None})
+        self.assertEqual(rows[0]['checkpoints'][0], {'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None, 'depth': 0})
 
         written_contract['checkpoints'][0]['capture'] = 'arg:doc'
         contract_path.write_text(json.dumps(written_contract), encoding='utf-8')
@@ -4655,6 +4656,272 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn('shape', reasons['s2'])
         self.assertIn('shape', reasons['s3'])
 
+    def _depth_capture(self, tag: str, names: list[tuple[str, str]], new_src: str, x: int, *,
+                       old_src: str | None = None, strip_depth: bool = False) -> tuple[subprocess.CompletedProcess, list | None]:
+        """Capture new_src on x (with --isolated-from an old capture of old_src when given).
+        Returns the last capture's process and its first record as [name, value, depth, isolated, reason] rows."""
+        contract = self.root / f'{tag}.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'pipe.{fn}', 'why': f'Computes {fn}'} for n, fn in names]}), encoding='utf-8')
+        inputs = self.write_jsonl(f'{tag}_in.jsonl', [{'id': 'i1', 'x': x}])
+        extra: list[str] = []
+        if old_src is not None:
+            old_dir = self.write_pkg(f'{tag}_old', {'pipe/__init__.py': old_src})
+            old_cap = self.root / f'{tag}_old.jsonl'
+            proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_dir), '--unverified',
+                                 '-o', str(old_cap))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            if strip_depth:
+                recs = [json.loads(l) for l in old_cap.read_text(encoding='utf-8').splitlines()]
+                for rec in recs:
+                    for cp in rec['checkpoints']:
+                        cp.pop('depth', None)
+                old_cap.write_text(''.join(json.dumps(r) + '\n' for r in recs), encoding='utf-8')
+            extra = ['--isolated-from', str(old_cap)]
+        new_dir = self.write_pkg(f'{tag}_new', {'pipe/__init__.py': new_src})
+        out = self.root / f'{tag}_out.jsonl'
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '--unverified',
+                             '-o', str(out), *extra)
+        if not out.is_file():
+            return proc, None
+        rec = json.loads(out.read_text(encoding='utf-8').splitlines()[0])
+        return proc, [[c['name'], c.get('value'), c.get('depth'), c.get('isolated'), c.get('isolated_reason')]
+                      for c in rec['checkpoints']]
+
+    def _raw_events(self, tag: str) -> list[dict]:
+        """The first record's events exactly as _depth_capture's capture wrote them."""
+        return json.loads((self.root / f'{tag}_out.jsonl').read_text(encoding='utf-8').splitlines()[0])['checkpoints']
+
+    @staticmethod
+    def _marker(name: str) -> dict:
+        # Only these three keys: no value, no depth, no error.
+        return {'name': name, 'isolated': False, 'isolated_reason': 'feeding changed control flow'}
+
+    DEPTH_NEST = textwrap.dedent("""
+        def parse(x):
+            return x + 10
+        def inner(y):
+            return y * 3
+        def outer(y):
+            return inner(y) + 7
+        def top(y):
+            return outer(y) + 1
+        def run(x):
+            return outer(parse(x))
+    """)
+    DEPTH_NAMES = [('parse', 'parse'), ('inner', 'inner'), ('outer', 'outer')]
+
+    def test_capture_py_records_call_depth_on_every_event(self) -> None:
+        # depth = how many checkpointed calls were still running when this stage was called.
+        _, cps = self._depth_capture('dnest', self.DEPTH_NAMES, self.DEPTH_NEST, 1)
+        self.assertEqual(cps, [['parse', 11, 0, None, None], ['inner', 33, 1, None, None], ['outer', 40, 0, None, None]])
+        twice = self.DEPTH_NEST.replace('return outer(parse(x))', 'return outer(parse(x)) + outer(parse(x + 1))')
+        _, cps = self._depth_capture('dtwice', self.DEPTH_NAMES, twice, 1)
+        self.assertEqual([c[2] for c in cps], [0, 1, 0, 0, 1, 0])
+        deep = self.DEPTH_NEST.replace('return outer(parse(x))', 'return top(parse(x))')
+        _, cps = self._depth_capture('ddeep', [*self.DEPTH_NAMES, ('top', 'top')], deep, 1)
+        self.assertEqual([(c[0], c[2]) for c in cps], [('parse', 0), ('inner', 2), ('outer', 1), ('top', 0)])
+        # Errors carry depth too: a raising inner stage, and a failure in the entry outside any stage.
+        raising = self.DEPTH_NEST.replace('return y * 3', 'raise ValueError("bad")')
+        _, cps = self._depth_capture('draise', self.DEPTH_NAMES, raising, 1)
+        self.assertEqual(cps, [['parse', 11, 0, None, None], ['inner', None, 1, None, None]])
+        entry_fail = self.DEPTH_NEST.replace('return outer(parse(x))', 'parse(x)\n    raise KeyError("k")')
+        _, cps = self._depth_capture('dentry', self.DEPTH_NAMES, entry_fail, 1)
+        self.assertEqual(cps, [['parse', 11, 0, None, None], ['__entry__', None, 0, None, None]])
+
+    def test_isolated_from_refuses_an_old_capture_that_nests_or_has_no_depth(self) -> None:
+        old_nest = self.DEPTH_NEST.replace('x + 10', 'x + 1')
+        proc, cps = self._depth_capture('rnest', self.DEPTH_NAMES, self.DEPTH_NEST, 4, old_src=old_nest)
+        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertIn("stage 'inner' ran inside another checkpointed call", proc.stderr)
+        self.assertIn('"isolation": "none"', proc.stderr)
+        self.assertIn('checkpoints.json in run/ and directed/', proc.stderr)
+        self.assertIn('this changes the contract hash, so run verify.py and the captures again', proc.stderr)
+        # A contract that already says "isolation": "none" has no isolated sweep at all.
+        contract = self.root / 'rnest.json'
+        contract.write_text(json.dumps({**json.loads(contract.read_text(encoding='utf-8')), 'isolation': 'none'}), encoding='utf-8')
+        again = self.run_tool('capture_py.py', str(contract), str(self.root / 'rnest_in.jsonl'), '--path',
+                              str(self.root / 'rnest_new'), '--unverified', '--isolated-from', str(self.root / 'rnest_old.jsonl'),
+                              '-o', str(self.root / 'rnest_again.jsonl'))
+        self.assertEqual(again.returncode, 2)
+        self.assertFalse((self.root / 'rnest_again.jsonl').exists())
+        self.assertIn('so it has no isolated sweep', again.stderr)
+        flat = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        names = [('parse', 'parse'), ('total', 'total')]
+        proc, cps = self._depth_capture('rnodepth', names, flat, 1, old_src=flat, strip_depth=True)
+        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertIn('has no valid "depth"', proc.stderr)
+        self.assertIn('capture_py.py --isolated-from needs one that does', proc.stderr)
+        self.assertIn('A custom recorder must write depth (0 on a flat contract); it can then run isolated/ through its own harness', proc.stderr)
+        self.assertIn('For an old side from record.ts, record.swift or record.kt, leave out isolated/ and cover every stage in '
+                      'directed/; no "isolation" field is needed for those three', proc.stderr)
+
+    def test_isolated_from_feeds_flat_pipelines_and_aborts_when_the_new_code_nests(self) -> None:
+        old = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        new = old.replace('x + 1', 'x + 10').replace('y * 2', 'y * 3')
+        names = [('parse', 'parse'), ('total', 'total')]
+        proc, cps = self._depth_capture('fflat', names, new, 1, old_src=old)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps, [['parse', 11, 0, False, 'no earlier checkpoint'], ['total', 6, 0, True, None]])
+        # Calling the pipeline twice is a per-stage difference, not an abort.
+        loop = new.replace('return total(parse(x))', 'return total(parse(x)) + total(parse(x + 1))')
+        proc, cps = self._depth_capture('floop', names, loop, 1, old_src=old)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps, [['parse#1', 11, 0, False, 'no earlier checkpoint'], ['total#1', 6, 0, True, None],
+                               ['parse#2', 12, 0, False, 'checkpoint not found in old capture'],
+                               ['total#2', 36, 0, False, 'checkpoint not found in old capture']])
+        # The old code is flat and the new code nests: the whole capture stops, even if the code catches errors.
+        old_grow = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
+                    'def run(x):\n    return outer(inner(parse(x)))\n')
+        for tag, new_grow in (('fgrow', self.DEPTH_NEST),
+                              ('fgrowtry', self.DEPTH_NEST.replace('return inner(y) + 7',
+                                                                   'try:\n        return inner(y) + 7\n    except Exception:\n        return 0')),
+                              ('fgrowbare', self.DEPTH_NEST.replace('return inner(y) + 7',
+                                                                    'try:\n        return inner(y) + 7\n    except BaseException:\n        return 0'))):
+            # outer is fed (old inner's value) before it calls inner, so nothing this input recorded can be trusted:
+            # it gets one marker per old event, in old order, and the capture goes on (spec v3 D5).
+            proc, cps = self._depth_capture(tag, self.DEPTH_NAMES, new_grow, 2, old_src=old_grow)
+            self.assertEqual(proc.returncode, 0, f'{tag}: {proc.stderr}')
+            self.assertEqual(self._raw_events(tag), [self._marker(n) for n in ('parse', 'inner', 'outer')], tag)
+            self.assertIn("stage 'inner' was called inside 'outer'", proc.stderr, tag)
+
+    FEED = 'feeding changed control flow'
+
+    def test_isolated_abort_stops_later_stages_and_says_where_the_nesting_comes_from(self) -> None:
+        old = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
+               'def total(z):\n    return z\ndef run(x):\n    return total(outer(inner(parse(x))))\n')
+        marker = self.root / 'total_ran.txt'
+        # The new entry swallows even BaseException, then calls total: total's body must not run after the stop.
+        new = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', (
+            f'def total(z):\n    open({str(marker)!r}, "w").write("ran")\n    return z\n'
+            'def run(x):\n    try:\n        outer(parse(x))\n    except BaseException:\n        pass\n    return total(x)'))
+        names = [*self.DEPTH_NAMES, ('total', 'total')]
+        proc, cps = self._depth_capture('abortlater', names, new, 2, old_src=old)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._raw_events('abortlater'), [self._marker(n) for n in ('parse', 'inner', 'outer', 'total')])
+        self.assertFalse(marker.exists())
+        # outer was fed before inner was called inside it, so the input is marked and the warning says how to tell
+        # from run/new.jsonl, the normal capture of the new code, whether the code nests by itself.
+        self.assertIn("warning: input 'i1': stage 'inner' was called inside 'outer'", proc.stderr)
+        self.assertIn('after these stages were fed: outer', proc.stderr)
+        self.assertIn('run/new.jsonl', proc.stderr)
+        self.assertIn('compare them in run/ or directed/', proc.stderr)
+        # Nothing fed yet when the nested call starts: the new code nests on its own, and the message says so.
+        first = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', 'def run(x):\n    return outer(x)')
+        proc, cps = self._depth_capture('abortown', [('outer', 'outer'), ('inner', 'inner')], first, 2,
+                                        old_src='def outer(y):\n    return y + 5\ndef inner(y):\n    return y * 2\n'
+                                                'def run(x):\n    return inner(outer(x))\n')
+        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertIn('before any stage had been fed in this input, so the new code itself nests', proc.stderr)
+        self.assertNotIn('markers', proc.stderr)
+
+    NESTED_AFTER_ERROR = textwrap.dedent("""
+        def parse(x):
+            if x == 0:
+                raise ValueError("zero")
+            return x + 1
+        def inner(y):
+            return y * 2
+        def outer(y, nested=False):
+            return (inner(y) if nested else y) + 5
+        def run(x):
+            try:
+                p = parse(x)
+            except ValueError:
+                return outer(1, nested=True)
+            return outer(inner(p))
+    """)
+
+    def test_nesting_after_a_caught_error_is_still_recorded(self) -> None:
+        # parse's error stops recording for x = 0, and only then does outer call inner. No event shows that
+        # depth, so the record itself says "nested": true, and an isolated sweep refuses that old capture.
+        names = [('parse', 'parse'), ('inner', 'inner'), ('outer', 'outer')]
+        contract = self.root / 'nerr.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'pipe.{fn}', 'why': fn} for n, fn in names]}), encoding='utf-8')
+        pkg = self.write_pkg('nerr', {'pipe/__init__.py': self.NESTED_AFTER_ERROR})
+        inputs = self.write_jsonl('nerr_in.jsonl', [{'id': 'i0', 'x': 0}, {'id': 'i1', 'x': 1}])
+        cap = self.root / 'nerr.jsonl'
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified', '-o', str(cap))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in cap.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(recs[0], {'id': 'i0', 'nested': True, 'checkpoints': [
+            {'name': 'parse', 'value': None, 'error': 'ValueError: zero', 'depth': 0}]})
+        self.assertNotIn('nested', recs[1])
+        self.assertEqual([c['depth'] for c in recs[1]['checkpoints']], [0, 0, 0])
+        out = self.root / 'nerr_iso.jsonl'
+        iso = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified',
+                            '--isolated-from', str(cap), '-o', str(out))
+        self.assertEqual(iso.returncode, 2)
+        self.assertFalse(out.exists())
+        self.assertIn("input 'i0'", iso.stderr)
+        self.assertIn('"nested": true', iso.stderr)
+
+    # Both normal runs are flat: old outer never calls inner, and new outer only calls inner for y >= 150, which
+    # the new parse never reaches. Feeding outer the old parse value (x + 100) does reach it for x >= 50.
+    FED_FLOW_OLD = ('def parse(x):\n    return x + 100\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
+                    'def run(x):\n    return outer(parse(x)) + inner(x)\n')
+    FED_FLOW_NEW = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 3\n'
+                    'def outer(y):\n    return (inner(y) if y >= 150 else y) + 7\n'
+                    'def run(x):\n    return outer(parse(x)) + inner(x)\n')
+
+    def test_isolated_from_marks_an_input_whose_control_flow_feeding_changed(self) -> None:
+        contract = self.root / 'fedflow.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'pipe.{n}', 'why': n} for n in ('parse', 'outer', 'inner')]}), encoding='utf-8')
+        inputs = self.write_jsonl('fedflow_in.jsonl', [{'id': 'small', 'x': 10}, {'id': 'big', 'x': 60}])
+        old_dir = self.write_pkg('fedflow_old', {'pipe/__init__.py': self.FED_FLOW_OLD})
+        new_dir = self.write_pkg('fedflow_new', {'pipe/__init__.py': self.FED_FLOW_NEW})
+        old_cap, norm, iso = self.root / 'ff_old.jsonl', self.root / 'ff_new.jsonl', self.root / 'ff_iso.jsonl'
+        for d, out in ((old_dir, old_cap), (new_dir, norm)):
+            proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(d), '--unverified', '-o', str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        for path in (old_cap, norm):  # both normal captures are flat
+            self.assertEqual({c['depth'] for l in path.read_text(encoding='utf-8').splitlines()
+                              for c in json.loads(l)['checkpoints']}, {0})
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '--unverified',
+                             '--isolated-from', str(old_cap), '-o', str(iso))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = {json.loads(l)['id']: json.loads(l)['checkpoints'] for l in iso.read_text(encoding='utf-8').splitlines()}
+        # x = 10: outer is fed 110 and stays flat, so this input is fed as usual (inner gets old outer's 115).
+        self.assertEqual([(c['name'], c.get('value'), c['isolated']) for c in recs['small']],
+                         [('parse', 11, False), ('outer', 117, True), ('inner', 345, True)])
+        # x = 60: outer is fed 160 and calls inner: every old event becomes a marker with no value and no depth.
+        self.assertEqual(recs['big'], [{'name': n, 'isolated': False, 'isolated_reason': self.FEED}
+                                       for n in ('parse', 'outer', 'inner')])
+        self.assertIn("warning: input 'big'", proc.stderr)
+        meta = json.loads(Path(f'{iso}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual({e['name']: e['reason'] for e in meta['not_isolated']},
+                         {'parse': 'no earlier checkpoint', 'outer': self.FEED, 'inner': self.FEED})
+        # join --split-stages leaves the markers uncompared instead of comparing them as missing values.
+        sweep = self.root / 'ff_sweep.jsonl'
+        j = self.run_tool('join.py', str(old_cap), str(iso), '--contract', str(contract), '--split-stages', '-o', str(sweep))
+        self.assertEqual(j.returncode, 0, j.stderr)
+        self.assertEqual(sorted(json.loads(l)['id'] for l in sweep.read_text(encoding='utf-8').splitlines()),
+                         ['small@inner', 'small@outer', 'small@parse'])
+
+    def test_contract_names_ending_in_a_number(self) -> None:
+        src = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        new = src.replace('x + 1', 'x + 10').replace('y * 2', 'y * 3')
+        literal = [('parse#1', 'parse'), ('total', 'total')]
+        _, cps = self._depth_capture('nlit', literal, new, 2)
+        self.assertEqual(cps, [['parse#1', 12, 0, None, None], ['total', 36, 0, None, None]])
+        proc, cps = self._depth_capture('nlitiso', literal, new, 2, old_src=src)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps, [['parse#1', 12, 0, False, 'no earlier checkpoint'], ['total', 9, 0, True, None]])
+        # verify.py perturbs "parse#1" as the stage of that name, not the first call of a stage "parse".
+        pkg = self.write_pkg('nlitver', {'pipe/__init__.py': src})
+        contract = self.root / 'nlit.json'
+        inputs = self.write_jsonl('nlitver_in.jsonl', [{'id': f'i{i}', 'x': i} for i in range(1, 4)])
+        ver = self.run_tool('verify.py', str(contract), str(inputs), '--path', str(pkg), '--json')
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        self.assertEqual({c['name']: c['status'] for c in json.loads(ver.stdout)['checkpoints']},
+                         {'parse#1': 'OK', 'total': 'OK'})
+        # A name that is another stage's name plus "#<digits>" would collide with its numbered calls.
+        proc, cps = self._depth_capture('ncollide', [('parse', 'parse'), ('parse#1', 'total')], new, 1)
+        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertIn("'parse#1' looks like call 1 of stage 'parse'", proc.stderr)
+
     def test_record_ts_matches_python_error_names_and_contract_max_depth(self) -> None:
         # A JS subclass keeps name "Error" unless set, so errorText uses the class name like Python's type name.
         # setContract reads serialize.max_depth, so both sides cut nesting off at the same depth.
@@ -4697,16 +4964,18 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(out['map'], {'a': {'b': '<max_depth:dict>'}})
 
     def _build_mask_sweep(self, folder: Path, rows: list[dict], old_dir: Path, new_dir: Path,
-                          isolated_from: Path | None = None) -> None:
+                          isolated_from: Path | None = None, checkpoints: list[dict] | None = None,
+                          contract_extra: dict | None = None) -> None:
         folder.mkdir(parents=True)
         inp = self.write_jsonl(str(folder / 'inputs.jsonl'), rows)
         contract = folder / 'checkpoints.json'
         contract.write_text(json.dumps({
             'entry': 'mk.run', 'input': 'x',
-            'checkpoints': [
+            'checkpoints': checkpoints or [
                 {'name': 's1', 'target': 'mk.s1', 'why': 'Adds one', 'ignore': ['dbg']},
                 {'name': 's2', 'target': 'mk.s2', 'why': 'Doubles'},
             ],
+            **(contract_extra or {}),
         }), encoding='utf-8')
         self.assertEqual(self.run_tool('verify.py', str(contract), str(inp), '--path', str(old_dir)).returncode, 0)
         self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inp), '--path', str(old_dir), '-o', str(folder / 'old.jsonl')).returncode, 0)
@@ -4774,6 +5043,496 @@ class CheckpointsTests(unittest.TestCase):
         notes = [(c['status'], c['detail']) for c in json.loads(ok.stdout)['checks'] if c['name'] == 'not_isolated']
         self.assertEqual(notes, [('NOTE', 's1 (no earlier checkpoint); s2 (previous checkpoint is recorded through a view or ignore, not its real value)')])
 
+
+    NEST_MK_OLD = textwrap.dedent("""
+        def parse(x):
+            return x + 1
+        def inner(y):
+            return y * 2
+        def outer(y):
+            return inner(y) + 5
+        def run(x):
+            return outer(parse(x))
+    """)
+    NEST_MK_CPS = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'inner', 'outer')]
+
+    def _nested_work(self, tag: str, new_src: str, *, extra: dict | None, directed_rows: list[dict],
+                     old_src: str | None = None, cps: list[dict] | None = None,
+                     directed_cps: list[dict] | None = None, run_rows: list[dict] | None = None) -> Path:
+        old_dir = self.write_pkg(f'{tag}_old', {'mk/__init__.py': old_src or self.NEST_MK_OLD})
+        new_dir = self.write_pkg(f'{tag}_new', {'mk/__init__.py': new_src})
+        work = self.root / tag
+        self._build_mask_sweep(work / 'run', run_rows or [{'id': f'm{i}', 'x': i} for i in range(1, 5)], old_dir, new_dir,
+                               checkpoints=cps or self.NEST_MK_CPS, contract_extra=extra)
+        self._build_mask_sweep(work / 'directed', directed_rows, old_dir, new_dir,
+                               checkpoints=directed_cps or cps or self.NEST_MK_CPS, contract_extra=extra)
+        return work
+
+    def _handback(self, work: Path) -> tuple[int, dict, str]:
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        text = self.run_tool('audit.py', '--handback', str(work))
+        return res.returncode, json.loads(res.stdout), text.stdout
+
+    def test_handback_asks_for_isolation_none_when_run_nests(self) -> None:
+        # outer calls inner, so run/ records inner at depth 1: an isolated sweep cannot feed these stages.
+        work = self._nested_work('hb_nest_nofield', self.NEST_MK_OLD.replace('+ 5', '+ 7'), extra=None,
+                                 directed_rows=[{'id': 'd0', 'x': 0}])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        chk = {c['name']: c for c in data['checks']}
+        self.assertEqual(chk['isolation']['status'], 'FAIL')
+        self.assertIn('add "isolation": "none" to checkpoints.json', chk['isolation']['detail'])
+        self.assertIn('inner', chk['isolation']['detail'])
+
+    def test_handback_with_isolation_none(self) -> None:
+        none = {'isolation': 'none'}
+        work = self._nested_work('hb_none', self.NEST_MK_OLD.replace('+ 5', '+ 7'), extra=none,
+                                 directed_rows=[{'id': 'd0', 'x': 0}])
+        code, data, text = self._handback(work)
+        self.assertEqual(code, 0, json.dumps(data['checks'], indent=1))
+        self.assertIn('isolated_na_tool', data)  # present, and explicitly null for a nested grant
+        self.assertIsNone(data['isolated_na_tool'])
+        self.assertEqual({k: data[k] for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
+                         {'isolated': 'NA', 'isolated_na_reason': 'nested', 'isolated_na_tool': None})
+        self.assertEqual([(c['name'], c['status']) for c in data['checks']],
+                         [('run', 'PASS'), ('isolated', 'NA'), ('directed', 'PASS')])
+        self.assertIn('NA isolated: ', text)
+        self.assertEqual(text.strip().splitlines()[-1], 'AUDIT PASS')
+
+        # An isolated/ folder contradicts the field.
+        (work / 'isolated').mkdir()
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        iso = next(c for c in data['checks'] if c['name'] == 'isolated')
+        self.assertEqual(iso['status'], 'FAIL')
+        self.assertIn('remove isolated/', iso['detail'])
+
+        # Every stage must be compared in directed/: the new parse fails on 0, so inner and outer never run there.
+        broken = self.NEST_MK_OLD.replace('return x + 1', 'if x == 0:\n        raise ValueError("zero")\n    return x + 1')
+        work = self._nested_work('hb_none_missing', broken, extra=none, directed_rows=[{'id': 'd0', 'x': 0}])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        dchk = next(c for c in data['checks'] if c['name'] == 'directed')
+        self.assertEqual(dchk['status'], 'FAIL')
+        self.assertIn('inner, outer', dchk['detail'])
+        self.assertNotIn('parse', dchk['detail'].split(':', 1)[1])
+
+        # A flat contract does not need the field: it keeps the isolated sweep.
+        flat_old = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        flat_cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'total')]
+        work = self._nested_work('hb_none_flat', flat_old.replace('y * 2', 'y * 3'), extra=none,
+                                 directed_rows=[{'id': 'd0', 'x': 0}], old_src=flat_old, cps=flat_cps)
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        ichk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(ichk['status'], 'FAIL')
+        self.assertIn('no stage in run/ ran inside another', ichk['detail'])
+        # Planted case (Sol): the field on a flat contract is not a valid grant: no "isolated": "NA" in --json for
+        # the gate to accept, and no NA line or check in the text either.
+        self.assertNotIn('isolated', data)
+        self.assertNotIn('isolated_na_reason', data)
+        self.assertNotIn('NA', [c['status'] for c in data['checks']])
+        flat_text = self.run_tool('audit.py', '--handback', str(work)).stdout
+        self.assertNotIn('NA isolated', flat_text)
+        self.assertEqual(flat_text.strip().splitlines()[-1], 'AUDIT FAIL')
+        self.assertIn('Remove "isolation" from checkpoints.json in run/ and directed/', ichk['detail'])
+        self.assertNotIn('feeding', ichk['detail'])
+
+    def test_handback_isolation_none_credits_directed_stages_only_up_to_the_first_difference(self) -> None:
+        # Every stage differs on the directed input, so fingerprinting shows only parse: inner and outer may hide
+        # their own bugs behind it. Each directed input credits stages up to and including the first that differs.
+        new = self.NEST_MK_OLD.replace('x + 1', 'x + 2').replace('y * 2', 'y * 3').replace('+ 5', '+ 7')
+        work = self._nested_work('hb_prefix', new, extra={'isolation': 'none'}, directed_rows=[{'id': 'd0', 'x': 0}])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        dchk = next(c for c in data['checks'] if c['name'] == 'directed')
+        self.assertEqual(dchk['status'], 'FAIL')
+        self.assertIn('inner, outer', dchk['detail'])
+        self.assertIn('up to and including the first stage fingerprint.py counts as failing', dchk['detail'])
+        self.assertIn("old capture's return order", dchk['detail'])
+
+    def test_handback_isolation_none_needs_the_same_contract_in_directed(self) -> None:
+        # directed/ keeps the stage name "inner" but points it at another function, so its comparisons say nothing
+        # about run/'s inner.
+        src = self.NEST_MK_OLD.replace('def run(x):\n    return outer(parse(x))',
+                                       'def substitute(y):\n    return y * 2\ndef run(x):\n    return outer(parse(x)) + substitute(x)')
+        other = [{**c, 'target': 'mk.substitute'} if c['name'] == 'inner' else c for c in self.NEST_MK_CPS]
+        work = self._nested_work('hb_contract', src.replace('+ 5', '+ 7'), old_src=src, extra={'isolation': 'none'},
+                                 directed_rows=[{'id': 'd0', 'x': 0}], directed_cps=other)
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        dchk = next(c for c in data['checks'] if c['name'] == 'directed')
+        self.assertEqual(dchk['status'], 'FAIL')
+        self.assertIn('directed/checkpoints.json is not the same contract as run/checkpoints.json', dchk['detail'])
+
+    def test_handback_sees_nesting_hidden_behind_a_caught_error(self) -> None:
+        # For x = 0 the old and new code nest only after parse's error stopped recording; the record says
+        # "nested": true, so the hand-back asks for "isolation": "none" although every recorded depth is 0.
+        work = self._nested_work('hb_nerr', self.NESTED_AFTER_ERROR, old_src=self.NESTED_AFTER_ERROR, extra=None,
+                                 directed_rows=[{'id': 'd5', 'x': 5}], run_rows=[{'id': f'm{i}', 'x': i} for i in range(4)])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        chk = next((c for c in data['checks'] if c['name'] == 'isolation'), None)
+        self.assertIsNotNone(chk, data['checks'])
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn("input 'm0'", chk['detail'])
+        self.assertIn('add "isolation": "none" to checkpoints.json', chk['detail'])
+
+    def test_compare_versions_contract_passes_the_handback_without_isolated(self) -> None:
+        # fingerprint.summarize calls every other stage, so the contract sets "isolation": "none". With identical
+        # code, run/ and directed/ built as SKILL.md says pass the full hand-back, and isolated is NA.
+        contract_src = FINGERPRINT.parent / 'compare_versions' / 'checkpoints.json'
+        self.assertEqual(json.loads(contract_src.read_text(encoding='utf-8')).get('isolation'), 'none')
+        spec = importlib.util.spec_from_file_location('cv_run_hb', FINGERPRINT.parent / 'compare_versions' / 'run.py')
+        cv_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cv_run)
+        pkg = self.root / 'cvhb_pkg'
+        pkg.mkdir()
+        shutil.copy2(FINGERPRINT, pkg / 'fingerprint.py')
+        (pkg / 'fp_entry.py').write_text(
+            'import fingerprint\n\n'
+            'def run_batch(batch):\n'
+            '    return fingerprint.summarize(batch["records"], history=batch.get("history"))\n', encoding='utf-8')
+        work = self.root / 'cvhb'
+        for sub, seed, n in (('run', 10, 2), ('directed', 40, 1)):
+            folder = work / sub
+            folder.mkdir(parents=True)
+            shutil.copy2(contract_src, folder / 'checkpoints.json')
+            self.write_jsonl(str(folder / 'inputs.jsonl'), cv_run._make_batches(FINGERPRINT, n_batches=n, batch_size=10, seed=seed))
+            c, i = str(folder / 'checkpoints.json'), str(folder / 'inputs.jsonl')
+            for args in (['verify.py', c, i, '--path', str(pkg)],
+                         ['capture_py.py', c, i, '--path', str(pkg), '-o', str(folder / 'old.jsonl')],
+                         ['capture_py.py', c, i, '--path', str(pkg), '-o', str(folder / 'new.jsonl')],
+                         ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'), '--contract', c,
+                          '--inputs', i, '-o', str(folder / 'sweep.jsonl')]):
+                proc = self.run_tool(*args)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                                 str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self.assertEqual(json.loads(fp.stdout)['groups'], [])
+            (folder / 'groups.json').write_text(json.dumps({'groups': [], 'warnings': []}), encoding='utf-8')
+        code, data, text = self._handback(work)
+        self.assertEqual(code, 0, text)
+        self.assertIn('isolated_na_tool', data)  # present, and explicitly null for a nested grant
+        self.assertIsNone(data['isolated_na_tool'])
+        self.assertEqual({k: data[k] for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
+                         {'isolated': 'NA', 'isolated_na_reason': 'nested', 'isolated_na_tool': None})
+        self.assertEqual([(c['name'], c['status']) for c in data['checks']],
+                         [('run', 'PASS'), ('isolated', 'NA'), ('directed', 'PASS')])
+
+    def test_handback_isolation_none_compares_values_the_way_fingerprint_does(self) -> None:
+        # The new parse returns 1.0 where the old one returns 1. fingerprint.py counts that as equal (no group), so
+        # the directed input must count inner and outer as compared too.
+        new = self.NEST_MK_OLD.replace('return x + 1', 'return float(x + 1)')
+        work = self._nested_work('hb_float', new, extra={'isolation': 'none'}, directed_rows=[{'id': 'd0', 'x': 0}])
+        self.assertEqual(json.loads((work / 'directed' / 'fingerprint.json').read_text(encoding='utf-8'))['groups'], [])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 0, json.dumps(data['checks'], indent=1))
+
+    def _rechain_isolated(self, folder: Path, contract: Path) -> None:
+        """Rebuild an edited isolated/new.jsonl's sidecar hash, join, fingerprint and groups."""
+        new = folder / 'new.jsonl'
+        meta_p = Path(f'{new}.meta.json')
+        meta = json.loads(meta_p.read_text(encoding='utf-8'))
+        meta['output_sha'] = hashlib.sha256(new.read_bytes()).hexdigest()
+        meta_p.write_text(json.dumps(meta), encoding='utf-8')
+        self.assertEqual(self.run_tool('join.py', str(folder / 'old.jsonl'), str(new), '--contract', str(contract),
+                                       '--inputs', str(folder / 'inputs.jsonl'), '--split-stages',
+                                       '-o', str(folder / 'sweep.jsonl')).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                             str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        data = json.loads(fp.stdout)
+        (folder / 'groups.json').write_text(json.dumps({
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(data['groups'])],
+            'warnings': [{'warning_type': w['type'], 'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                          'decision': 'accept', 'reason': 'Checked', 'checked_inputs': 0, 'unexplained_ids': []}
+                         for w in data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}],
+        }), encoding='utf-8')
+
+    def test_handback_requires_marked_stages_to_be_compared_elsewhere(self) -> None:
+        # Feeding changes control flow for x >= 50, so isolated/ marks those inputs. The marked stages count as
+        # unisolated: they must be compared on the same input in run/ or directed/. "isolation": "none" stays wrong,
+        # since run/ is flat.
+        old_dir = self.write_pkg('mark_old', {'mk/__init__.py': self.FED_FLOW_OLD})
+        new_dir = self.write_pkg('mark_new', {'mk/__init__.py': self.FED_FLOW_NEW})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'outer', 'inner')]
+        work = self.root / 'mark_work'
+        rows = [{'id': f'm{i}', 'x': x} for i, x in enumerate((10, 60, 70))]
+        self._build_mask_sweep(work / 'run', rows, old_dir, new_dir, checkpoints=cps)
+        self._build_mask_sweep(work / 'isolated', rows, old_dir, new_dir, isolated_from=work / 'run' / 'old.jsonl', checkpoints=cps)
+        self._build_mask_sweep(work / 'directed', [{'id': 'd1', 'x': 1}], old_dir, new_dir, checkpoints=cps)
+        iso_recs = [json.loads(l) for l in (work / 'isolated' / 'new.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([c.get('isolated_reason') for c in iso_recs[1]['checkpoints']], [self.FEED] * 3)
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        chk = next(c for c in data['checks'] if c['name'] == 'not_isolated')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('inner, outer', chk['detail'])
+        self.assertNotIn('isolation', [c['name'] for c in data['checks']])
+
+        # A marker that carries a value is not a marker: the hand-back rejects it.
+        iso_recs[1]['checkpoints'][1]['value'] = 1
+        (work / 'isolated' / 'new.jsonl').write_text(''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n'
+                                                     for r in iso_recs), encoding='utf-8')
+        self._rechain_isolated(work / 'isolated', work / 'isolated' / 'checkpoints.json')
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        mchk = next(c for c in data['checks'] if c['name'] == 'isolated')
+        self.assertEqual(mchk['status'], 'FAIL')
+        self.assertIn("input 'm1' stage 'outer' is marked \"feeding changed control flow\" but carries a value", mchk['detail'])
+
+    def test_handback_does_not_credit_a_stage_only_one_side_recorded(self) -> None:
+        # The old outer calls inner, which returns None; the new outer does not call it. join.py fills the missing
+        # side with null, so the stage looks equal, but it never ran on the new side and must not count as compared.
+        old = self.NEST_MK_OLD.replace('return y * 2', 'return None').replace('return inner(y) + 5', 'inner(y)\n    return y + 5')
+        new = old.replace('inner(y)\n    return y + 5', 'return y + 5')
+        work = self._nested_work('hb_onesided', new, old_src=old, extra={'isolation': 'none'},
+                                 directed_rows=[{'id': 'd0', 'x': 0}])
+        self.assertEqual(json.loads((work / 'directed' / 'fingerprint.json').read_text(encoding='utf-8'))['groups'], [])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        dchk = next(c for c in data['checks'] if c['name'] == 'directed')
+        self.assertEqual(dchk['status'], 'FAIL')
+        self.assertIn('never counted: inner, outer', dchk['detail'])
+
+    def _audit_module(self):
+        sys.path.insert(0, str(CHECKPOINTS))
+        spec = importlib.util.spec_from_file_location('audit_under_test', CHECKPOINTS / 'audit.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_handback_requires_every_marker_including_the_first(self) -> None:
+        # The first event of an input is normally never fed, so it is not counted as unisolated. A marker is
+        # different: the whole input was discarded, so every marker, the first one too, needs a comparison.
+        cap = self.write_jsonl('markers_new.jsonl', [
+            {'id': 'a', 'checkpoints': [{'name': n, 'isolated': False, 'isolated_reason': 'feeding changed control flow'}
+                                        for n in ('parse', 'outer', 'inner')]},
+            {'id': 'b', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None, 'depth': 0, 'isolated': False,
+                                         'isolated_reason': 'no earlier checkpoint'}]}])
+        self.assertEqual(self._audit_module()._unisolated_later_stages(cap), {'parse', 'outer', 'inner'})
+
+    def test_handback_reports_a_truncated_sweep_as_a_failed_check(self) -> None:
+        # Flat contract: the isolated sweep's unfed s2 is looked up in run/ and directed/ sweeps. A truncated
+        # directed/sweep.jsonl is a failed check with a plain message, and --json stays valid.
+        src = textwrap.dedent("""
+            def s1(x):
+                return {"v": x + 1, "dbg": "k"}
+            def s2(d):
+                return {"out": d["v"] * 2}
+            def run(x):
+                return s2(s1(x))
+        """)
+        old_dir = self.write_pkg('trunc_old', {'mk/__init__.py': src})
+        new_dir = self.write_pkg('trunc_new', {'mk/__init__.py': src})
+        work = self.root / 'trunc_work'
+        rows = [{'id': f'm{i}', 'x': i} for i in range(1, 4)]
+        self._build_mask_sweep(work / 'run', rows, old_dir, new_dir)
+        self._build_mask_sweep(work / 'isolated', rows, old_dir, new_dir, isolated_from=work / 'run' / 'old.jsonl')
+        self._build_mask_sweep(work / 'directed', [{'id': 'd0', 'x': 0}], old_dir, new_dir)
+        sweep = work / 'directed' / 'sweep.jsonl'
+        sweep.write_bytes(sweep.read_bytes()[:-20])
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertNotIn('Traceback', res.stderr)
+        data = json.loads(res.stdout)  # still valid JSON
+        bad = [c for c in data['checks'] if c['status'] == 'FAIL']
+        self.assertTrue(any('directed/sweep.jsonl' in c['detail'] and 'is not valid JSON' in c['detail'] for c in bad), bad)
+        # Cut short inside a multi-byte UTF-8 character: still a failed check naming the file and line, never a traceback.
+        sweep.write_bytes(sweep.read_bytes() + b'\n{"id": "d1", "note": "\xc3')
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertNotIn('Traceback', res.stderr)
+        data = json.loads(res.stdout)
+        bad = [c for c in data['checks'] if c['status'] == 'FAIL']
+        self.assertTrue(any('directed/sweep.jsonl line' in c['detail'] and 'is not valid JSON' in c['detail'] for c in bad), bad)
+
+    def _cmd_old_folder(self, folder: Path, rows: list[dict], old_dir: Path, new_dir: Path, cps: list[dict], strip: str) -> None:
+        """A sweep whose old side comes from a --cmd recorder that writes no depth (strip='all'), or drops it from
+        the first event only (strip='first'), the way a TypeScript, Swift or Kotlin recorder might."""
+        rec = self.root / f'otherrec_{strip}.py'
+        rec.write_text(textwrap.dedent(f"""
+            import json, subprocess, sys, hashlib
+            from pathlib import Path
+            contract, inputs, out = sys.argv[1:4]
+            code = subprocess.run([sys.executable, {str(CHECKPOINTS / 'capture_py.py')!r}, contract, inputs,
+                                   '--path', {str(old_dir)!r}, '--unverified', '--no-coverage', '-o', out]).returncode
+            if code:
+                sys.exit(code)
+            p = Path(out)
+            recs = [json.loads(l) for l in p.read_text(encoding='utf-8').split('\\n') if l]
+            for r in recs:
+                for i, cp in enumerate(r['checkpoints']):
+                    if {strip!r} == 'all' or i == 0:
+                        cp.pop('depth', None)
+            p.write_text(''.join(json.dumps(r, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '\\n'
+                                 for r in recs), encoding='utf-8')
+            m = Path(out + '.meta.json')
+            meta = json.loads(m.read_text(encoding='utf-8'))
+            meta.pop('unverified', None)
+            meta['tool'] = 'other_recorder'
+            meta['output_sha'] = hashlib.sha256(p.read_bytes()).hexdigest()
+            m.write_text(json.dumps(meta), encoding='utf-8')
+        """), encoding='utf-8')
+        cmd = f'{sys.executable} {rec} {{contract}} {{inputs}} {{out}}'
+        folder.mkdir(parents=True)
+        inp = self.write_jsonl(str(folder / 'inputs.jsonl'), rows)
+        contract = folder / 'checkpoints.json'
+        contract.write_text(json.dumps({'entry': 'mk.run', 'input': 'x', 'checkpoints': cps}), encoding='utf-8')
+        ver = self.run_tool('verify.py', str(contract), str(inp), '--cmd', cmd)
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        old = subprocess.run(cmd.format(contract=contract, inputs=inp, out=folder / 'old.jsonl'), shell=True,
+                             capture_output=True, text=True)
+        self.assertEqual(old.returncode, 0, old.stderr)
+        for args in (['capture_py.py', str(contract), str(inp), '--path', str(new_dir), '-o', str(folder / 'new.jsonl')],
+                     ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'), '--contract', str(contract),
+                      '--inputs', str(inp), '-o', str(folder / 'sweep.jsonl')]):
+            proc = self.run_tool(*args)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                             str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        data = json.loads(fp.stdout)
+        (folder / 'groups.json').write_text(json.dumps({
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(data['groups'])],
+            'warnings': []}), encoding='utf-8')
+
+    def test_handback_refuses_a_depth_less_old_side_from_a_custom_recorder(self) -> None:
+        # Only record.ts, record.swift and record.kt may leave depth out. This --cmd recorder wraps capture_py.py
+        # and strips depth from a flat contract: if that earned "isolated: NA" it would skip the isolated sweep, so
+        # the hand-back fails and says the recorder must write depth.
+        flat = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        old_dir = self.write_pkg('nodepth_old', {'mk/__init__.py': flat})
+        new_dir = self.write_pkg('nodepth_new', {'mk/__init__.py': flat})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'total')]
+        work = self.root / 'nodepth'
+        self._cmd_old_folder(work / 'run', [{'id': f'm{i}', 'x': i} for i in range(1, 4)], old_dir, new_dir, cps, 'all')
+        self._cmd_old_folder(work / 'directed', [{'id': 'd0', 'x': 0}], old_dir, new_dir, cps, 'all')
+        code, data, text = self._handback(work)
+        self.assertEqual(code, 1)
+        self.assertNotEqual(data.get('isolated'), 'NA')
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn("recorded by 'other_recorder'", chk['detail'])
+        self.assertIn('this recorder must write depth (0 on a flat contract)', chk['detail'])
+        self.assertNotIn('NA isolated', text)
+        # depth on some events and not others is malformed, never flat.
+        mixed = self.root / 'nodepth_mixed'
+        self._cmd_old_folder(mixed / 'run', [{'id': f'm{i}', 'x': i} for i in range(1, 4)], old_dir, new_dir, cps, 'first')
+        self._cmd_old_folder(mixed / 'directed', [{'id': 'd0', 'x': 0}], old_dir, new_dir, cps, 'first')
+        code, data, _ = self._handback(mixed)
+        self.assertEqual(code, 1)
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('some events in run/old.jsonl have "depth" and some do not', chk['detail'])
+
+    def _record_ts_old_work(self, tag: str, extra: dict | None = None) -> Path:
+        """run/ and directed/ for a flat contract whose old side is a TypeScript harness using the real record.ts
+        (tool "record.ts", no depth), run through verify.py --cmd; the new side is capture_py.py."""
+        node = pinned_node()
+        harness = self.root / f'{tag}_harness.ts'
+        harness.write_text(textwrap.dedent(f"""
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              const p = checkpoint("parse", row.x + 1);
+              checkpoint("total", p * 2);
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        """), encoding='utf-8')
+        cmd = f'{node} {harness} {{contract}} {{inputs}} {{out}}'
+        flat = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        new_dir = self.write_pkg(f'{tag}_new', {'mk/__init__.py': flat})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'total')]
+        work = self.root / tag
+        for sub, rows in (('run', [{'id': f'm{i}', 'x': i} for i in range(1, 4)]), ('directed', [{'id': 'd0', 'x': 0}])):
+            folder = work / sub
+            folder.mkdir(parents=True)
+            inp = self.write_jsonl(str((folder / 'inputs.jsonl').relative_to(self.root)), rows)
+            contract = folder / 'checkpoints.json'
+            contract.write_text(json.dumps({'entry': 'mk.run', 'input': 'x', 'checkpoints': cps, **(extra or {})}), encoding='utf-8')
+            ver = self.run_tool('verify.py', str(contract), str(inp), '--cmd', cmd)
+            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+            old = subprocess.run([node, str(harness), str(contract), str(inp), str(folder / 'old.jsonl')], capture_output=True, text=True)
+            self.assertEqual(old.returncode, 0, old.stderr)
+            self.assertEqual(json.loads(Path(f'{folder}/old.jsonl.meta.json').read_text(encoding='utf-8'))['tool'], 'record.ts')
+            for args in (['capture_py.py', str(contract), str(inp), '--path', str(new_dir), '-o', str(folder / 'new.jsonl')],
+                         ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'), '--contract', str(contract),
+                          '--inputs', str(inp), '-o', str(folder / 'sweep.jsonl')]):
+                proc = self.run_tool(*args)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                                 str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self._write_groups_from_fp(json.loads(fp.stdout), folder / 'groups.json')
+        self.assertNotIn('depth', (work / 'run' / 'old.jsonl').read_text(encoding='utf-8'))
+        return work
+
+    def test_handback_with_a_record_ts_old_side_discloses_isolation_na(self) -> None:
+        # A TypeScript old side recorded with record.ts writes no depth, so no isolated sweep can be fed from it:
+        # the hand-back passes without isolated/, and, since the tool name is self-reported, says so on the
+        # AUDIT PASS line and in stable --json fields.
+        work = self._record_ts_old_work('ts_old')
+        code, data, text = self._handback(work)
+        self.assertEqual(code, 0, text)
+        self.assertEqual({k: data[k] for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
+                         {'isolated': 'NA', 'isolated_na_reason': 'no_depth', 'isolated_na_tool': 'record.ts'})
+        self.assertIn('NA isolated: ', text)
+        self.assertIn('isolation not applicable: old side from record.ts writes no depth', text.strip().splitlines()[-1])
+        self.assertTrue(text.strip().splitlines()[-1].startswith('AUDIT PASS ('))
+        # isolated/ must then be absent.
+        (work / 'isolated').mkdir()
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        self.assertEqual(next(c for c in data['checks'] if c['name'] == 'isolated')['status'], 'FAIL')
+
+    def test_handback_record_ts_old_side_with_isolation_none_on_a_flat_contract_fails(self) -> None:
+        # Planted case (Sol): the same record.ts old side with "isolation": "none" set. run/ cannot show nesting (no
+        # old depth, and the new side is flat), so the field is not a valid grant: the hand-back fails and reports
+        # no NA in text or --json, not "no_depth".
+        work = self._record_ts_old_work('ts_old_field', {'isolation': 'none'})
+        code, data, text = self._handback(work)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(text.strip().splitlines()[-1], 'AUDIT FAIL')
+        self.assertNotIn('NA isolated', text)
+        self.assertNotIn('isolated', data)
+        self.assertNotIn('isolated_na_reason', data)
+        self.assertNotIn('NA', [c['status'] for c in data['checks']])
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('run/ does not show that', chk['detail'])
+        self.assertIn('Remove "isolation" from checkpoints.json in run/ and directed/', chk['detail'])
+
+    def test_handback_flat_contract_with_isolation_none_and_markers(self) -> None:
+        # run/ is flat but carries "isolation": "none", and an isolated/ made before the field was added marked
+        # inputs: feeding rerouted them, so the field is not the fix.
+        old_dir = self.write_pkg('flatmark_old', {'mk/__init__.py': self.FED_FLOW_OLD})
+        new_dir = self.write_pkg('flatmark_new', {'mk/__init__.py': self.FED_FLOW_NEW})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'outer', 'inner')]
+        work = self.root / 'flatmark'
+        rows = [{'id': f'm{i}', 'x': x} for i, x in enumerate((10, 60))]
+        self._build_mask_sweep(work / 'isolated_src', rows, old_dir, new_dir, checkpoints=cps)
+        self._build_mask_sweep(work / 'isolated', rows, old_dir, new_dir, isolated_from=work / 'isolated_src' / 'old.jsonl',
+                               checkpoints=cps)
+        shutil.rmtree(work / 'isolated_src')
+        self._build_mask_sweep(work / 'run', rows, old_dir, new_dir, checkpoints=cps, contract_extra={'isolation': 'none'})
+        self._build_mask_sweep(work / 'directed', [{'id': 'd1', 'x': 1}], old_dir, new_dir, checkpoints=cps,
+                               contract_extra={'isolation': 'none'})
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertIn('feeding rerouted some inputs', chk['detail'])
+        self.assertIn('"isolation": "none" is not the fix', chk['detail'])
 
     def test_handback_tracks_each_occurrence_of_a_repeated_stage(self) -> None:
         # s2 runs twice per input. s2#1 (on a constant) agrees on every input, so it is compared; s2#2 runs
@@ -5143,6 +5902,124 @@ class CheckpointsTests(unittest.TestCase):
         for pcase in fixtures['perturb_cases']:
             expected_diag = f'cmd-0: perturb {pcase["spec"]!r} ({pcase["description"]}) mismatch:'
             self.assertIn(expected_diag, bad_proc.stdout)
+
+    def test_checkpoints_conformance_rejects_a_capture_that_is_not_canonical(self) -> None:
+        # Conformance checks every capture it is given (normal, perturbed and isolated): canonical LF-terminated
+        # JSONL, no duplicate keys, no NaN or Infinity, and the fixture's exact depth on every event whenever the
+        # recorder writes depth. Normal and perturbed captures must then equal fixed bytes stored in fixtures.json,
+        # so a serializer change shared by a recorder and the checker cannot pass. Corruptions keep output_sha in step.
+        runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
+        # Runs a script with common.canonical_json swapped for a drifted one when CK_DRIFT is set, so the recorder
+        # and the checker share the drift.
+        drift_runner = self.root / 'drift_runner.py'
+        drift_runner.write_text(textwrap.dedent(f'''
+            import json, os, runpy, sys
+            sys.path.insert(0, {str(CHECKPOINTS)!r})
+            import common
+            if os.environ.get('CK_DRIFT'):
+                common.canonical_json = lambda v: json.dumps(v, sort_keys=True, separators=(', ', ':'), ensure_ascii=False)
+            target = sys.argv[1]
+            sys.argv = sys.argv[1:]
+            runpy.run_path(target, run_name='__main__')
+        '''), encoding='utf-8')
+        corrupt = self.root / 'corrupt_rec.py'
+        corrupt.write_text(textwrap.dedent(f'''
+            import hashlib, json, os, subprocess, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(CHECKPOINTS)!r})
+            import common
+            mode, args = sys.argv[1], sys.argv[2:]
+            kind = ('isolated' if '--isolated-from' in args else
+                    'perturb' if os.environ.get('CHECKPOINTS_PERTURB') else 'normal')
+            cmd = [sys.executable, {str(drift_runner)!r}, {str(CHECKPOINTS / 'capture_py.py')!r}, *args[:2], '--path',
+                   {str(CHECKPOINTS / 'conformance')!r}, '-o', args[2], *args[3:]]
+            code = subprocess.run(cmd).returncode
+            out = Path(args[2])
+            text = out.read_text(encoding='utf-8') if out.is_file() else ''
+            lines = text.split('\\n')
+
+            def edit_events(fn):
+                for i, line in enumerate(lines):
+                    if line:
+                        rec = json.loads(line)
+                        for n, cp in enumerate(rec['checkpoints']):
+                            fn(n, cp)
+                        lines[i] = common.canonical_json(rec)
+                return '\\n'.join(lines)
+
+            if code:
+                sys.exit(code)
+            if kind == 'normal' and mode == 'dup':
+                text = text.replace('"error":null,', '"error":"wrong","error":null,', 1)
+            elif kind == 'normal' and mode == 'space':
+                text = text.replace('{{"checkpoints":', '{{ "checkpoints":', 1)
+            elif kind == 'normal' and mode == 'nolf':
+                text = text[:-1]
+            elif kind == 'normal' and mode.startswith('depth='):
+                rec = json.loads(lines[0])
+                rec['checkpoints'][0]['depth'] = json.loads(mode[6:])
+                lines[0] = common.canonical_json(rec)
+                text = '\\n'.join(lines)
+            elif mode == 'perturb-nodepth' and os.environ.get('CHECKPOINTS_PERTURB') == 'step#2':
+                text = edit_events(lambda n, cp: cp.pop('depth', None))
+            elif kind == 'isolated' and mode == 'iso-nodepth':
+                text = edit_events(lambda n, cp: cp.pop('depth', None))
+            elif kind == 'isolated' and mode == 'iso-somedepth':
+                text = edit_events(lambda n, cp: cp.pop('depth', None) if n == 1 else None)
+            elif kind == 'isolated' and mode == 'iso-depth1':
+                text = edit_events(lambda n, cp: cp.update(depth=1) if n == 0 else None)
+            elif kind == 'isolated' and mode == 'iso-nan':
+                text = text.replace('"value":1e-07', '"value":NaN', 1)
+            else:
+                sys.exit(0)
+            out.write_text(text, encoding='utf-8')
+            meta = Path(f'{{out}}.meta.json')
+            m = json.loads(meta.read_text(encoding='utf-8'))
+            m['output_sha'] = hashlib.sha256(out.read_bytes()).hexdigest()
+            meta.write_text(json.dumps(m), encoding='utf-8')
+        '''), encoding='utf-8')
+        # A --cmd recorder must also feed the fixture's "mid" stage, which capture_py's monkeypatching does not,
+        # so the uncorrupted wrapper fails with exactly that one error. A corrupted normal or isolated capture
+        # fails with its own error instead, and the isolated checks that would read it are skipped.
+        mid = 'cmd-0: isolated run mid must record explicit isolated=true in JSONL'
+
+        def run_conformance(mode: str, drift: bool = False) -> subprocess.CompletedProcess:
+            cmd = f'{sys.executable} {corrupt} {mode} {{contract}} {{inputs}} {{out}}'
+            env = {**os.environ, 'CK_DRIFT': '1'} if drift else {k: v for k, v in os.environ.items() if k != 'CK_DRIFT'}
+            proc = subprocess.run([sys.executable, str(drift_runner), str(runner), '--cmd', cmd],
+                                  capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 1, f'{mode}: {proc.stdout}{proc.stderr}')
+            return proc
+
+        def errors(mode: str) -> list[str]:
+            return [line.strip() for line in run_conformance(mode).stdout.splitlines() if line.startswith('  cmd-0:')]
+
+        self.assertEqual(errors('none'), [mid])
+        bad_depth = 'cmd-0: normal capture line 1: depth on {!r} must be a whole number 0 or more, got {}'
+        no_depth = ("cmd-0: {} line 1: event 'primitives' has no depth; this recorder writes depth in its normal "
+                    'capture, so every event needs depth 0')
+        expected = {
+            'dup': ["cmd-0: normal capture line 1 has a duplicate key 'error'"],
+            'space': ['cmd-0: normal capture line 1 is not canonical JSON (sorted keys, no spaces)'],
+            'nolf': ['cmd-0: normal capture does not end with a newline (LF)'],
+            'depth=null': [bad_depth.format('primitives', 'null')],
+            'depth=-1': [bad_depth.format('primitives', '-1')],
+            'depth=true': [bad_depth.format('primitives', 'true')],
+            'depth=1.5': [bad_depth.format('primitives', '1.5')],
+            'perturb-nodepth': [no_depth.format("perturb 'step#2' capture"), mid],
+            'iso-nodepth': [no_depth.format('isolated capture')],
+            'iso-somedepth': [no_depth.format('isolated capture').replace("'primitives'", "'ordering'")],
+            'iso-depth1': ["cmd-0: isolated capture line 1: depth on 'primitives' is 1, but every fixture stage runs at depth 0"],
+            'iso-nan': ['cmd-0: isolated capture line 1 uses NaN or Infinity, which JSON does not allow'],
+        }
+        for mode, diags in expected.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(errors(mode), diags)
+        # A serializer change made by both the recorder and the checker still differs from the stored bytes.
+        with self.subTest(mode='shared drift'):
+            drifted = run_conformance('none', drift=True).stdout
+            self.assertIn('  cmd-0: normal capture line 1 mismatch:', drifted)
+            self.assertIn("  cmd-0: perturb 'step#2' (Occurrence-specific integer perturbation", drifted)
 
     def test_checkpoints_conformance_kotlin(self) -> None:
         runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
@@ -7119,7 +7996,6 @@ class CheckpointsTests(unittest.TestCase):
     def test_audit_cli_exemption_visibility_and_spoofed_builtin_tool(self) -> None:
         # (a) --allow-no-coverage-tool is removed (exits 2).
         # (b) Unaudited --cmd old-side coverage is visibly reported in AUDIT PASS text, --handback text, and --json.
-        # (c) A non-TS command claiming tool="record.ts" without referencing record.ts fails the tool check.
         contract_obj = {
             'entry': 'demo.run', 'input': 'x',
             'checkpoints': [{'name': 's1', 'target': 'demo.s1', 'why': 'Adds one'}],
@@ -7146,6 +8022,8 @@ class CheckpointsTests(unittest.TestCase):
                 if perturb == 's1':
                     val += 1
                 cp = {'error': None, 'name': 's1', 'value': val}
+                if Path(c_path).with_name('writes_depth').is_file():  # a recorder that writes depth, like capture_py
+                    cp['depth'] = 0
                 if isolated:
                     cp['isolated'] = False
                     cp['isolated_reason'] = 'no earlier checkpoint'
@@ -7171,8 +8049,11 @@ class CheckpointsTests(unittest.TestCase):
             Path(o_path + '.meta.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\\n', encoding='utf-8')
         '''), encoding='utf-8')
 
-        def build_sweep(sweep_dir: Path, tool_name: str, rows: list[dict], *, isolated: bool = False) -> None:
+        def build_sweep(sweep_dir: Path, tool_name: str, rows: list[dict], *, isolated: bool = False,
+                        depth: bool = False) -> None:
             sweep_dir.mkdir(parents=True, exist_ok=True)
+            if depth:
+                (sweep_dir / 'writes_depth').write_text('', encoding='utf-8')
             c_p = sweep_dir / 'checkpoints.json'
             c_p.write_text(json.dumps(contract_obj), encoding='utf-8')
             i_p = self.write_jsonl(str(sweep_dir.relative_to(self.root) / 'inputs.jsonl'), rows)
@@ -7216,15 +8097,36 @@ class CheckpointsTests(unittest.TestCase):
         iso_js = json.loads(self.run_tool('audit.py', str(hb_root / 'isolated'), '--main', str(hb_root / 'run'), '--json').stdout)
         self.assertEqual(iso_js['coverage_unaudited'][0]['sweeps'], ['isolated', 'run'])
 
-        # --handback text + json
-        hb_txt = self.run_tool('audit.py', '--handback', str(hb_root))
-        self.assertEqual(hb_txt.returncode, 0, hb_txt.stdout + hb_txt.stderr)
-        hb_pass = hb_txt.stdout.strip().splitlines()[-1]
-        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.custom on run, isolated, directed; see the hand-back)', hb_pass)
-        hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--json')
-        self.assertEqual(hb_js.returncode, 0, hb_js.stdout)
-        hb_data = json.loads(hb_js.stdout)
-        self.assertEqual(hb_data.get('coverage_unaudited'), [{'tool': 'record.custom', 'sweeps': ['run', 'isolated', 'directed'], 'reason': 'not_recorded'}])
+        # --handback: this custom recorder writes no depth, and only record.ts, record.swift and record.kt may
+        # leave it out, so the hand-back fails with or without isolated/ (no "isolated: NA" for it).
+        for with_isolated in (True, False):
+            if not with_isolated:
+                shutil.rmtree(hb_root / 'isolated')
+            hb_txt = self.run_tool('audit.py', '--handback', str(hb_root))
+            self.assertEqual(hb_txt.returncode, 1, hb_txt.stdout)
+            self.assertIn("FAIL isolation: run/old.jsonl has no \"depth\", and its old side was recorded by 'record.custom'",
+                          hb_txt.stdout)
+            self.assertIn('this recorder must write depth (0 on a flat contract)', hb_txt.stdout)
+            hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--json')
+            self.assertEqual(hb_js.returncode, 1, hb_js.stdout)
+            self.assertNotEqual(json.loads(hb_js.stdout).get('isolated'), 'NA')
+
+        # The same recorder writing depth (a flat contract): the hand-back keeps all three sweeps, and the
+        # disclosure names every one of them.
+        d_root = self.root / 'custom_hb_depth'
+        build_sweep(d_root / 'run', 'record.custom', [{'id': 'r1', 'x': 1}], depth=True)
+        build_sweep(d_root / 'isolated', 'record.custom', [{'id': 'r1', 'x': 1}], isolated=True, depth=True)
+        build_sweep(d_root / 'directed', 'record.custom', [{'id': 'd1', 'x': 2}], depth=True)
+        d_txt = self.run_tool('audit.py', '--handback', str(d_root))
+        self.assertEqual(d_txt.returncode, 0, d_txt.stdout + d_txt.stderr)
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.custom on run, isolated, directed; see the hand-back)',
+                      d_txt.stdout.strip().splitlines()[-1])
+        d_js = self.run_tool('audit.py', '--handback', str(d_root), '--json')
+        self.assertEqual(d_js.returncode, 0, d_js.stdout)
+        d_data = json.loads(d_js.stdout)
+        self.assertNotEqual(d_data.get('isolated'), 'NA')
+        self.assertEqual(d_data.get('coverage_unaudited'),
+                         [{'tool': 'record.custom', 'sweeps': ['run', 'isolated', 'directed'], 'reason': 'not_recorded'}])
 
     def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
         # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to

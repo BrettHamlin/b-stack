@@ -17,6 +17,23 @@ DEFAULT_MAX_DEPTH = 6
 MEM_ADDR_RE = re.compile(r'0x[0-9a-fA-F]{6,16}\b')
 TIMESTAMP_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
 ARG_CAPTURE_RE = re.compile(r'^arg:(\d+|[A-Za-z_][A-Za-z0-9_]*)$')
+CALL_SUFFIX_RE = re.compile(r'^(.*)#(\d+)$')
+# isolated_reason of a marker event: an isolated run discarded an input because feeding changed which stages it
+# called. A marker names one of the old capture's events and has no value and no depth.
+FEEDING_CHANGED_REASON = 'feeding changed control flow'
+
+
+def is_marker(cp: dict[str, Any]) -> bool:
+    return cp.get('isolated_reason') == FEEDING_CHANGED_REASON
+
+
+def stage_base(event_name: str, contract_names: Any = ()) -> str:
+    """The contract stage an event belongs to: an exact contract name first (a stage may be named "parse#1"),
+    otherwise the name without its "#<call>" suffix."""
+    if event_name in contract_names:
+        return event_name
+    m = CALL_SUFFIX_RE.match(event_name)
+    return m.group(1) if m else event_name
 
 
 class CheckpointsError(Exception):
@@ -352,6 +369,19 @@ def load_contract(path: str | Path) -> dict[str, Any]:
         if item['name'] in seen_names:
             raise CheckpointsError(f'contract {path}: duplicate checkpoint name {item["name"]!r}')
         seen_names.add(item['name'])
+    # A stage called more than once records name#1, name#2, ..., so a stage literally named "parse#1" next to a
+    # stage "parse" would share event names with it.
+    for name in sorted(seen_names):
+        m = CALL_SUFFIX_RE.match(name)
+        if m and m.group(1) in seen_names:
+            raise CheckpointsError(
+                f'contract {path}: checkpoint name {name!r} looks like call {m.group(2)} of stage {m.group(1)!r}, '
+                f'whose repeated calls are recorded as {m.group(1)}#1, {m.group(1)}#2, ...; rename one of them'
+            )
+    isolation = data.get('isolation')
+    if isolation is not None and isolation != 'none':
+        raise CheckpointsError(f'contract {path}: "isolation" can only be "none" (leave it out for an isolated sweep)')
+    for idx, item in enumerate(checkpoints):
         capture = item.get('capture', 'return')
         if not isinstance(capture, str) or (capture != 'return' and not ARG_CAPTURE_RE.match(capture)):
             raise CheckpointsError(
@@ -402,11 +432,14 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
-def parse_perturb_spec(spec: str | None) -> tuple[str, int | None] | None:
-    """Parse CHECKPOINTS_PERTURB ('name' or 'name#n' with 1-based n) into (name, occurrence)."""
+def parse_perturb_spec(spec: str | None, contract_names: Any = ()) -> tuple[str, int | None] | None:
+    """Parse CHECKPOINTS_PERTURB ('name' or 'name#n' with 1-based n) into (name, occurrence). An exact contract
+    name such as "parse#1" is that stage, not call 1 of "parse"."""
     if not spec or not spec.strip():
         return None
     raw = spec.strip()
+    if raw in contract_names:
+        return raw, None
     if '#' in raw:
         name, occ_str = raw.rsplit('#', 1)
         if name and occ_str.isdigit() and int(occ_str) >= 1:
