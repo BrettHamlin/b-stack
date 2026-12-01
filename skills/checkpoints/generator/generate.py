@@ -563,8 +563,8 @@ def _main_generate(argv: list[str]) -> int:
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
     parser.add_argument('--stats', metavar='FILE', help='Optional JSON file to write generation stats')
     parser.add_argument('--forbid-root', metavar='DIR',
-                        help='Fail, writing no output, if the old code traced here uses any file inside DIR '
-                             '(the same guard as capture_py.py --forbid-root)')
+                        help='Catch accidental leakage of the PR\'s code into the old code traced here: the same '
+                             'check as capture_py.py --forbid-root')
     args = parser.parse_args(argv)
 
     _ensure_import_paths()
@@ -575,10 +575,8 @@ def _main_generate(argv: list[str]) -> int:
     try:
         add_sys_paths(args.path)
         if args.forbid_root:
-            guard = RootGuard(args.forbid_root, allow_files=[
-                args.contract, args.samples, args.hints, args.out, str(meta_path(args.out)) if args.out else None,
-                args.stats])
-            guard.install()
+            guard = RootGuard(args.forbid_root)
+            guard.check('at start')
         contract = load_contract(args.contract)
         input_field = contract['input']
         sample_rows = load_jsonl(args.samples)
@@ -608,7 +606,7 @@ def _main_generate(argv: list[str]) -> int:
             no_coverage=args.no_coverage,
         )
         if guard is not None:
-            guard.finish()
+            guard.check('before writing output')
     except (ValueError, CheckpointsError) as exc:
         print(f'generate.py: {exc}', file=sys.stderr)
         return 2

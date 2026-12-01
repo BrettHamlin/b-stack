@@ -11513,15 +11513,26 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
         self.assertEqual(self.git(old_root, 'status', '--porcelain'), '')
 
-    def test_refuses_a_work_folder_inside_the_checkout_that_git_does_not_ignore(self) -> None:
-        repo = self.make_repo()
-        work = repo / 'sweep-work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn('is inside the checkout', proc.stderr)
-        self.assertFalse(work.exists())
-        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
-        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+    def test_refuses_a_work_folder_inside_the_checkout_ignored_or_not(self) -> None:
+        # The ignore rule covers both --work and the old worktree that would sit next to it (sweep-work-old-*).
+        repo = self.make_repo(gitignore=False, files={'.gitignore': '__pycache__/\nsweep-work*\n'})
+        for name, ignored in (('sweep-work', True), ('other-work', False)):
+            with self.subTest(name):
+                work = repo / name
+                check = subprocess.run(['git', 'check-ignore', '-q', name], cwd=repo, env=self.env)
+                self.assertEqual(check.returncode == 0, ignored)
+                if ignored:
+                    sibling = subprocess.run(['git', 'check-ignore', '-q', f'{name}-old-abc123/'], cwd=repo, env=self.env)
+                    self.assertEqual(sibling.returncode, 0)
+                proc = self.sweep(repo, work)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, (
+                    f'sweep.py: refused: --work {work} is inside the checkout; put it outside. The old-side worktree '
+                    "goes next to it, and the old side's capture refuses code from inside the checkout "
+                    '(--forbid-root), so neither can live there\n'))
+                self.assertFalse(work.exists())
+                self.assertEqual(self.git(repo, 'status', '--porcelain', '--ignored'), '')
+                self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
 
     def test_refuses_when_head_is_the_merge_base(self) -> None:
         repo = self.make_repo()
@@ -11833,6 +11844,131 @@ class SweepTests(unittest.TestCase):
                 self.assertIn('inside the forbidden root', guarded.stderr)
                 self.assertIn(str(culprit.resolve()), guarded.stderr)
                 self.assertFalse((work / 'old.jsonl').exists())
+
+
+    # Review round 4: planted leaks the --forbid-root check must catch (accidental leakage, not a sandbox).
+
+    def guarded_capture(self, name: str, old_body: str, forbid: Path, *, python: str = sys.executable,
+                        flags: tuple[str, ...] = ('-E', '-B'), env: dict | None = None) -> tuple:
+        """Capture an old package whose calc module starts with old_body, without and then with --forbid-root.
+        Returns (control, guarded, out path)."""
+        old, work = self.root / f'old-{name}', self.root / f'c-{name}'
+        (old / 'calc').mkdir(parents=True)
+        (old / 'calc/__init__.py').write_text(
+            old_body + '\n\ndef parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n',
+            encoding='utf-8')
+        work.mkdir()
+        (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
+        (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
+        base = [python, *flags, str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
+                str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
+        run_env = env or self.env
+        control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=run_env, capture_output=True,
+                                 text=True, cwd=self.root)
+        out = work / 'old.jsonl'
+        guarded = subprocess.run([*base, '--forbid-root', str(forbid), '-o', str(out)], env=run_env,
+                                 capture_output=True, text=True, cwd=self.root)
+        return control, guarded, out
+
+    def assert_leak_refused(self, control, guarded, out: Path, culprit: Path) -> None:
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+        self.assertIn('inside the forbidden root', guarded.stderr)
+        self.assertIn(os.path.realpath(culprit), guarded.stderr)
+        self.assertFalse(out.exists())
+
+    def make_head(self, name: str = 'headdir') -> Path:
+        head = self.root / name
+        (head / 'impl').mkdir(parents=True)
+        (head / 'impl/calc_impl.py').write_text('def total(y):\n    return y * 3\n', encoding='utf-8')
+        return head
+
+    def make_venv(self, where: Path) -> tuple[str, Path]:
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(where)], check=True, capture_output=True)
+        py = str(where / 'bin' / 'python')
+        purelib = subprocess.run([py, '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        return py, Path(purelib)
+
+    def test_forbid_root_catches_an_editable_install_finder(self) -> None:
+        head = self.make_head()
+        py, site = self.make_venv(self.root / 'venv')
+        (site / '__editable___headpkg_finder.py').write_text(textwrap.dedent(f"""\
+            import importlib.util
+            import sys
+
+            MAPPING = {{'calc_impl': {str(head / 'impl/calc_impl.py')!r}}}
+
+
+            class _Finder:
+                @classmethod
+                def find_spec(cls, name, path=None, target=None):
+                    if name in MAPPING:
+                        return importlib.util.spec_from_file_location(name, MAPPING[name])
+                    return None
+
+
+            def install():
+                if _Finder not in sys.meta_path:
+                    sys.meta_path.append(_Finder)
+            """), encoding='utf-8')
+        (site / '__editable__.headpkg.pth').write_text(
+            'import __editable___headpkg_finder; __editable___headpkg_finder.install()\n', encoding='utf-8')
+        self.assert_leak_refused(*self.guarded_capture('editable', 'from calc_impl import total  # noqa: F401',
+                                                       head, python=py), head / 'impl/calc_impl.py')
+
+    def test_forbid_root_catches_pythonpath(self) -> None:
+        head = self.make_head()
+        env = {**self.env, 'PYTHONPATH': str(head / 'impl')}
+        self.assert_leak_refused(*self.guarded_capture('pythonpath', 'from calc_impl import total  # noqa: F401',
+                                                       head, flags=('-B',), env=env), head / 'impl')
+
+    def test_forbid_root_catches_a_symlink_alias_of_the_head(self) -> None:
+        head = self.make_head()
+        alias = self.root / 'alias'
+        alias.symlink_to(head, target_is_directory=True)
+        body = f'import sys\nsys.path.insert(0, {str(alias / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
+        self.assert_leak_refused(*self.guarded_capture('symlink', body, head), head / 'impl')
+        # And the other way round: --forbid-root names the alias, the code uses the real path.
+        body = f'import sys\nsys.path.insert(0, {str(head / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
+        self.assert_leak_refused(*self.guarded_capture('symlink-root', body, alias), head / 'impl')
+
+    def test_forbid_root_catches_a_case_alias_of_the_head(self) -> None:
+        head = self.make_head('headdir')
+        upper = self.root / 'HEADDIR'
+        if not upper.exists():
+            self.skipTest('this volume is case-sensitive, so a case alias is a different folder')
+        body = f'import sys\nsys.path.insert(0, {str(upper / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
+        control, guarded, out = self.guarded_capture('case', body, head)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+        self.assertIn('inside the forbidden root', guarded.stderr)
+        self.assertIn(str(upper / 'impl'), guarded.stderr)
+        self.assertFalse(out.exists())
+
+    def test_forbid_root_catches_a_re_export_from_the_head(self) -> None:
+        head = self.make_head()
+        body = (f'import sys\nsys.path.insert(0, {str(head / "impl")!r})\nfrom calc_impl import total  # noqa: E402\n'
+                'del sys.modules["calc_impl"]\nsys.path.pop(0)')
+        # Even with the module and the path entry gone, total's code still comes from the head.
+        self.assert_leak_refused(*self.guarded_capture('reexport', body, head), head / 'impl/calc_impl.py')
+
+    def test_forbid_root_catches_a_helper_from_the_heads_checkpoints_folder(self) -> None:
+        # A self-sweep: the head is this checkout, whose skills/checkpoints holds the capture tools. The tools'
+        # own files are allowed; another module from that folder, used by the old code, is not.
+        clean = self.guarded_capture('selfsweep-clean', 'def total(y):\n    return y * 2', ROOT)
+        self.assertEqual(clean[1].returncode, 0, clean[1].stderr)
+        self.assert_leak_refused(*self.guarded_capture(
+            'selfsweep', 'import coverage_v8  # noqa: F401\n\n\ndef total(y):\n    return y * 2', ROOT),
+            CHECKPOINTS / 'coverage_v8.py')
+
+    def test_forbid_root_catches_a_head_built_dependency_in_an_in_checkout_venv(self) -> None:
+        head = self.make_head()
+        py, site = self.make_venv(head / '.venv')
+        shutil.copyfile(head / 'impl/calc_impl.py', site / 'calc_impl.py')
+        self.assert_leak_refused(*self.guarded_capture('venv', 'from calc_impl import total  # noqa: F401', head,
+                                                       python=py), site)
 
 
 if __name__ == '__main__':

@@ -148,8 +148,10 @@ class Plan:
 
 def tool_env() -> dict[str, str]:
     """The environment for every tool run: no stray CHECKPOINTS_* settings (a leftover CHECKPOINTS_PERTURB would
-    plant a change) and no PYTHONPATH."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_') and k != 'PYTHONPATH'}
+    plant a change), and no PYTHONPATH, PYTHONSTARTUP or PYTHONHOME (the runs also pass -E; old-side runs have the
+    merge-base worktree as their working folder)."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('CHECKPOINTS_') and k not in ('PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONHOME')}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     return env
 
@@ -188,7 +190,8 @@ def preflight(args: argparse.Namespace) -> Plan:
         raise Refused(f'the parent of --work ({work.parent}) does not exist')
     if rel_to(work, root) is not None:
         raise Refused(f'--work {work} is inside the checkout; put it outside. The old-side worktree goes next to it, '
-                      'and the old side refuses every file in the checkout (--forbid-root), so neither can live there')
+                      'and the old side\'s capture refuses code from inside the checkout (--forbid-root), so neither '
+                      'can live there')
     if git('status', '--porcelain', cwd=root).stdout.strip():
         raise Refused('the working tree has uncommitted changes; commit first, so the sweep covers the head')
     if git('symbolic-ref', '-q', 'HEAD', cwd=root).returncode != 0:
@@ -268,8 +271,8 @@ def fill(template: str, folder: Path, out: Path, name: str) -> str:
 # Each carries its own run settings, so a replay from any shell runs the same way.
 def old_cmd_template(plan: Plan, old_root: Path) -> str:
     # No `env -u CHECKPOINTS_PERTURB` here: verify.py plants its changes through that variable.
-    # --forbid-root: the capture process itself refuses any file in the head checkout, so every replay (verify,
-    # audit, gate) is guarded the same way.
+    # --forbid-root: the capture process itself catches accidental leakage of the head's code, so every replay
+    # (verify, audit, gate) is guarded the same way.
     return (f'{PY_CMD} {shlex.quote(str(CAPTURE_PY))} {{contract}} {{inputs}} '
             f'--path {shlex.quote(str(plan.old_python_path(old_root)))} '
             f'--forbid-root {shlex.quote(str(plan.root))} -o {{out}}')
