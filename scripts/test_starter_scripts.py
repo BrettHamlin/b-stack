@@ -45,6 +45,7 @@ import rank as flaw_rank  # noqa: E402
 TEST_INTEGRITY = ROOT / 'skills/test-integrity/scan.py'
 FINGERPRINT = ROOT / 'skills/fingerprint/fingerprint.py'
 CHECKPOINTS = ROOT / 'skills/checkpoints'
+ANSWER_KEY = ROOT / 'skills/answer-key/keytool.py'
 
 ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
        'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
@@ -8559,6 +8560,1393 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED', d_bad)
         self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
         self.assertEqual(by_name['s2']['example_id'], 'i2')
+
+
+class TestCheckpointGenerator(unittest.TestCase):
+    """Tests for skills/checkpoints/generator/ (shape, edges, tiers, coverage adapters, tags, shrink, hints, selftest)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.skills_dir = ROOT / 'skills'
+        cls.cp_dir = cls.skills_dir / 'checkpoints'
+        cls.gen_cli = cls.cp_dir / 'generator' / 'generate.py'
+        cls.gen_selftest = cls.cp_dir / 'generator' / 'selftest.py'
+        for p in (str(cls.skills_dir), str(cls.cp_dir)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+    def test_shape_inference_and_valid_generation(self) -> None:
+        from checkpoints.generator.shape import generate_valid, infer_shape
+        samples = [
+            {
+                'id': 'ORD-001',
+                'region': 'CA',
+                'coupon': None,
+                'items': [{'sku': 'SKU010', 'qty': 2, 'price': 100}],
+            },
+            {
+                'id': 'ORD-002',
+                'region': 'NY',
+                'coupon': 'SAVE10',
+                'note': 'rush',
+                'items': [
+                    {'sku': 'SKU025', 'qty': 5, 'price': 250},
+                    {'sku': 'SKU099', 'qty': 10, 'price': 500},
+                ],
+            },
+            {
+                'id': 'ORD-003',
+                'region': 'CA',
+                'coupon': None,
+                'items': [{'sku': 'SKU042', 'qty': 1, 'price': 99}],
+            },
+        ]
+        shape = infer_shape(samples)
+        keys = shape['dict']['keys']
+        self.assertFalse(keys['region']['optional'])
+        self.assertTrue(keys['note']['optional'])
+        self.assertAlmostEqual(keys['note']['presence_rate'], 1 / 3)
+        self.assertTrue(keys['region']['shape']['string']['is_enum'])
+        self.assertEqual(set(keys['region']['shape']['string']['samples']), {'CA', 'NY'})
+        self.assertEqual(keys['id']['shape']['string']['pattern']['prefix'], 'ORD-')
+        self.assertEqual(keys['id']['shape']['string']['pattern']['width'], 3)
+        self.assertIn('null', keys['coupon']['shape']['types'])
+        self.assertIn('str', keys['coupon']['shape']['types'])
+
+        arr = keys['items']['shape']['list']
+        self.assertEqual((arr['min_len'], arr['max_len']), (1, 2))
+        qty_num = arr['item']['dict']['keys']['qty']['shape']['number']
+        self.assertEqual((qty_num['min'], qty_num['max']), (1, 10))
+        self.assertTrue(qty_num['int_only'])
+
+        import random as _random
+        rng = _random.Random(7)
+        generated = [generate_valid(shape, rng) for _ in range(40)]
+        for g in generated:
+            self.assertIn(g['region'], {'CA', 'NY'})
+            self.assertTrue(g['id'].startswith('ORD-'))
+            self.assertTrue(1 <= len(g['items']) <= 2)
+            for it in g['items']:
+                self.assertIsInstance(it['qty'], int)
+                self.assertTrue(1 <= it['qty'] <= 10)
+        notes = ['note' in g for g in generated]
+        self.assertTrue(any(notes) and not all(notes))
+
+    def test_hints_file_overrides_shape(self) -> None:
+        from checkpoints.generator.shape import generate_valid, infer_shape, load_hints
+        samples = [{'region': 'CA', 'qty': 2, 'tags': []}]
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / 'hints.json'
+            hp.write_text(json.dumps({
+                'fields': {
+                    'region': {'enum': ['CA', 'OR', 'WA']},
+                    'qty': {'min': 1, 'max': 5, 'int_only': True},
+                    'tags': {'non_empty': True, 'max_len': 2},
+                },
+            }), encoding='utf-8')
+            hints = load_hints(hp)
+        shape = infer_shape(samples, hints=hints)
+        import random as _random
+        rng = _random.Random(3)
+        regions = set()
+        for _ in range(30):
+            v = generate_valid(shape, rng)
+            regions.add(v['region'])
+            self.assertTrue(1 <= v['qty'] <= 5)
+            self.assertTrue(1 <= len(v['tags']) <= 2)
+        self.assertEqual(regions, {'CA', 'OR', 'WA'})
+
+    def test_number_edge_family_boundaries_and_signed_ties(self) -> None:
+        import math as _math
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'qty': 5, 'rate': 1.25}
+        shape = infer_shape([{'qty': 2, 'rate': 1.25}, {'qty': 8, 'rate': 2.5}])
+        valid_muts = generate_edge_mutations(base, shape, tier='valid')
+        mal_muts = generate_edge_mutations(base, shape, tier='malformed')
+
+        qty_vals = [m['qty'] for m, lbl in valid_muts if lbl.startswith('qty:')]
+        rate_vals = [m['rate'] for m, lbl in valid_muts if lbl.startswith('rate:')]
+        mal_qty_vals = [m['qty'] for m, lbl in mal_muts if lbl.startswith('qty:')]
+
+        for expected in (-1, 0, 1, 2, 3, 7, 8, 9, 2**53 - 1, 2**53, 2**53 + 1, 10**20, 10**21):
+            self.assertIn(expected, qty_vals)
+        for expected in (-25, -15, -5, 5, 15, 25, -(10**15 + 5), -(10**15 + 15), 10**15 + 5, 10**15 + 15):
+            self.assertIn(expected, qty_vals)
+        for expected in (-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, -(1e12 + 0.5), 1e12 + 0.5, 1e-6, 1e-7):
+            self.assertIn(expected, rate_vals)
+        self.assertTrue(any(isinstance(v, float) and _math.isnan(v) for v in mal_qty_vals))
+        self.assertTrue(any(isinstance(v, float) and _math.isinf(v) and v > 0 for v in mal_qty_vals))
+        self.assertTrue(any(isinstance(v, float) and _math.isinf(v) and v < 0 for v in mal_qty_vals))
+
+    def test_string_edge_family_unicode_whitespace_and_non_bmp(self) -> None:
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'name': 'Abc'}
+        shape = infer_shape([base])
+        valid_muts = generate_edge_mutations(base, shape, tier='valid')
+        by_label = {lbl: m['name'] for m, lbl in valid_muts if lbl.startswith('name:')}
+
+        self.assertEqual(by_label['name:empty'], '')
+        self.assertEqual(by_label['name:pad_spaces'], ' Abc ')
+        self.assertEqual(by_label['name:case_lower'], 'abc')
+        self.assertEqual(by_label['name:case_upper'], 'ABC')
+        self.assertGreaterEqual(len(by_label['name:very_long_1k']), 1024)
+        self.assertEqual(by_label['name:non_bmp_rocket'], '🚀')
+        for u_name, ch in (
+            ('u_feff', '\ufeff'), ('u_00a0', '\u00a0'), ('u_200b', '\u200b'),
+            ('u_2028', '\u2028'), ('u_3000', '\u3000'),
+        ):
+            self.assertEqual(by_label[f'name:lead_{u_name}'], f'{ch}Abc')
+            self.assertEqual(by_label[f'name:trail_{u_name}'], f'Abc{ch}')
+
+    def test_number_edges_reach_negative_odd_floor_ties(self) -> None:
+        # Half-up rounding (floor(x + 0.5)) and Python's round() differ only on some ties; on negative
+        # odd-floor ties they differ where positive ties do not, so the valid tier must reach them.
+        import math
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'rate': 1.25, 'cents': 3}
+        muts = generate_edge_mutations(base, infer_shape([base]), tier='valid')
+        rates = [m['rate'] for m, lbl in muts if lbl.startswith('rate:') and isinstance(m['rate'], float)]
+        cents = [m['cents'] for m, lbl in muts if lbl.startswith('cents:') and isinstance(m['cents'], int)]
+
+        def differs(v: float) -> bool:
+            return round(v) != math.floor(v + 0.5)
+
+        self.assertTrue(any(v < 0 and differs(v) for v in rates), rates)
+        self.assertTrue(any(v > 0 and differs(v) for v in rates), rates)
+        self.assertTrue(any(v < 0 and differs(v / 10) for v in cents), cents)
+        self.assertTrue(any(v > 0 and differs(v / 10) for v in cents), cents)
+
+    def test_generated_jsonl_rows_survive_line_separator_edges(self) -> None:
+        # A U+2028 edge value written raw would split its row under str.splitlines().
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry', 'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'code': 'Abc'}}) + '\n', encoding='utf-8')
+            out = tdp / 'inputs.jsonl'
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path), '--samples', str(samples_path),
+                 '--tier', 'valid', '--no-coverage', '-n', '200', '-o', str(out)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            text = out.read_text(encoding='utf-8')
+            self.assertIn('\\u2028', text)
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            self.assertTrue(any('\u2028' in r['req']['code'] for r in rows))
+
+    def test_valid_and_malformed_tier_contents(self) -> None:
+        import math as _math
+        from checkpoints.generator.mutate import generate_edge_mutations
+        from checkpoints.generator.shape import infer_shape
+        base = {'region': 'CA', 'items': [{'sku': 'SKU1', 'qty': 5, 'unit_cents': 100}]}
+        shape = infer_shape([base])
+        valid_muts = generate_edge_mutations(base, shape, tier='valid')
+        mal_muts = generate_edge_mutations(base, shape, tier='malformed')
+        self.assertTrue(valid_muts)
+        self.assertTrue(mal_muts)
+
+        for val, lbl in valid_muts:
+            self.assertIsInstance(val, dict, f'valid tier emitted non-dict root: {lbl}')
+            self.assertIn('region', val, f'valid tier dropped required key: {lbl}')
+            self.assertNotIn('__extra__', val, f'valid tier added extra key: {lbl}')
+            self.assertIsInstance(val['region'], str, f'valid tier wrong type for region: {lbl}')
+            self.assertIsInstance(val['items'], list, f'valid tier wrong type for items: {lbl}')
+            for it in val['items']:
+                self.assertIsInstance(it['qty'], int, f'valid tier non-int qty: {lbl}')
+                self.assertNotIsInstance(it['qty'], bool, f'valid tier bool qty: {lbl}')
+
+        mal_vals = [v for v, _ in mal_muts]
+        # Verify actual payload values for every malformed category, not just labels.
+        self.assertTrue(any(not isinstance(v, dict) for v in mal_vals), 'missing non-dict root value')
+        dicts = [v for v in mal_vals if isinstance(v, dict)]
+        self.assertTrue(any(d == {} for d in dicts), 'missing empty dict value')
+        self.assertTrue(
+            any(d and (('region' not in d) != ('items' not in d)) for d in dicts),
+            'missing single-key deletion (absent required key)',
+        )
+        self.assertTrue(any('__extra__' in d or '__proto__' in d for d in dicts), 'missing extra key')
+        self.assertTrue(
+            any('region' in d and not isinstance(d['region'], str) for d in dicts),
+            'missing wrong-type region value',
+        )
+        self.assertTrue(
+            any('items' in d and not isinstance(d['items'], list) for d in dicts),
+            'missing wrong-type items value',
+        )
+        item_qtys = [
+            it['qty'] for d in dicts if isinstance(d.get('items'), list)
+            for it in d['items'] if isinstance(it, dict) and 'qty' in it
+        ]
+        self.assertTrue(
+            any(isinstance(q, str) or isinstance(q, bool) or q is None for q in item_qtys),
+            'missing wrong-type qty value',
+        )
+        self.assertTrue(
+            any(isinstance(q, float) and _math.isnan(q) for q in item_qtys),
+            'missing NaN qty value',
+        )
+        self.assertTrue(
+            any(isinstance(q, float) and _math.isinf(q) for q in item_qtys),
+            'missing Infinity qty value',
+        )
+
+    def test_python_tracer_coverage_loop_and_automatic_tags(self) -> None:
+        import importlib
+        from checkpoints.generator.coverage_loop import OldTracer, grow_corpus
+        from checkpoints.generator.shape import infer_shape
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            (tdp / 'toy_gen_mod.py').write_text(
+                'def run(req):\n'
+                '    bonus = 10 if req["mode"] == "VIP" else 0\n'
+                '    n = req["n"]\n'
+                '    if n <= 0:\n'
+                '        raise ValueError("non-positive")\n'
+                '    if n >= 10:\n'
+                '        return n * 2 + bonus\n'
+                '    return n + bonus\n',
+                encoding='utf-8',
+            )
+            sys.path.insert(0, td)
+            try:
+                mod = importlib.import_module('toy_gen_mod')
+                tracer = OldTracer(mod.run, {'toy_gen_mod'})
+                seeds = [{'mode': 'STD', 'n': 3}]
+                shape = infer_shape(seeds)
+                initial = tracer.summarize_coverage([tracer.run_one(seeds[0])])
+                self.assertLess(initial['branches_hit'], initial['branches_total'])
+
+                import random as _random
+                corpus, stats = grow_corpus(
+                    tracer, seeds, shape, _random.Random(42), max_evals=400, max_stale=150, tier='valid',
+                )
+                self.assertEqual(stats.coverage['branches_hit'], stats.coverage['branches_total'])
+
+                contract_path = tdp / 'checkpoints.json'
+                contract_path.write_text(json.dumps({
+                    'entry': 'toy_gen_mod.run',
+                    'input': 'req',
+                    'checkpoints': [{'name': 'run', 'target': 'toy_gen_mod.run'}],
+                }), encoding='utf-8')
+                samples_path = tdp / 'samples.jsonl'
+                samples_path.write_text(json.dumps({'id': 's0', 'req': seeds[0]}) + '\n', encoding='utf-8')
+                out_path = tdp / 'inputs.jsonl'
+                proc = subprocess.run(
+                    [sys.executable, str(self.gen_cli), str(contract_path),
+                     '--samples', str(samples_path), '--path', td,
+                     '--tier', 'valid', '-n', '60', '--seed', '5',
+                     '--max-cov-evals', '300', '-o', str(out_path)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                sidecar = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
+                self.assertEqual(sidecar['coverage_mode'], 'python_trace')
+                self.assertEqual(
+                    sidecar['final_coverage']['branches_hit'],
+                    sidecar['final_coverage']['branches_total'],
+                )
+                # Assert br: and err: tags appear on the emitted JSONL rows and match each row's input.
+                rows = [json.loads(l) for l in out_path.read_text(encoding='utf-8').split('\n') if l.strip()]
+                self.assertEqual(len(rows), 60)
+                emitted_tags = {t for r in rows for t in r.get('tags', [])}
+                self.assertTrue(any(t.startswith('br:run:L') for t in emitted_tags))
+                self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in emitted_tags))
+                for r in rows:
+                    n = r['req']['n']
+                    tags = r['tags']
+                    self.assertTrue(any(t.startswith('br:run:L') for t in tags), r)
+                    if n <= 0:
+                        self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in tags), r)
+                    else:
+                        self.assertFalse(any(t.startswith('err:') for t in tags), r)
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop('toy_gen_mod', None)
+
+    def test_external_coverage_cmd_adapter_and_no_coverage_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'mode': 'A', 'n': 3}}) + '\n', encoding='utf-8')
+
+            cov_script = tdp / 'fake_cov.py'
+            cov_script.write_text(
+                'import json, sys\n'
+                'data = json.loads(open(sys.argv[1]).read())\n'
+                'branches = ["br:root"]\n'
+                'if isinstance(data, dict) and isinstance(data.get("n"), int):\n'
+                '    branches.append("br:n_neg" if data["n"] <= 0 else ("br:n_big" if data["n"] >= 10 else "br:n_mid"))\n'
+                'open(sys.argv[2], "w").write(json.dumps(branches))\n',
+                encoding='utf-8',
+            )
+
+            out_cov = tdp / 'with_cov.jsonl'
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {cov_script} {{input}} {{out}}',
+                 '-n', '40', '--max-cov-evals', '60', '--max-stale', '25',
+                 '-o', str(out_cov)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            meta = json.loads(Path(f'{out_cov}.meta.json').read_text(encoding='utf-8'))
+            self.assertEqual(meta['coverage_mode'], 'coverage_cmd')
+            rows = [json.loads(l) for l in out_cov.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertTrue(any('br:n_big' in r['tags'] for r in rows))
+            self.assertTrue(any('br:n_neg' in r['tags'] for r in rows))
+            # Verify each emitted row's tags match the exact branches reported for that row's input.
+            for r in rows:
+                n = r['req']['n']
+                expected_branch = 'br:n_neg' if n <= 0 else ('br:n_big' if n >= 10 else 'br:n_mid')
+                self.assertEqual(r['tags'], sorted(['br:root', expected_branch]), r)
+
+            # Automatic fallback after a failed Python import (without --no-coverage or --coverage-cmd).
+            out_fb = tdp / 'fallback.jsonl'
+            proc_fb = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '-n', '30', '-o', str(out_fb)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_fb.returncode, 0, proc_fb.stdout + proc_fb.stderr)
+            self.assertIn('no coverage', proc_fb.stderr.lower())
+            self.assertIn('untagged', proc_fb.stderr.lower())
+            self.assertIn('nonexistent.entry', proc_fb.stderr)
+            fb_meta = json.loads(Path(f'{out_fb}.meta.json').read_text(encoding='utf-8'))
+            self.assertEqual(fb_meta['coverage_mode'], 'none')
+            self.assertIn('nonexistent.entry', fb_meta.get('coverage_fallback_reason', ''))
+
+    def test_shrink_subcommand_keeps_real_join_and_fingerprint_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_dir = tdp / 'old_src'
+            new_dir = tdp / 'new_src'
+            old_dir.mkdir()
+            new_dir.mkdir()
+            # Two distinct bugs: empty items produces a different key on `empty_flag`, while qty==10
+            # produces `step | bonus | changed | -1`. A shrinker that accepts any divergence would
+            # shrink to `{"items": []}` (different key) instead of `{"items": [{"qty": 10}]}`.
+            (old_dir / 'pkg.py').write_text(
+                'def step(req):\n'
+                '    items = req["items"]\n'
+                '    has_bulk = any(it["qty"] >= 10 for it in items)\n'
+                '    return {"bonus": 1 if has_bulk else 0, "empty_flag": 1 if not items else 0}\n'
+                'def run(req):\n'
+                '    return step(req)\n',
+                encoding='utf-8',
+            )
+            (new_dir / 'pkg.py').write_text(
+                'def step(req):\n'
+                '    items = req["items"]\n'
+                '    has_bulk = any(it["qty"] > 10 for it in items)\n'
+                '    return {"bonus": 1 if has_bulk else 0, "empty_flag": 0}\n'
+                'def run(req):\n'
+                '    return step(req)\n',
+                encoding='utf-8',
+            )
+            contract = tdp / 'checkpoints.json'
+            contract.write_text(json.dumps({
+                'entry': 'pkg.run',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'bulk bonus and empty check'}],
+            }), encoding='utf-8')
+            cap_py = self.cp_dir / 'capture_py.py'
+            new_cmd = (
+                f'{sys.executable} {cap_py} {contract} {{inputs}} '
+                f'--path {new_dir} --unverified --no-coverage -o {{out}}'
+            )
+
+            # Confirm the smaller candidate `{"items": []}` really produces a different non-None key.
+            alt_row = json.dumps({'id': 'alt', 'req': {'items': []}})
+            proc_alt = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', alt_row, '--contract', str(contract),
+                 '--path', str(old_dir), '--new-cmd', new_cmd,
+                 '--max-evals', '20', '--json'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_alt.returncode, 0, proc_alt.stdout + proc_alt.stderr)
+            alt_key = json.loads(proc_alt.stdout)['key']
+            self.assertEqual(alt_key, 'step | empty_flag | changed | -1')
+
+            failing_row = json.dumps({
+                'id': 'f0',
+                'req': {
+                    'label': 'long_irrelevant_label',
+                    'items': [{'qty': 3}, {'qty': 10}, {'qty': 5}, {'qty': 0}],
+                },
+            })
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', failing_row,
+                 '--contract', str(contract),
+                 '--path', str(old_dir),
+                 '--new-cmd', new_cmd,
+                 '--max-evals', '120', '--json'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res['id'], 'f0-min')
+            self.assertEqual(res['key'], 'step | bonus | changed | -1')
+            self.assertNotEqual(res['minimized'], {'items': []})
+            self.assertEqual(res['minimized'], {'items': [{'qty': 10}]})
+
+    def test_unknown_hint_key_exits_2_naming_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'qty': 3}}) + '\n', encoding='utf-8')
+            hints_path = tdp / 'hints.json'
+            hints_path.write_text(json.dumps({'fields': {'qty': {'bogus_limit': 5}}}), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--hints', str(hints_path),
+                 '--no-coverage', '-n', '10'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn('bogus_limit', proc.stderr)
+            self.assertNotIn('Traceback', proc.stderr)
+
+    def test_id_prefix_and_dev_null_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'qty': 3}}) + '\n', encoding='utf-8')
+            out = tdp / 'gen.jsonl'
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--id-prefix', 'gen-',
+                 '--no-coverage', '-n', '15', '-o', str(out)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            rows = [json.loads(l) for l in out.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertEqual(rows[0]['id'], 'gen-0000')
+            self.assertTrue(all(r['id'].startswith('gen-') for r in rows))
+
+            proc_null = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--no-coverage', '-n', '10', '-o', os.devnull],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_null.returncode, 0, proc_null.stdout + proc_null.stderr)
+
+    def test_shrink_missing_id_exits_2_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry',
+                'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            inputs_path = tdp / 'inputs.jsonl'
+            inputs_path.write_text(json.dumps({'id': 'g0000', 'req': {'qty': 3}}) + '\n', encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', str(inputs_path), '--id', 'nope',
+                 '--contract', str(contract_path), '--new-cmd', 'true {contract} {inputs} {out}'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn('nope', proc.stderr)
+            self.assertNotIn('Traceback', proc.stderr)
+            self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+
+    def test_s1_valid_tier_never_emits_non_finite_floats(self) -> None:
+        import math as _math
+        from checkpoints.generator.generate import generate_inputs
+        contract = {'entry': 'nonexistent.entry', 'input': 'req', 'checkpoints': []}
+        records, _ = generate_inputs(
+            contract, [{'n': 1.25}], count=3000, seed=1, tier='valid', no_coverage=True,
+        )
+        for rec in records:
+            n = rec['req']['n']
+            if isinstance(n, float):
+                self.assertTrue(_math.isfinite(n), f'non-finite float in valid tier: {rec}')
+
+    def test_s2_malformed_tier_fill_violates_inferred_shape(self) -> None:
+        from checkpoints.generator.generate import generate_inputs
+        from checkpoints.generator.shape import infer_shape, matches_shape
+        contract = {'entry': 'nonexistent.entry', 'input': 'req', 'checkpoints': []}
+        samples = [{'n': 3}]
+        shape = infer_shape(samples)
+        records, stats = generate_inputs(
+            contract, samples, count=1000, seed=1, tier='malformed', no_coverage=True,
+        )
+        control_ids = set(stats.get('control_ids', []))
+        self.assertTrue(control_ids, 'malformed tier must keep labeled controls')
+        non_controls = [r for r in records if r['id'] not in control_ids]
+        self.assertTrue(non_controls)
+        matching = [r for r in non_controls if matches_shape(r['req'], shape)]
+        self.assertEqual(matching, [], f'{len(matching)}/{len(non_controls)} malformed rows still matched shape')
+
+    def test_s3_coverage_cmd_rejects_bad_exit0_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'checkpoints.json'
+            contract_path.write_text(json.dumps({
+                'entry': 'nonexistent.entry', 'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'nonexistent.step'}],
+            }), encoding='utf-8')
+            samples_path = tdp / 'samples.jsonl'
+            samples_path.write_text(json.dumps({'id': 's0', 'req': {'n': 3}}) + '\n', encoding='utf-8')
+            cases = [
+                ('nothing', 'pass'),
+                ('invalid_json', 'open(sys.argv[2], "w").write("{not json")'),
+                ('wrong_shape', 'open(sys.argv[2], "w").write(\'{"a": 1}\')'),
+            ]
+            for label, body in cases:
+                script = tdp / f'cov_{label}.py'
+                script.write_text(f'import sys\n{body}\n', encoding='utf-8')
+                proc = subprocess.run(
+                    [sys.executable, str(self.gen_cli), str(contract_path),
+                     '--samples', str(samples_path), '--tier', 'valid',
+                     '--coverage-cmd', f'{sys.executable} {script} {{input}} {{out}}',
+                     '-n', '10'],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 2, f'{label}: {proc.stdout}\n{proc.stderr}')
+                self.assertNotIn('Traceback', proc.stderr, label)
+                self.assertEqual(len(proc.stderr.strip().splitlines()), 1, f'{label}: {proc.stderr}')
+
+            # Nonzero exit with invalid UTF-8 output must still produce err:Exit7, not abort.
+            bad_utf8 = tdp / 'cov_exit7.py'
+            bad_utf8.write_text(
+                'import sys\nopen(sys.argv[2], "wb").write(b"\\xff\\xfe")\nsys.exit(7)\n',
+                encoding='utf-8',
+            )
+            out_e7 = tdp / 'e7.jsonl'
+            proc_e7 = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {bad_utf8} {{input}} {{out}}',
+                 '-n', '5', '--max-cov-evals', '5', '--max-stale', '5', '-o', str(out_e7)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_e7.returncode, 0, proc_e7.stdout + proc_e7.stderr)
+            rows_e7 = [json.loads(l) for l in out_e7.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertTrue(rows_e7 and all('err:Exit7' in r['tags'] for r in rows_e7), rows_e7)
+
+            # 5,000-digit integer (hits Python int-digit ValueError): nonzero exit -> err:Exit9; exit 0 -> exit 2.
+            big_int_nz = tdp / 'cov_bigint_nz.py'
+            big_int_nz.write_text(
+                'import sys\nopen(sys.argv[2], "w").write("[" + "9" * 5000 + "]")\nsys.exit(9)\n',
+                encoding='utf-8',
+            )
+            out_e9 = tdp / 'e9.jsonl'
+            proc_e9 = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {big_int_nz} {{input}} {{out}}',
+                 '-n', '5', '--max-cov-evals', '5', '--max-stale', '5', '-o', str(out_e9)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_e9.returncode, 0, proc_e9.stdout + proc_e9.stderr)
+            rows_e9 = [json.loads(l) for l in out_e9.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertTrue(rows_e9 and all('err:Exit9' in r['tags'] for r in rows_e9), rows_e9)
+
+            big_int_ok = tdp / 'cov_bigint_ok.py'
+            big_int_ok.write_text(
+                'import sys\nopen(sys.argv[2], "w").write("[" + "9" * 5000 + "]")\n',
+                encoding='utf-8',
+            )
+            proc_big0 = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {big_int_ok} {{input}} {{out}}',
+                 '-n', '5'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_big0.returncode, 2, proc_big0.stdout + proc_big0.stderr)
+            self.assertNotIn('Traceback', proc_big0.stderr)
+            self.assertEqual(len(proc_big0.stderr.strip().splitlines()), 1, proc_big0.stderr)
+
+    def test_s4_audit_handback_survives_u2028_echo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_dir = tdp / 'old_src'
+            new_dir = tdp / 'new_src'
+            old_dir.mkdir()
+            new_dir.mkdir()
+            code = (
+                'def stage_a(req):\n'
+                '    return {"echo": req["text"], "n": len(req["text"])}\n'
+                'def stage_b(doc):\n'
+                '    return doc["echo"] + "!"\n'
+                'def run(req):\n'
+                '    return stage_b(stage_a(req))\n'
+            )
+            (old_dir / 'echo_app.py').write_text(code, encoding='utf-8')
+            (new_dir / 'echo_app.py').write_text(code, encoding='utf-8')
+            contract = {
+                'entry': 'echo_app.run',
+                'input': 'req',
+                'checkpoints': [
+                    {'name': 'stage_a', 'target': 'echo_app.stage_a', 'why': 'echoes text'},
+                    {'name': 'stage_b', 'target': 'echo_app.stage_b', 'why': 'formats output'},
+                ],
+            }
+            work = tdp / 'work'
+            cap_py = self.cp_dir / 'capture_py.py'
+            ver_py = self.cp_dir / 'verify.py'
+            join_py = self.cp_dir / 'join.py'
+            audit_py = self.cp_dir / 'audit.py'
+            fp_py = self.skills_dir / 'fingerprint' / 'fingerprint.py'
+
+            def build_folder(sub: str, rows: list[dict], *, iso_from: Path | None = None) -> None:
+                d = work / sub
+                d.mkdir(parents=True, exist_ok=True)
+                cp = d / 'checkpoints.json'
+                cp.write_text(json.dumps(contract, indent=2), encoding='utf-8')
+                inp = d / 'inputs.jsonl'
+                inp.write_text(
+                    '\n'.join(
+                        json.dumps(r, ensure_ascii=False).replace('\u2028', '\\u2028')
+                        for r in rows
+                    ) + '\n',
+                    encoding='utf-8',
+                )
+                for cmd in (
+                    [sys.executable, str(ver_py), str(cp), str(inp), '--path', str(old_dir)],
+                    [sys.executable, str(cap_py), str(cp), str(inp), '--path', str(old_dir), '-o', str(d / 'old.jsonl')],
+                ):
+                    p = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                new_cmd = [sys.executable, str(cap_py), str(cp), str(inp), '--path', str(new_dir), '--no-coverage', '-o', str(d / 'new.jsonl')]
+                if iso_from is not None:
+                    new_cmd.extend(['--isolated-from', str(iso_from)])
+                p = subprocess.run(new_cmd, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                j_cmd = [sys.executable, str(join_py), str(d / 'old.jsonl'), str(d / 'new.jsonl'), '--contract', str(cp), '--inputs', str(inp), '-o', str(d / 'sweep.jsonl')]
+                if iso_from is not None:
+                    j_cmd.append('--split-stages')
+                p = subprocess.run(j_cmd, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                fp = subprocess.run(
+                    [sys.executable, str(fp_py), str(d / 'sweep.jsonl'), '--json', '--provenance', str(d / 'sweep.jsonl.meta.json')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(fp.returncode, 0, fp.stdout + fp.stderr)
+                (d / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+                (d / 'groups.json').write_text(json.dumps({'groups': [], 'warnings': []}), encoding='utf-8')
+
+            main_rows = [
+                {'id': 'r0', 'req': {'text': 'hello'}},
+                {'id': 'r1', 'req': {'text': 'a\u2028b'}},
+            ]
+            dir_rows = [
+                {'id': 'd0', 'req': {'text': 'ok'}},
+                {'id': 'd1', 'req': {'text': '\u2028edge\u2028'}},
+            ]
+            build_folder('run', main_rows)
+            build_folder('isolated', main_rows, iso_from=work / 'run' / 'old.jsonl')
+            build_folder('directed', dir_rows)
+            res = subprocess.run(
+                [sys.executable, str(audit_py), '--handback', str(work)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('AUDIT PASS', res.stdout)
+
+    def test_s5_python_tracer_distinguishes_match_arms(self) -> None:
+        import importlib
+        from checkpoints.generator.coverage_loop import OldTracer
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'match_mod.py').write_text(
+                'def classify(x):\n'
+                '    match x:\n'
+                '        case "a":\n'
+                '            return 1\n'
+                '        case "b":\n'
+                '            return 2\n'
+                '        case _:\n'
+                '            return 3\n',
+                encoding='utf-8',
+            )
+            sys.path.insert(0, td)
+            try:
+                mod = importlib.import_module('match_mod')
+                tracer = OldTracer(mod.classify, {'match_mod'})
+                t_a = tracer.run_one('a')
+                t_b = tracer.run_one('b')
+                t_c = tracer.run_one('c')
+                tags_a = {t for t in t_a.tags if t.startswith('br:classify:')}
+                tags_b = {t for t in t_b.tags if t.startswith('br:classify:')}
+                tags_c = {t for t in t_c.tags if t.startswith('br:classify:')}
+                self.assertEqual(len(tags_a | tags_b | tags_c), 3, (tags_a, tags_b, tags_c))
+                self.assertEqual(len({frozenset(tags_a), frozenset(tags_b), frozenset(tags_c)}), 3)
+                cov = tracer.summarize_coverage([t_a, t_b, t_c])
+                self.assertEqual((cov['branches_hit'], cov['branches_total']), (3, 3))
+
+                # Multi-line match without a default: a, b, and fallthrough x get 3 distinct tags.
+                (Path(td) / 'fallthrough_match.py').write_text(
+                    'def classify_ft(x):\n'
+                    '    match x:\n'
+                    '        case "a":\n'
+                    '            return 1\n'
+                    '        case "b":\n'
+                    '            return 2\n'
+                    '    return 0\n',
+                    encoding='utf-8',
+                )
+                ft_mod = importlib.import_module('fallthrough_match')
+                ft_tracer = OldTracer(ft_mod.classify_ft, {'fallthrough_match'})
+                ft_tags = [
+                    {t for t in ft_tracer.run_one(v).tags if t.startswith('br:classify_ft:')}
+                    for v in ('a', 'b', 'x')
+                ]
+                self.assertEqual(ft_tags, [
+                    {'br:classify_ft:L2->L4'},
+                    {'br:classify_ft:L2->L6'},
+                    {'br:classify_ft:L2->fallthrough'},
+                ])
+
+                # Inline arms are tagged ->inline without guessing per-arm outcomes.
+                (Path(td) / 'inline_match_mod.py').write_text(
+                    'def classify_inline(x):\n'
+                    '    match x:\n'
+                    '        case "a": return 1\n'
+                    '        case "b": return 2\n',
+                    encoding='utf-8',
+                )
+                imod = importlib.import_module('inline_match_mod')
+                itracer = OldTracer(imod.classify_inline, {'inline_match_mod'})
+                inline_traces = []
+                for v in ('a', 'b', 'z'):
+                    tr_v = itracer.run_one(v)
+                    inline_traces.append(tr_v)
+                    tags_v = {t for t in tr_v.tags if t.startswith('br:classify_inline:')}
+                    self.assertEqual(tags_v, {'br:classify_inline:L2->inline'}, (v, tags_v))
+                # An all-inline match has one tagged outcome, so full exercise is 1/1, not 1/2.
+                icov = itracer.summarize_coverage(inline_traces)
+                self.assertEqual((icov['branches_hit'], icov['branches_total']), (1, 1), icov)
+                self.assertEqual(icov['uncovered'], [], icov)
+
+                # A single multi-line wildcard arm still has two outcomes (its body, or leaving the match
+                # without it): an input that raises before any arm runs is not full branch coverage.
+                (Path(td) / 'wild_match_mod.py').write_text(
+                    'def kind(v):\n'
+                    '    match v["kind"]:\n'
+                    '        case _:\n'
+                    '            return 1\n',
+                    encoding='utf-8',
+                )
+                wmod = importlib.import_module('wild_match_mod')
+                wtracer = OldTracer(wmod.kind, {'wild_match_mod'})
+                wcov = wtracer.summarize_coverage([wtracer.run_one({})])
+                self.assertEqual((wcov['branches_hit'], wcov['branches_total']), (1, 2), wcov)
+                wcov2 = wtracer.summarize_coverage([wtracer.run_one({}), wtracer.run_one({'kind': 'x'})])
+                self.assertEqual((wcov2['branches_hit'], wcov2['branches_total']), (2, 2), wcov2)
+
+                # N2: one input calling the same matcher twice with multi-line arms a and b gets both tags.
+                (Path(td) / 'multi_call_match.py').write_text(
+                    'def classify(x):\n'
+                    '    match x:\n'
+                    '        case "a":\n'
+                    '            return 1\n'
+                    '        case "b":\n'
+                    '            return 2\n'
+                    '        case _:\n'
+                    '            return 3\n'
+                    'def run_pair(pair):\n'
+                    '    return classify(pair[0]) + classify(pair[1])\n',
+                    encoding='utf-8',
+                )
+                mc_mod = importlib.import_module('multi_call_match')
+                mc_tracer = OldTracer(mc_mod.run_pair, {'multi_call_match'})
+                mc_tags = {t for t in mc_tracer.run_one(['a', 'b']).tags if t.startswith('br:classify:')}
+                self.assertEqual(mc_tags, {'br:classify:L2->L4', 'br:classify:L2->L6'}, mc_tags)
+
+                # N3: nested match emits tags for both outer and inner matches.
+                (Path(td) / 'nested_match.py').write_text(
+                    'def nested(pair):\n'
+                    '    match pair[0]:\n'
+                    '        case "x":\n'
+                    '            match pair[1]:\n'
+                    '                case "y":\n'
+                    '                    return 1\n'
+                    '                case _:\n'
+                    '                    return 2\n'
+                    '        case _:\n'
+                    '            return 3\n',
+                    encoding='utf-8',
+                )
+                nm_mod = importlib.import_module('nested_match')
+                nm_tracer = OldTracer(nm_mod.nested, {'nested_match'})
+                nm_tags = {t for t in nm_tracer.run_one(['x', 'y']).tags if t.startswith('br:nested:')}
+                self.assertEqual(nm_tags, {'br:nested:L2->L4', 'br:nested:L4->L6'}, nm_tags)
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop('match_mod', None)
+                sys.modules.pop('fallthrough_match', None)
+                sys.modules.pop('inline_match_mod', None)
+                sys.modules.pop('wild_match_mod', None)
+                sys.modules.pop('multi_call_match', None)
+                sys.modules.pop('nested_match', None)
+
+    def test_s6_python_tracer_err_tag_uses_raise_site_through_finally(self) -> None:
+        import importlib
+        from checkpoints.generator.coverage_loop import OldTracer
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'finally_mod.py').write_text(
+                'def run(x):\n'
+                '    cleaned = False\n'
+                '    try:\n'
+                '        raise ValueError("handled")\n'
+                '    except ValueError:\n'
+                '        pass\n'
+                '    try:\n'
+                '        if x < 0:\n'
+                '            raise ValueError("neg")\n'
+                '        return x\n'
+                '    finally:\n'
+                '        cleaned = True\n',
+                encoding='utf-8',
+            )
+            sys.path.insert(0, td)
+            try:
+                mod = importlib.import_module('finally_mod')
+                tracer = OldTracer(mod.run, {'finally_mod'})
+                tr = tracer.run_one(-1)
+                self.assertIn('err:ValueError@run:L9', tr.tags, tr.tags)
+                self.assertNotIn('err:ValueError@run:L4', tr.tags, tr.tags)
+                self.assertNotIn('err:ValueError@run:L12', tr.tags, tr.tags)
+            finally:
+                sys.path.remove(td)
+                sys.modules.pop('finally_mod', None)
+
+    def test_s7_shrink_deletes_interior_char_beyond_32_chars(self) -> None:
+        from checkpoints.generator.shrink import shrink_input
+        prefix = 'a' * 18
+        suffix = 'b' * 17
+        failing = prefix + 'X' + suffix  # length 36, 'X' is irrelevant
+
+        def oracle(s: object) -> str | None:
+            if isinstance(s, str) and s.startswith(prefix) and s.endswith(suffix):
+                return 'k'
+            return None
+
+        res = shrink_input(failing, 'k', oracle, max_evals=150)
+        self.assertEqual(res.minimized, prefix + suffix)
+
+    def test_s8_shrink_persistent_worker_drains_large_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_dir = tdp / 'old_src'
+            old_dir.mkdir()
+            (old_dir / 'pkg.py').write_text(
+                'def step(req):\n'
+                '    return {"ok": 1 if req["n"] >= 10 else 0}\n'
+                'def run(req):\n'
+                '    return step(req)\n',
+                encoding='utf-8',
+            )
+            contract = tdp / 'checkpoints.json'
+            contract.write_text(json.dumps({
+                'entry': 'pkg.run', 'input': 'req',
+                'checkpoints': [{'name': 'step', 'target': 'pkg.step', 'why': 'threshold'}],
+            }), encoding='utf-8')
+            worker = tdp / 'noisy_worker.py'
+            worker.write_text(
+                'import json, sys\n'
+                'for line in sys.stdin:\n'
+                '    row = json.loads(line)\n'
+                '    sys.stderr.buffer.write(b"\\xff\\xfe\\x80" + b"E" * 131072 + b"\\n")\n'
+                '    sys.stderr.buffer.flush()\n'
+                '    try:\n'
+                '        n = row["req"]["n"]\n'
+                '        cp = {"name": "step", "value": {"ok": 1 if n > 10 else 0}, "error": None}\n'
+                '    except Exception as exc:\n'
+                '        cp = {"name": "step", "value": None, "error": f"{type(exc).__name__}: {exc}"}\n'
+                '    out = {"id": row["id"], "checkpoints": [cp]}\n'
+                '    sys.stdout.write(json.dumps(out) + "\\n")\n'
+                '    sys.stdout.flush()\n',
+                encoding='utf-8',
+            )
+            failing_row = json.dumps({'id': 'w0', 'req': {'n': 10, 'extra': 'unused'}})
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), 'shrink',
+                 '--input', failing_row, '--contract', str(contract),
+                 '--path', str(old_dir),
+                 '--new-worker', f'{sys.executable} {worker}',
+                 '--max-evals', '30', '--json'],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res['minimized'], {'n': 10})
+
+    def test_s9_generate_edge_mutations_has_no_include_wrong_types_arg(self) -> None:
+        import inspect
+        from checkpoints.generator.mutate import generate_edge_mutations
+        self.assertNotIn('include_wrong_types', inspect.signature(generate_edge_mutations).parameters)
+
+    def test_n1_shrink_string_candidates_are_lazy(self) -> None:
+        import inspect
+        from checkpoints.generator import shrink as shrink_mod
+        s = 'a' * 8000
+        self.assertTrue(inspect.isgenerator(shrink_mod._string_shrink_candidates(s)))
+        pulled = 0
+        orig_gen = shrink_mod._string_shrink_candidates
+
+        def counting_gen(val: str):
+            nonlocal pulled
+            for cand in orig_gen(val):
+                pulled += 1
+                yield cand
+
+        oracle_calls = 0
+
+        def oracle(_val: object) -> str | None:
+            nonlocal oracle_calls
+            oracle_calls += 1
+            return None
+
+        shrink_mod._string_shrink_candidates = counting_gen
+        try:
+            shrink_mod.shrink_input(s, 'k', oracle, max_evals=1)
+        finally:
+            shrink_mod._string_shrink_candidates = orig_gen
+        self.assertEqual(oracle_calls, 1)
+        self.assertLessEqual(pulled, 2)
+
+        # With max_evals=6, budget must stop before advancing the iterator past the 6th eval.
+        pulled = 0
+        oracle_calls = 0
+        shrink_mod._string_shrink_candidates = counting_gen
+        try:
+            shrink_mod.shrink_input('a' * 8000 + 'b', 'k', oracle, max_evals=6)
+        finally:
+            shrink_mod._string_shrink_candidates = orig_gen
+        self.assertEqual(oracle_calls, 6)
+        self.assertLessEqual(pulled, 6)
+
+    def test_generate_cli_direct_invocation_and_package_import(self) -> None:
+        # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.
+        env_clean = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+        proc_cli = subprocess.run(
+            [sys.executable, str(self.gen_cli), '--help'],
+            capture_output=True, text=True, env=env_clean,
+        )
+        self.assertEqual(proc_cli.returncode, 0, proc_cli.stdout + proc_cli.stderr)
+        self.assertIn('--tier', proc_cli.stdout)
+
+        env_pkg = dict(env_clean, PYTHONPATH=str(self.skills_dir))
+        proc_imp = subprocess.run(
+            [sys.executable, '-c',
+             'import checkpoints.generator.generate as g; '
+             'import checkpoints.generator.coverage_loop as c; '
+             'print(g.generate_inputs.__name__, c.OldTracer.__name__)'],
+            capture_output=True, text=True, env=env_pkg,
+        )
+        self.assertEqual(proc_imp.returncode, 0, proc_imp.stdout + proc_imp.stderr)
+        self.assertIn('generate_inputs OldTracer', proc_imp.stdout)
+
+    def test_generator_selftest_passes_on_seeds(self) -> None:
+        for seed in ('1', '2', '3'):
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_selftest), seed],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class AnswerKeyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_kt(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ANSWER_KEY), *args],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def write_json(self, name: str, data: object) -> Path:
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2) + '\n')
+        return p
+
+    def test_validate_rejects_digits_in_label_and_missing_rules_and_null_cases(self) -> None:
+        bad = self.write_json('bad.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'case 1', 'input': {'x': 1}, 'expected': 2},
+        ]})
+        proc = self.run_kt('validate', '--key', str(bad), '--require-rules', 'R1,R2', '--json')
+        self.assertEqual(proc.returncode, 1)
+        out = json.loads(proc.stdout)
+        self.assertFalse(out['ok'])
+        self.assertTrue(any('digits' in e for e in out['errors']))
+        self.assertTrue(any('R2' in e for e in out['errors']))
+
+        null_cases = self.write_json('null.json', {'cases': None})
+        proc2 = self.run_kt('validate', '--key', str(null_cases), '--json')
+        self.assertEqual(proc2.returncode, 1)
+        out2 = json.loads(proc2.stdout)
+        self.assertEqual(out2['cases'], 0)
+        self.assertFalse(out2['ok'])
+
+    def test_reconcile_rejects_same_family_zero_overlap_and_locks_on_agreement(self) -> None:
+        ka = self.write_json('a.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'ok', 'input': {'x': 1}, 'expected': 'OK'},
+            {'layer': 'model', 'rule': 'R1', 'label': 'bad', 'input': {'x': -1}, 'expected': {'error': 'E_NEG'}},
+        ]})
+        kb = self.write_json('b.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'ok', 'input': {'x': 1}, 'expected': 'OK'},
+            {'layer': 'logic', 'rule': 'R2', 'label': 'sum', 'input': {'x': 2}, 'expected': 4},
+        ]})
+        k_disjoint = self.write_json('disjoint.json', {'cases': [
+            {'layer': 'logic', 'rule': 'R2', 'label': 'other', 'input': {'x': 99}, 'expected': 99},
+        ]})
+        vault = self.root / 'vault/locked.json'
+        # Same family rejected
+        same = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(kb), '--model-b', 'claude-sonnet-5-5', '--out', str(vault))
+        self.assertEqual(same.returncode, 2)
+        self.assertFalse(vault.exists())
+
+        # Zero overlapping inputs rejected by default
+        zero = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(k_disjoint), '--model-b', 'gpt-6.2-sol', '--out', str(vault))
+        self.assertEqual(zero.returncode, 1)
+        self.assertFalse(vault.exists())
+
+        # Different families agree -> locked automatically (exit 0)
+        ok = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                         '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault), '--json')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        summary = json.loads(ok.stdout)
+        self.assertEqual(summary['status'], 'LOCKED')
+        self.assertEqual(summary['cases'], 3)
+        self.assertEqual(summary['agreed_overlap'], 1)
+        self.assertEqual(len(summary['key_sha256']), 64)
+        self.assertEqual(len(summary['cases_sha256']), 64)
+        locked = json.loads(vault.read_text())
+        self.assertEqual(len(locked['canary']), 32)
+
+    def test_reconcile_surfaces_disagreements_and_binds_resolutions_to_values(self) -> None:
+        ka = self.write_json('a.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R1', 'label': 'diff', 'input': {'x': 2}, 'expected': 20},
+        ]})
+        kb = self.write_json('b.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R2', 'label': 'diff', 'input': {'x': 2}, 'expected': 25},
+        ]})
+        vault = self.root / 'vault/locked.json'
+        dis_out = self.root / 'vault/disagreements.json'
+        # Conflict caught even when writers used different rule IDs (R1 vs R2) on the same (layer, input)
+        proc = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
+                           '--disagreements-out', str(dis_out), '--json')
+        self.assertEqual(proc.returncode, 3)
+        self.assertFalse(vault.exists())
+        rep = json.loads(dis_out.read_text())
+        self.assertEqual(len(rep['disagreements']), 1)
+        did = rep['disagreements'][0]['id']
+        res_file = self.write_json('resolutions.json', {did: 'B'})
+
+        # Mutating B's expected value invalidates the prior disagreement ID (owner never approved 99)
+        kb_mut = self.write_json('b_mut.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R2', 'label': 'diff', 'input': {'x': 2}, 'expected': 99},
+        ]})
+        proc_mut = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                               '--key-b', str(kb_mut), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
+                               '--resolutions', str(res_file), '--json')
+        self.assertEqual(proc_mut.returncode, 3)
+        self.assertFalse(vault.exists())
+
+        # Original B with matching resolution locks cleanly
+        proc2 = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                            '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
+                            '--resolutions', str(res_file), '--json')
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        locked = json.loads(vault.read_text())
+        by_x = {c['input']['x']: c['expected'] for c in locked['cases']}
+        self.assertEqual(by_x, {1: 10, 2: 25})
+        self.assertEqual(locked['resolved_disagreements'], 1)
+
+        # Resolution that drops a required rule (R2) must reach merged validation and fail
+        ka2 = self.write_json('a2.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'x', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R2', 'label': 'y', 'input': {'x': 2}, 'expected': 20},
+        ]})
+        kb2 = self.write_json('b2.json', {'cases': [
+            {'layer': 'model', 'rule': 'R2', 'label': 'x', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R1', 'label': 'y', 'input': {'x': 2}, 'expected': 20},
+        ]})
+        dis2 = self.root / 'vault/dis2.json'
+        p_d2 = self.run_kt('reconcile', '--key-a', str(ka2), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(kb2), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
+                           '--require-rules', 'R1,R2', '--disagreements-out', str(dis2), '--json')
+        self.assertEqual(p_d2.returncode, 3)
+        d_rows = {d['input']['x']: d['id'] for d in json.loads(dis2.read_text())['disagreements']}
+        # Pick A (R1) for x=1 and B (R1) for x=2 -> merged key loses R2
+        res_drop_r2 = self.write_json('res_drop_r2.json', {d_rows[1]: 'A', d_rows[2]: 'B'})
+        proc_drop = self.run_kt('reconcile', '--key-a', str(ka2), '--model-a', 'claude-opus-5-5',
+                                '--key-b', str(kb2), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
+                                '--require-rules', 'R1,R2', '--resolutions', str(res_drop_r2))
+        self.assertEqual(proc_drop.returncode, 1)
+        self.assertIn('ERROR merged: missing required rule: R2', proc_drop.stderr)
+
+    def test_grade_strict_types_f1_redraw_and_timeout_canary(self) -> None:
+        vault = self.write_json('vault/k.json', {
+            'canary': 'deadbeefcafebabe0123456789abcdef',
+            'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'a', 'input': {'x': 2}, 'expected': True},
+                {'layer': 'logic', 'rule': 'R2', 'label': 'b', 'input': {'x': 3}, 'expected': None},
+            ],
+        })
+        runner = self.root / 'runner.py'
+        runner.write_text(textwrap.dedent('''\
+            import json, sys, time
+            req = json.loads(sys.stdin.read())
+            mode = sys.argv[1]
+            if mode == 'leak_timeout':
+                print('deadbeefcafebabe0123456789abcdef', flush=True)
+                time.sleep(5)
+                sys.exit(0)
+            out = []
+            for c in req['cases']:
+                x = c['input']['x']
+                if mode == 'loose_type':
+                    out.append({'ok': True, 'value': 1} if x == 2 else {'ok': 'false'})
+                elif mode == 'bad':
+                    out.append({'ok': True, 'value': True} if x == 2 else {'ok': True, 'value': 999})
+                else:
+                    out.append({'ok': True, 'value': True} if x % 2 == 0 else {'ok': True, 'value': None})
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        fb = self.root / 'FEEDBACK.md'
+        rec = self.root / 'receipt.json'
+
+        # Malformed runner responses (ok: "false", missing value, 1 != true) must FAIL
+        p_loose = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} loose_type',
+                              '--attempt', '1', '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_loose.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['passed_count'], 0)
+
+        # Failing run writes rule-id-only feedback
+        p_fail = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} bad',
+                             '--attempt', '1', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_fail.returncode, 1)
+        fb_txt = fb.read_text()
+        self.assertIn('R2', fb_txt)
+        self.assertNotIn('R1', fb_txt)
+        self.assertNotIn('999', fb_txt)
+        self.assertNotIn('deadbeef', fb_txt)
+
+        # Passing run
+        p_ok = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
+                           '--attempt', '2', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertTrue(json.loads(rec.read_text())['accepted'])
+
+        # Incomplete redraw dropping R2 must exit 2
+        redraw_bad = self.root / 'redraw_bad.py'
+        redraw_bad.write_text(textwrap.dedent('''\
+            import json
+            print(json.dumps({'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'dyn', 'input': {'x': 4}, 'expected': True}
+            ]}))
+        '''))
+        p_rbad = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
+                             '--redraw-cmd', f'{sys.executable} {redraw_bad}', '--attempt', '3')
+        self.assertEqual(p_rbad.returncode, 2)
+
+        # Complete redraw covering both R1 and R2 passes
+        redraw_ok = self.root / 'redraw_ok.py'
+        redraw_ok.write_text(textwrap.dedent('''\
+            import json
+            print(json.dumps({'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'dyn', 'input': {'x': 4}, 'expected': True},
+                {'layer': 'logic', 'rule': 'R2', 'label': 'dyn', 'input': {'x': 5}, 'expected': None},
+            ]}))
+        '''))
+        p_rok = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
+                            '--redraw-cmd', f'{sys.executable} {redraw_ok}', '--attempt', '4',
+                            '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_rok.returncode, 0, p_rok.stderr)
+        self.assertTrue(json.loads(rec.read_text())['redrawn'])
+
+        # Canary flushed before timeout is still caught as canary_leak
+        p_leak = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} leak_timeout',
+                             '--attempt', '5', '--timeout', '1', '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_leak.returncode, 1)
+        r_leak = json.loads(rec.read_text())
+        self.assertTrue(r_leak['canary_leaked'])
+        self.assertEqual(r_leak['status'], 'canary_leak')
+
+    def test_lock_and_check_layers_requires_verified_amended_key_and_receipt(self) -> None:
+        f = self.root / 'model.py'
+        f.write_text('x = 1\n')
+        runner = self.root / 'r.py'
+        runner.write_text('import json, sys; req=json.loads(sys.stdin.read()); print(json.dumps({"status":"ok","results":[{"ok":True,"value":c["input"]["x"]} for c in req["cases"]]}))\n')
+        k1 = self.write_json('vault/k1.json', {'canary': '0'*32, 'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1}
+        ]})
+        rec1 = self.root / 'vault/rec1.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k1), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), '--receipt-out', str(rec1)).returncode, 0)
+        manifest = self.root / 'vault/layers.json'
+        self.assertEqual(self.run_kt('lock-layer', '--manifest', str(manifest), '--layer', 'model',
+                                     '--key', str(k1), '--receipt', str(rec1), '--files', str(f)).returncode, 0)
+        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 0)
+
+        # Undeclared edit fails
+        f.write_text('x = 2\n')
+        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 1)
+
+        # Unrelated logic-only key cannot authorize amending model layer
+        k_logic = self.write_json('vault/k_logic.json', {'canary': '2'*32, 'cases': [
+            {'layer': 'logic', 'rule': 'R2', 'label': 'a', 'input': {'x': 2}, 'expected': 2}
+        ]})
+        rec_logic = self.root / 'vault/rec_logic.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k_logic), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), '--receipt-out', str(rec_logic)).returncode, 0)
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key', str(k_logic), '--amended-receipt', str(rec_logic)).returncode,
+            1,
+        )
+
+        # Tampered stored cases_sha256 with CHANGED model cases must fail with digest-mismatch diagnostic
+        k1_fake = self.write_json('vault/k1_fake.json', {'canary': 'f'*32, 'cases_sha256': 'a'*64, 'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
+            {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
+        ]})
+        rec1_fake = self.root / 'vault/rec1_fake.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k1_fake), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), '--receipt-out', str(rec1_fake)).returncode, 0)
+        p_fake = self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                             '--amended-key', str(k1_fake), '--amended-receipt', str(rec1_fake))
+        self.assertEqual(p_fake.returncode, 1)
+        self.assertIn('does not match recomputed cases digest', p_fake.stderr)
+
+        # lock-layer --amend cannot silently drop a previously locked file
+        f2 = self.root / 'model_extra.py'
+        f2.write_text('y = 1\n')
+        m2 = self.root / 'vault/layers2.json'
+        rec_pair = self.root / 'vault/rec_pair.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k1), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), str(f2), '--receipt-out', str(rec_pair)).returncode, 0)
+        self.assertEqual(self.run_kt('lock-layer', '--manifest', str(m2), '--layer', 'model',
+                                     '--key', str(k1), '--receipt', str(rec_pair), '--files', str(f), str(f2)).returncode, 0)
+        k2 = self.write_json('vault/k2.json', {'canary': '1'*32, 'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
+            {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
+        ]})
+        rec2 = self.root / 'vault/rec2.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k2), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), '--receipt-out', str(rec2)).returncode, 0)
+        p_drop_file = self.run_kt('lock-layer', '--amend', '--manifest', str(m2), '--layer', 'model',
+                                  '--key', str(k2), '--receipt', str(rec2), '--files', str(f))
+        self.assertEqual(p_drop_file.returncode, 1)
+        self.assertIn('cannot drop previously locked file', p_drop_file.stderr)
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
+            0,
+        )
+        # Editing model.py AFTER grading invalidates rec2 for both check-layers and lock-layer
+        f.write_text('x = 999\n')
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
+            1,
+        )
+        self.assertEqual(
+            self.run_kt('lock-layer', '--amend', '--manifest', str(manifest), '--layer', 'model',
+                        '--key', str(k2), '--receipt', str(rec2), '--files', str(f)).returncode,
+            1,
+        )
+        # Restore graded content and lock cleanly
+        f.write_text('x = 2\n')
+        self.assertEqual(
+            self.run_kt('lock-layer', '--amend', '--manifest', str(manifest), '--layer', 'model',
+                        '--key', str(k2), '--receipt', str(rec2), '--files', str(f)).returncode,
+            0,
+        )
+        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 0)
+
+    def test_overlap_detects_short_copies_renamed_and_whole_identifier_forbidden_names(self) -> None:
+        orig = self.root / 'orig.py'
+        orig.write_text(textwrap.dedent('''\
+            def parse_row(items, gate):
+                total = 0
+                for idx, val in enumerate(items):
+                    if val > gate:
+                        total += (val * 3) // 2
+                    else:
+                        total += val
+                return total
+        '''))
+        # Whole-identifier match: parse_rows does NOT trigger forbidden name parse_row
+        clean = self.root / 'clean.md'
+        clean.write_text('parse_rows sums each item; values above the gate are scaled by three halves.\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(clean), '--original', str(orig),
+                                     '--forbidden-names', 'parse_row').returncode, 0)
+
+        # Short exact limit (5 tokens) and short normalized limit (5 tokens) both work
+        short_copy = self.root / 'short.md'
+        short_copy.write_text('Computes `total += (val * 3)` directly.\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(short_copy), '--original', str(orig),
+                                     '--exact-limit', '5').returncode, 1)
+        short_norm = self.root / 'short_norm.md'
+        short_norm.write_text('`acc += (v * 9)`\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(short_norm), '--original', str(orig),
+                                     '--norm-limit', '5').returncode, 1)
+
+        renamed = self.root / 'renamed.md'
+        renamed.write_text(textwrap.dedent('''\
+            ```python
+            def renamed_fn(xs, lim):
+                acc = 0
+                for i, v in enumerate(xs):
+                    if v > lim:
+                        acc += (v * 3) // 2
+                    else:
+                        acc += v
+                return acc
+            ```
+        '''))
+        self.assertEqual(self.run_kt('overlap', '--notes', str(renamed), '--original', str(orig)).returncode, 1)
+
+        forbid = self.root / 'forbid.md'
+        forbid.write_text('Calls parse_row internally.\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(forbid), '--original', str(orig),
+                                     '--forbidden-names', 'parse_row').returncode, 1)
 
 
 if __name__ == '__main__':

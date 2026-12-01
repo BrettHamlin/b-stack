@@ -21,7 +21,7 @@ When porting or migrating a system against an old answer key, record what each p
 
 Work in a single work folder with three run subfolders: `run/` (normal sweep), `isolated/` (isolated-stage sweep), and `directed/` (directed input-handling probes). Each holds `checkpoints.json`, `inputs.jsonl`, `old.jsonl`, `new.jsonl`, `sweep.jsonl`, `fingerprint.json`, and `groups.json` (plus `.verified.json` and `.meta.json` sidecars). Create the three subfolders first (the tools do not), and run every command below from the work folder.
 
-1. **Generate inputs & ensure recorders**: write the input generator and produce `run/inputs.jsonl` (see [fingerprint](../fingerprint/SKILL.md)). If either side's language has no built-in recorder (built-in: Python, TypeScript, Swift, Kotlin), implement one to [FORMAT.md](FORMAT.md) and pass `conformance/check_conformance.py --cmd` before capturing (a Rust new side needs this).
+1. **Generate inputs & ensure recorders**: produce `run/inputs.jsonl`: for structured JSON inputs, use the shared generator (`generator/generate.py --tier valid`, see Shared input generator below) once `run/checkpoints.json` names the input field; otherwise write a custom generator (see [fingerprint](../fingerprint/SKILL.md)). If either side's language has no built-in recorder (built-in: Python, TypeScript, Swift, Kotlin), implement one to [FORMAT.md](FORMAT.md) and pass `conformance/check_conformance.py --cmd` before capturing (a Rust new side needs this).
 2. **List stages**: on a Python old side, run `propose.py` on a small sample to measure callees, call counts, determinism, and line coverage. On any other old-side language, read the old pipeline and list its stage boundaries directly in `run/checkpoints.json`.
 3. **Confirm with `why`**: write a one-line `why` for each checkpoint explaining what stage it represents, choose `ignore` (and `capture`/`view` where needed), and trim `run/checkpoints.json`.
 4. **Verify (`verify.py`)**: run on the same `run/inputs.jsonl` you will capture. Use `--cmd` for any recorder-based old side, or `--path` for Python monkeypatching. Writes `run/checkpoints.json.verified.json`.
@@ -421,6 +421,42 @@ Join `isolated/` with `join.py --split-stages` so each stage present on both sid
 ### Directed input-handling probes (`directed/`)
 
 Read the old code's input-handling rules (type conversions, missing keys, string normalization, numeric limits, error messages) and build a distinct `directed/inputs.jsonl` probing triggers, controls on each side, and representation limits (integers past `2^53`, characters above `U+FFFF`, empty and very long strings). Note: a TypeScript harness's `JSON.parse` rounds JSON integers past `2^53` to the nearest IEEE-754 double, so keep that in mind when probing big integers. Copy `run/checkpoints.json` into `directed/` and run the same chain (`verify.py`, capture, `join.py`, `fingerprint.py`, `groups.json`). `verify.py` on `directed/inputs.jsonl` requires every checkpoint in `checkpoints.json` to be reached (otherwise it reports `INVISIBLE`), so include controls that pass through every stage. Probe the output side the same way: for each formatter (money, dates, padding), cases with controls at its boundaries, such as rounding ties at the largest values the input can carry, the point where the new language switches number notation, and negative or zero values. Put a control just inside each boundary, and choose probe values that reach the formatter unchanged; when an earlier stage already differs on them, the formatter is masked, so say so and feed it known-good values through the isolated sweep. Keep a short rule-to-case list with each probe's and control's id, and say which rules you skipped. Real differences found this way are bugs like any other; note in the hand-back which bugs came from directed cases.
+
+### Shared input generator (`generator/generate.py`)
+
+When inputs are structured JSON records and you have a small sample file (5 to 20 valid rows in the same JSONL format as `inputs.jsonl`, i.e. `id` plus the contract's `input` field; the `propose.py` sample works, and rows without that field are skipped), use the shared generator instead of writing a sweep generator from scratch:
+
+```sh
+# Main sweep (type-preserving boundaries within the inferred shape):
+python3 <this skill's folder>/generator/generate.py run/checkpoints.json \
+  --samples samples.jsonl --tier valid --path src -n 3000 -o run/inputs.jsonl
+
+# Directed malformed sweep (write to directed/generated.jsonl, then combine with hand-built probes):
+python3 <this skill's folder>/generator/generate.py directed/checkpoints.json \
+  --samples samples.jsonl --tier malformed --id-prefix gen- --path src -n 1000 -o directed/generated.jsonl
+cat directed/probes.jsonl directed/generated.jsonl > directed/inputs.jsonl
+```
+
+- **Two tiers (`--tier valid|malformed|all`):** `--tier valid` (default) keeps inputs type-preserving (boundary integers/floats, signed even/odd rounding ties, Unicode whitespace, non-BMP characters) so `run/` stays clean of malformed noise. `--tier malformed` probes missing/extra keys, wrong types, `NaN`/`Infinity`, and non-dict roots; `--tier all` emits both tiers combined. Keep IDs unique when combining `directed/generated.jsonl` with hand-built probes (default generator IDs are `g0000`..., or set `--id-prefix`, and prefix hand-built probes with e.g. `d-`). Only hand-built rule probes count toward the rule-to-case list.
+- **Bare `NaN` / `Infinity` in malformed rows:** `--tier malformed` intentionally emits bare `NaN` and `Infinity` JSON literals (Python's `json.dumps` output) to catch CLI/parser crashes. A TypeScript harness must either read those rows with a tolerant parser (or replace the bare tokens before feeding the same value to the new code) or record the parse failure as an error checkpoint; a row the reader cannot parse is never a pass.
+- **Optional `hints.json` (`--hints`):** hints steer valid generation and inferred shape; they do **not** filter edge mutations (for example, `{"qty": {"min": 1, "max": 20}}` still yields `-1`, `0`, and `10**25` in `--tier valid`). Paths use dot-separated keys with `[]` for array elements (for example `items[].qty`). Accepted keys are `enum`, `extra_values`, `min`, `max`, `int_only`, `required`, `nullable`, `non_empty`, `min_len`, and `max_len`; unknown keys fail with exit `2`. Example:
+  ```json
+  {
+    "fields": {
+      "region": {"enum": ["CA", "NY", "TX", "OR", "WA"]},
+      "items[].qty": {"min": 1, "max": 100, "int_only": true},
+      "items": {"non_empty": true}
+    }
+  }
+  ```
+- **Coverage adapter & automatic tags:** Python's `sys.settrace` is built in and attaches `br:<fn>:L<src>->L<dst>` and `err:<Exc>@<fn>:L<ln>` tags automatically. For any old side, you can pass `--coverage-cmd '<cmd> {input} {out}'`: `{input}` is a file holding the raw input value (not wrapped in `{id, ...}`), `{out}` must receive a JSON list of branch ID strings (which become tags verbatim), and a nonzero exit adds `err:ExitN`. Without an importable Python entry or `--coverage-cmd` (or with `--no-coverage`), the generator falls back to shape + edges with no growth, prints a stderr notice that rows are untagged, and records `"coverage_mode": "none"` in `<out>.meta.json` (skipped when `-o` is not a regular file, such as `/dev/null`).
+- **Shrinking (`generate.py shrink`):** perform a bounded reduction (`--max-evals`) of any failing row to a smaller reproducer keeping the exact same `join.py` + `fingerprint.py` key. `--new-cmd` (and optional `--old-cmd`) receives `{contract}`, `{inputs}`, and `{out}` in argv and must write capture JSONL to `{out}` for the single row in `{inputs}`. For faster shrinking, `--new-worker` / `--old-worker` runs a persistent subprocess that reads one input JSONL row per line on stdin and writes one capture JSONL record per line on stdout. `shrink` prints the minimal row under a new id `<id>-min`, ready to paste into the fix hand-off or append to `directed/inputs.jsonl`:
+  ```sh
+  python3 <this skill's folder>/generator/generate.py shrink \
+    --input run/inputs.jsonl --id g0042 --contract run/checkpoints.json \
+    --path src --new-cmd 'bun run capture_new.ts {contract} {inputs} {out}'
+  ```
+- **Limits:** write a custom generator when inputs are grammar-shaped (SQL, regex, DSLs, ASTs), stateful multi-step protocols, or require cross-field invariants (checksums, date ordering, referential integrity). For Python `match` statements, per-arm tags need each `case` body on its own line; a match with any one-line case body is tagged `->inline` whenever no multi-line body runs, including when no case matches.
 
 ## 5. Join (`join.py`) and audit (`audit.py`)
 
