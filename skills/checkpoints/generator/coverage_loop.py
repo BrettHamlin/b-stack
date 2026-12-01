@@ -100,18 +100,21 @@ def _analyze_module_ast(
                     isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.guard is None
                     for c in stmt.cases
                 )
-                cond_outcomes[stmt.lineno] = max(2, len(stmt.cases) + (0 if has_wildcard else 1))
-                arms = []
+                multiline_bodies: set[int] = set()
+                has_inline = False
                 for case in stmt.cases:
                     if not case.body:
                         continue
                     pat_ln = getattr(case.pattern, 'lineno', case.body[0].lineno)
                     body_ln = case.body[0].lineno
-                    body_col = getattr(case.body[0], 'col_offset', 0)
-                    is_terminal = isinstance(case.body[-1], (ast.Return, ast.Raise))
-                    arms.append((pat_ln, body_ln, body_col, pat_ln == body_ln, is_terminal))
+                    if pat_ln == body_ln:
+                        has_inline = True
+                    else:
+                        multiline_bodies.add(body_ln)
+                outcomes = len(multiline_bodies) + (1 if has_inline else (0 if has_wildcard else 1))
+                cond_outcomes[stmt.lineno] = max(2, outcomes)
                 end_ln = getattr(stmt, 'end_lineno', stmt.lineno) or stmt.lineno
-                match_cases[stmt.lineno] = (end_ln, arms)
+                match_cases[stmt.lineno] = (end_ln, multiline_bodies, has_inline)
                 for case in stmt.cases:
                     walk_body(case.body, fn_name)
             elif isinstance(stmt, ast.Try):
@@ -212,6 +215,8 @@ class OldTracer:
             dst_s = 'ret'
         elif dst == -2:
             dst_s = 'fallthrough'
+        elif dst == -3:
+            dst_s = 'inline'
         else:
             dst_s = f'L{dst}'
         return f'br:{fn}:L{src}->{dst_s}'
@@ -224,7 +229,6 @@ class OldTracer:
         hit_arcs: set[tuple[str, int, int]] = set()
         match_outcomes: set[tuple[str, int, int]] = set()
         last_loc: list[tuple[str, int] | None] = [None]
-        pos_cache: dict[Any, list[Any]] = {}
 
         def trace_call(frame: Any, event: str, _arg: Any) -> Any:
             if event != 'call':
@@ -239,40 +243,16 @@ class OldTracer:
                 file_cache[raw_file] = fkey
             prev: list[int | None] = [None]
             file_matches = self._match_cases.get(fkey, {})
-            # Track each match execution in this frame so multiple calls/iterations union all taken arms.
-            # Multi-line arms are detected by entering their body line; inline arms (pattern and body on
-            # the same line) are detected via CPython 3.11+ co_positions() column >= body_col on opcode
-            # or return events, distinguishing a taken last inline arm from implicit fallthrough return.
-            has_inline = any(
-                is_inline for _, arms in file_matches.values() for _, _, _, is_inline, _ in arms
-            )
-            code_pos: list[Any] | None = None
-            if has_inline and hasattr(frame.f_code, 'co_positions'):
-                frame.f_trace_opcodes = True
-                code_pos = pos_cache.get(frame.f_code)
-                if code_pos is None:
-                    code_pos = list(frame.f_code.co_positions())
-                    pos_cache[frame.f_code] = code_pos
-            active_match: list[list[Any] | None] = [None]
+            # Per-frame stack of active match statements so nested matches keep outer outcomes:
+            # - multi-line arm (body on its own line): tagged by the body line reached
+            # - match with any inline arm and no multi-line body reached: tagged ->inline
+            # - all-multiline match with no arm reached: tagged ->fallthrough
+            match_stack: list[list[Any]] = []
 
-            def _check_inline_pos(f: Any, am: list[Any]) -> None:
-                if code_pos is None or am[3] is not None:
-                    return
-                idx = f.f_lasti // 2
-                if 0 <= idx < len(code_pos):
-                    pos_ln, _eln, col, _ecol = code_pos[idx]
-                    if col is None:
-                        return
-                    for _pat_ln, body_ln, body_col, is_inline, _is_term in am[2]:
-                        if is_inline and pos_ln == body_ln and col >= body_col:
-                            am[3] = body_ln
-                            return
-
-            def _finish_match() -> None:
-                am = active_match[0]
-                if am is not None:
-                    match_outcomes.add((fkey, am[0], am[3] if am[3] is not None else -2))
-                    active_match[0] = None
+            def _pop_match() -> None:
+                mln, _end, _bodies, has_inline, taken = match_stack.pop()
+                dst = taken if taken is not None else (-3 if has_inline else -2)
+                match_outcomes.add((fkey, mln, dst))
 
             def trace_local(f: Any, ev: str, _arg_ev: Any) -> Any:
                 if ev == 'line':
@@ -281,28 +261,18 @@ class OldTracer:
                     last_loc[0] = (fkey, ln)
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], ln))
-                    am = active_match[0]
-                    if am is not None:
-                        if ln == am[0] or ln < am[0] or ln > am[1]:
-                            _finish_match()
-                        elif am[3] is None:
-                            for _pat_ln, body_ln, _bcol, is_inline, _is_term in am[2]:
-                                if not is_inline and ln == body_ln:
-                                    am[3] = body_ln
-                                    break
+                    while match_stack and (ln == match_stack[-1][0] or ln < match_stack[-1][0] or ln > match_stack[-1][1]):
+                        _pop_match()
+                    for entry in match_stack:
+                        if entry[4] is None and ln in entry[2]:
+                            entry[4] = ln
                     if ln in file_matches:
-                        end_ln, arms = file_matches[ln]
-                        active_match[0] = [ln, end_ln, arms, None]
+                        end_ln, bodies, has_inline = file_matches[ln]
+                        match_stack.append([ln, end_ln, bodies, has_inline, None])
                     prev[0] = ln
-                elif ev == 'opcode':
-                    am = active_match[0]
-                    if am is not None:
-                        _check_inline_pos(f, am)
                 elif ev == 'return':
-                    am = active_match[0]
-                    if am is not None:
-                        _check_inline_pos(f, am)
-                        _finish_match()
+                    while match_stack:
+                        _pop_match()
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], -1))
                 return trace_local

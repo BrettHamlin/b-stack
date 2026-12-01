@@ -5798,27 +5798,44 @@ class TestCheckpointGenerator(unittest.TestCase):
                 cov = tracer.summarize_coverage([t_a, t_b, t_c])
                 self.assertEqual((cov['branches_hit'], cov['branches_total']), (3, 3))
 
-                # Inline 3-arm match without a default: a, b, c and fallthrough x get 4 distinct tags.
+                # Multi-line match without a default: a, b, and fallthrough x get 3 distinct tags.
+                (Path(td) / 'fallthrough_match.py').write_text(
+                    'def classify_ft(x):\n'
+                    '    match x:\n'
+                    '        case "a":\n'
+                    '            return 1\n'
+                    '        case "b":\n'
+                    '            return 2\n'
+                    '    return 0\n',
+                    encoding='utf-8',
+                )
+                ft_mod = importlib.import_module('fallthrough_match')
+                ft_tracer = OldTracer(ft_mod.classify_ft, {'fallthrough_match'})
+                ft_tags = [
+                    {t for t in ft_tracer.run_one(v).tags if t.startswith('br:classify_ft:')}
+                    for v in ('a', 'b', 'x')
+                ]
+                self.assertEqual(ft_tags, [
+                    {'br:classify_ft:L2->L4'},
+                    {'br:classify_ft:L2->L6'},
+                    {'br:classify_ft:L2->fallthrough'},
+                ])
+
+                # Inline arms are tagged ->inline without guessing per-arm outcomes.
                 (Path(td) / 'inline_match_mod.py').write_text(
                     'def classify_inline(x):\n'
                     '    match x:\n'
                     '        case "a": return 1\n'
-                    '        case "b": return 2\n'
-                    '        case "c": return 3\n'
-                    '    return 0\n',
+                    '        case "b": return 2\n',
                     encoding='utf-8',
                 )
                 imod = importlib.import_module('inline_match_mod')
                 itracer = OldTracer(imod.classify_inline, {'inline_match_mod'})
-                itags = [
-                    frozenset(t for t in itracer.run_one(v).tags if t.startswith('br:classify_inline:'))
-                    for v in ('a', 'b', 'c', 'x')
-                ]
-                self.assertTrue(all(len(s) == 1 for s in itags), itags)
-                self.assertEqual(len(set(itags)), 4, itags)
-                self.assertTrue(any('->fallthrough' in t for t in itags[3]), itags[3])
+                for v in ('a', 'b', 'z'):
+                    tags_v = {t for t in itracer.run_one(v).tags if t.startswith('br:classify_inline:')}
+                    self.assertEqual(tags_v, {'br:classify_inline:L2->inline'}, (v, tags_v))
 
-                # N2: one input calling the same matcher twice with arms a and b must get both tags.
+                # N2: one input calling the same matcher twice with multi-line arms a and b gets both tags.
                 (Path(td) / 'multi_call_match.py').write_text(
                     'def classify(x):\n'
                     '    match x:\n'
@@ -5835,30 +5852,33 @@ class TestCheckpointGenerator(unittest.TestCase):
                 mc_mod = importlib.import_module('multi_call_match')
                 mc_tracer = OldTracer(mc_mod.run_pair, {'multi_call_match'})
                 mc_tags = {t for t in mc_tracer.run_one(['a', 'b']).tags if t.startswith('br:classify:')}
-                self.assertEqual(len(mc_tags), 2, mc_tags)
+                self.assertEqual(mc_tags, {'br:classify:L2->L4', 'br:classify:L2->L6'}, mc_tags)
 
-                # S5: function-ending inline match with no default distinguishes last arm 'b' from fallthrough 'z'.
-                (Path(td) / 'end_inline_match.py').write_text(
-                    'def end_inline(x):\n'
-                    '    match x:\n'
-                    '        case "a": return 1\n'
-                    '        case "b": return 2\n',
+                # N3: nested match emits tags for both outer and inner matches.
+                (Path(td) / 'nested_match.py').write_text(
+                    'def nested(pair):\n'
+                    '    match pair[0]:\n'
+                    '        case "x":\n'
+                    '            match pair[1]:\n'
+                    '                case "y":\n'
+                    '                    return 1\n'
+                    '                case _:\n'
+                    '                    return 2\n'
+                    '        case _:\n'
+                    '            return 3\n',
                     encoding='utf-8',
                 )
-                ei_mod = importlib.import_module('end_inline_match')
-                ei_tracer = OldTracer(ei_mod.end_inline, {'end_inline_match'})
-                tags_b = {t for t in ei_tracer.run_one('b').tags if t.startswith('br:end_inline:')}
-                tags_z = {t for t in ei_tracer.run_one('z').tags if t.startswith('br:end_inline:')}
-                self.assertEqual(len(tags_b), 1, tags_b)
-                self.assertEqual(len(tags_z), 1, tags_z)
-                self.assertNotEqual(tags_b, tags_z, (tags_b, tags_z))
-                self.assertTrue(any('->fallthrough' in t for t in tags_z), tags_z)
+                nm_mod = importlib.import_module('nested_match')
+                nm_tracer = OldTracer(nm_mod.nested, {'nested_match'})
+                nm_tags = {t for t in nm_tracer.run_one(['x', 'y']).tags if t.startswith('br:nested:')}
+                self.assertEqual(nm_tags, {'br:nested:L2->L4', 'br:nested:L4->L6'}, nm_tags)
             finally:
                 sys.path.remove(td)
                 sys.modules.pop('match_mod', None)
+                sys.modules.pop('fallthrough_match', None)
                 sys.modules.pop('inline_match_mod', None)
                 sys.modules.pop('multi_call_match', None)
-                sys.modules.pop('end_inline_match', None)
+                sys.modules.pop('nested_match', None)
 
     def test_s6_python_tracer_err_tag_uses_raise_site_through_finally(self) -> None:
         import importlib

@@ -247,7 +247,7 @@ cat directed/probes.jsonl directed/generated.jsonl > directed/inputs.jsonl
     --input run/inputs.jsonl --id g0042 --contract run/checkpoints.json \
     --path src --new-cmd 'bun run capture_new.ts {contract} {inputs} {out}'
   ```
-- **Limits:** write a custom generator when inputs are grammar-shaped (SQL, regex, DSLs, ASTs), stateful multi-step protocols, or require cross-field invariants (checksums, date ordering, referential integrity).
+- **Limits:** write a custom generator when inputs are grammar-shaped (SQL, regex, DSLs, ASTs), stateful multi-step protocols, or require cross-field invariants (checksums, date ordering, referential integrity). For Python `match` statements, per-arm tags need each `case` body on its own line; one-line case bodies are tagged `->inline`.
 
 ## 4. Join and inner-loop check (`join.py`)
 
