@@ -562,14 +562,21 @@ def _main_generate(argv: list[str]) -> int:
     parser.add_argument('--no-dictionary', action='store_true', help='Disable AST constant dictionary extraction')
     parser.add_argument('-o', '--out', metavar='FILE', help='Output JSONL path (default: stdout)')
     parser.add_argument('--stats', metavar='FILE', help='Optional JSON file to write generation stats')
+    parser.add_argument('--forbid-root', metavar='DIR',
+                        help='Catch accidental leakage of the PR\'s code into the old code traced here: the same '
+                             'check as capture_py.py --forbid-root')
     args = parser.parse_args(argv)
 
     _ensure_import_paths()
-    from common import CheckpointsError, add_sys_paths, load_contract, load_jsonl, meta_path, sha256_file
+    from common import CheckpointsError, RootGuard, add_sys_paths, load_contract, load_jsonl, meta_path, sha256_file
     from checkpoints.generator.shape import load_hints
 
+    guard = None
     try:
         add_sys_paths(args.path)
+        if args.forbid_root:
+            guard = RootGuard(args.forbid_root)
+            guard.check('at start')
         contract = load_contract(args.contract)
         input_field = contract['input']
         sample_rows = load_jsonl(args.samples)
@@ -598,7 +605,9 @@ def _main_generate(argv: list[str]) -> int:
             coverage_cmd=args.coverage_cmd,
             no_coverage=args.no_coverage,
         )
-    except ValueError as exc:
+        if guard is not None:
+            guard.check('before writing output')
+    except (ValueError, CheckpointsError) as exc:
         print(f'generate.py: {exc}', file=sys.stderr)
         return 2
 

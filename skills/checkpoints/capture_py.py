@@ -35,6 +35,7 @@ import xml.etree.ElementTree as ET
 from common import (
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
+    RootGuard,
     FEEDING_CHANGED_REASON,
     add_sys_paths,
     apply_ignore,
@@ -812,10 +813,20 @@ def main(argv: list[str] | None = None) -> int:
                         help='Disable line/branch coverage tracing (fails audit.py for the old capture)')
     parser.add_argument('--isolated-from', metavar='OLD.jsonl',
                         help='Feed each checkpoint the previous checkpoint value from OLD.jsonl (isolated-stage sweep)')
+    parser.add_argument('--forbid-root', metavar='DIR',
+                        help='Catch accidental leakage of the PR\'s code into the old side: fail, writing no output, '
+                             'if a sys.path entry, an import finder or path hook, or a loaded module (its file or '
+                             'its functions\' code) is inside DIR, checked at start and before writing. Pass the PR '
+                             'head checkout (sweep.py does). Not a sandbox: it does not see exec of strings, os.open '
+                             'with dir_fd, subprocesses, native code or data-file reads')
     args = parser.parse_args(argv)
 
+    guard: RootGuard | None = None
     try:
         add_sys_paths(args.path)
+        if args.forbid_root:
+            guard = RootGuard(args.forbid_root)
+            guard.check('at start')
         contract = load_contract(args.contract)
         c_sha = contract_sha(args.contract)
         stamp_sha: str | None = None
@@ -873,6 +884,8 @@ def main(argv: list[str] | None = None) -> int:
             isolated_from_map=isolated_from_map,
             not_isolated_out=not_isolated if isolated_from_map is not None else None,
         )
+        if guard is not None:
+            guard.check('before writing output')
     except CheckpointsError as exc:
         print(f'capture_py.py: {exc}', file=sys.stderr)
         return 2

@@ -11150,5 +11150,905 @@ class AnswerKeyTests(unittest.TestCase):
                                      '--forbidden-names', 'parse_row').returncode, 1)
 
 
+SWEEP = CHECKPOINTS / 'sweep.py'
+
+
+class SweepTests(unittest.TestCase):
+    """skills/checkpoints/sweep.py: one command for a whole regression sweep, old side at the merge-base."""
+
+    STAGES = {
+        'flat': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n    return y * {k}\n\n\n'
+                 'def run(x):\n    return total(parse(x))\n', ['parse', 'total'], '2', '3'),
+        'nested': ('def parse(x):\n    return x + 1\n\n\ndef inner(y):\n    return y * 2\n\n\n'
+                   'def outer(y):\n    return inner(y) + {k}\n\n\ndef run(x):\n    return outer(parse(x))\n',
+                   ['parse', 'inner', 'outer'], '5', '6'),
+        # A stage whose value differs run to run, so verify.py fails partway through the sweep.
+        'flaky': ('import time\n\n\ndef parse(x):\n    return x + time.perf_counter_ns() % 1000\n\n\n'
+                  'def total(y):\n    return y * {k}\n\n\ndef run(x):\n    return total(parse(x))\n',
+                  ['parse', 'total'], '2', '3'),
+        # A field name long enough that a key holding it cannot be a file name as it is.
+        'wide': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n    return {{"' + 'k' * 260
+                 + '": y * {k}}}\n\n\ndef run(x):\n    return total(parse(x))\n', ['parse', 'total'], '2', '3'),
+        # Two fields whose names differ only in case, changed on different inputs: two keys, Rate and rate.
+        'cased': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n'
+                  '    return {{"Rate": y * 2 + {k} * (y % 2), "rate": y * 2 + {k} * (1 - y % 2)}}\n\n\n'
+                  'def run(x):\n    return total(parse(x))\n', ['parse', 'total'], '0', '1'),
+        # Changes only for x = 1424241, a value only a directed probe holds (no number in the code names it, so
+        # the generator's constant dictionary cannot find it).
+        'probe_only': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n'
+                       '    return y * 2 + {k} * str(y).endswith("424242")\n\n\n'
+                       'def run(x):\n    return total(parse(x))\n', ['parse', 'total'], '0', '1'),
+    }
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.env = {k: v for k, v in ENV.items() if not k.startswith('CHECKPOINTS_')}
+        self.env['PYTHONDONTWRITEBYTECODE'] = '1'
+
+    def git(self, repo: Path, *args: str) -> str:
+        return subprocess.run(['git', *args], cwd=repo, env=self.env, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def make_repo(self, kind: str = 'flat', *, regress: bool = False, contract_extra: dict | None = None,
+                  gitignore: bool = True, files: dict[str, str] | None = None,
+                  feature_files: dict[str, str] | None = None) -> Path:
+        """A clone of a bare origin with main pushed and branch feature checked out: a README edit, or, with
+        regress, the last stage returning one more. files are written into the base commit (over the stages),
+        feature_files into the feature commit."""
+        src, names, base_k, new_k = self.STAGES[kind]
+        origin, repo = self.root / 'origin.git', self.root / 'repo'
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(origin)], env=self.env, check=True)
+        subprocess.run(['git', 'clone', '-q', str(origin), str(repo)], env=self.env, check=True,
+                       capture_output=True)
+        (repo / 'src/calc').mkdir(parents=True)
+        (repo / 'src/calc/__init__.py').write_text(src.format(k=base_k), encoding='utf-8')
+        contract = {'entry': 'calc.run', 'input': 'x', 'sweep_samples': 'samples.jsonl',
+                    'checkpoints': [{'name': n, 'target': f'calc.{n}', 'why': f'Computes {n}'} for n in names]}
+        if kind == 'nested':
+            contract['isolation'] = 'none'
+        contract.update(contract_extra or {})
+        (repo / 'checkpoints.json').write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+        (repo / 'samples.jsonl').write_text(''.join(json.dumps({'id': f's{n}', 'x': n}) + '\n'
+                                                    for n in range(1, 11)), encoding='utf-8')
+        (repo / 'README').write_text('base\n', encoding='utf-8')
+        for rel, text in (files or {}).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding='utf-8')
+        if gitignore:
+            (repo / '.gitignore').write_text('__pycache__/\n', encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'base')
+        self.git(repo, 'push', '-q', 'origin', 'main')
+        self.git(repo, 'checkout', '-qb', 'feature')
+        if regress:
+            (repo / 'src/calc/__init__.py').write_text(src.format(k=new_k), encoding='utf-8')
+        else:
+            (repo / 'README').write_text('feature\n', encoding='utf-8')
+        for rel, text in (feature_files or {}).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'feature')
+        return repo
+
+    def sweep(self, repo: Path, work: Path, *extra: str, contract: str = 'checkpoints.json',
+              python_path: str = 'src', env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SWEEP), '--contract', contract, '--base', 'main',
+                               '--work', str(work), '--python-path', python_path, *extra],
+                              cwd=repo, env=env or self.env, capture_output=True, text=True, timeout=900)
+
+    @staticmethod
+    def brief_name(key: str, used: set[str] | None = None) -> str:
+        """The brief file name a group key gets: ' | ' becomes '__', '+' becomes 'plus', anything else outside
+        [A-Za-z0-9._-] a '-'; past 80 characters, or when an earlier key's name matches it ignoring case, the
+        first 69 plus '-' and 10 hex digits of the key's SHA-256."""
+        used = set() if used is None else used
+        name = re.sub(r'[^A-Za-z0-9._-]+', '-', key.replace(' | ', '__').replace('+', 'plus')).strip('-.') or 'group'
+        if len(name) > 80 or name.casefold() in used:
+            name = name[:69].rstrip('-.') + '-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:10]
+        used.add(name.casefold())
+        return name
+
+    def assert_briefs_match_groups(self, work: Path) -> None:
+        """One brief per run/ fingerprint key, named from that key, holding that group's own key, example and ids."""
+        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
+        entries = {tuple(g['keys']): g for g in self.groups(work, 'run')}
+        joined = {r['id']: r for r in map(json.loads, (work / 'run/sweep.jsonl').read_text().splitlines())}
+        used: set[str] = set()
+        expected = {self.brief_name(g['key'], used): g for g in fp['groups']}
+        self.assertEqual(len({n.casefold() for n in expected}), len(fp['groups']))
+        self.assertEqual(len(expected), len(fp['groups']))
+        self.assertEqual(sorted(b.stem for b in (work / 'briefs').glob('*.md')), sorted(expected))
+        for name, group in expected.items():
+            self.assertLessEqual(len(name), 80)
+            text = (work / 'briefs' / f'{name}.md').read_text(encoding='utf-8')
+            self.assertEqual(text.splitlines()[0], f'# {group["key"]}')
+            shortest = group['shortest_id']
+            stage = next(s for s in joined[shortest]['stages'] if s['name'] == group['first_stage'][shortest])
+            self.assertIn(f'- Shortest example: `{shortest}`', text)
+            self.assertIn(f'  - Old: `{json.dumps(stage["expected"], ensure_ascii=False, sort_keys=True)}`', text)
+            self.assertIn(f'  - New: `{json.dumps(stage["actual"], ensure_ascii=False, sort_keys=True)}`', text)
+            self.assertEqual(text.split('## Member ids\n\n', 1)[1].strip(), ', '.join(group['ids']))
+            self.assertTrue(entries[(group['key'],)]['brief'].endswith(f'briefs/{name}.md'))
+        self.assertNotIn('\u2014', ''.join(b.read_text(encoding='utf-8') for b in (work / 'briefs').glob('*.md')))
+
+    def replay_new_cmd(self, repo: Path, work: Path, new_cmd: str, folder: str, env: dict) -> bytes:
+        """Run --new-cmd for one folder from the repo root the way the gate does, with the caller's env."""
+        out = self.root / f'{folder}-replay.jsonl'
+        cmd = (new_cmd.replace('{contract}', shlex.quote(str(work / folder / 'checkpoints.json')))
+               .replace('{inputs}', shlex.quote(str(work / folder / 'inputs.jsonl')))
+               .replace('{out}', shlex.quote(str(out))).replace('{folder}', folder))
+        subprocess.run(['sh', '-c', cmd], cwd=repo, env=env, check=True, capture_output=True)
+        return out.read_bytes()
+
+    @staticmethod
+    def gate_opts(proc: subprocess.CompletedProcess) -> dict[str, str]:
+        argv = shlex.split([l for l in proc.stdout.splitlines() if l.strip()][-1])
+        return dict(zip(argv[3::2], argv[4::2]))
+
+    def groups(self, work: Path, folder: str) -> list[dict]:
+        return json.loads((work / folder / 'groups.json').read_text(encoding='utf-8'))['groups']
+
+    def assert_refused(self, repo: Path, work: Path, needle: str) -> None:
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(needle, proc.stderr)
+        self.assertFalse(work.exists())
+        # Nothing else was made either: no old-side checkout next to the work folder, no worktree registered.
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+
+    def assert_new_cmd_reproduces(self, repo: Path, work: Path, new_cmd: str, folders: tuple[str, ...]) -> None:
+        """What the gate does: run --new-cmd from the repo root per folder; each output must equal new.jsonl."""
+        for folder in folders:
+            out = self.root / f'{folder}-again.jsonl'
+            cmd = (new_cmd.replace('{contract}', shlex.quote(str(work / folder / 'checkpoints.json')))
+                   .replace('{inputs}', shlex.quote(str(work / folder / 'inputs.jsonl')))
+                   .replace('{out}', shlex.quote(str(out))).replace('{folder}', folder))
+            subprocess.run(['sh', '-c', cmd], cwd=repo, env=self.env, check=True, capture_output=True)
+            self.assertEqual(out.read_bytes(), (work / folder / 'new.jsonl').read_bytes(), folder)
+
+    def test_refuses_an_uncommitted_change(self) -> None:
+        repo = self.make_repo()
+        (repo / 'README').write_text('uncommitted\n', encoding='utf-8')
+        self.assert_refused(repo, self.root / 'work', 'uncommitted changes')
+
+    def test_refuses_a_base_that_is_not_fetched(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'update-ref', '-d', 'refs/remotes/origin/main')
+        self.assert_refused(repo, self.root / 'work', 'refs/remotes/origin/main')
+
+    def test_refuses_a_contract_without_sweep_samples(self) -> None:
+        repo = self.make_repo()
+        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
+        contract.pop('sweep_samples')
+        (repo / 'checkpoints.json').write_text(json.dumps(contract), encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'no samples')
+        self.assert_refused(repo, self.root / 'work', 'sweep_samples')
+
+    def test_refuses_sweep_samples_that_do_not_exist(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'rm', '-q', 'samples.jsonl')
+        self.git(repo, 'commit', '-qm', 'samples gone')
+        self.assert_refused(repo, self.root / 'work', 'samples.jsonl')
+
+    def test_refuses_and_leaves_an_existing_work_folder_alone(self) -> None:
+        repo = self.make_repo()
+        work = self.root / 'work'
+        work.mkdir()
+        (work / 'keep.txt').write_text('mine\n', encoding='utf-8')
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('already exists', proc.stderr)
+        self.assertEqual([p.name for p in work.iterdir()], ['keep.txt'])
+        self.assertEqual((work / 'keep.txt').read_text(encoding='utf-8'), 'mine\n')
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo', 'work'])
+
+    def test_flat_sweep_with_no_change_passes_the_handback_audit(self) -> None:
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(p.name for p in work.iterdir() if p.is_dir()), ['directed', 'isolated', 'run'])
+        for folder in ('run', 'isolated', 'directed'):
+            for name in ('checkpoints.json', 'inputs.jsonl', 'old.jsonl', 'new.jsonl', 'sweep.jsonl',
+                         'fingerprint.json', 'groups.json'):
+                self.assertTrue((work / folder / name).is_file(), f'{folder}/{name}')
+            self.assertEqual(json.loads((work / folder / 'fingerprint.json').read_text())['groups'], [])
+            self.assertEqual(self.groups(work, folder), [])
+        # run/ inputs are the shared generator's valid tier, 200 asked for, seed 1, traced on the old side's code.
+        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
+        again = self.root / 'inputs-again.jsonl'
+        subprocess.run([sys.executable, str(CHECKPOINTS / 'generator/generate.py'), str(work / 'run/checkpoints.json'),
+                        '--samples', str(repo / 'samples.jsonl'), '--tier', 'valid', '--path', str(old_root / 'src'),
+                        '-n', '200', '--seed', '1', '-o', str(again)], cwd=old_root, env=self.env, check=True,
+                       capture_output=True)
+        self.assertEqual(again.read_bytes(), (work / 'run/inputs.jsonl').read_bytes())
+        directed_ids = [json.loads(l)['id'] for l in (work / 'directed/inputs.jsonl').read_text().splitlines()]
+        self.assertTrue(directed_ids and all(i.startswith('probe-') for i in directed_ids))
+        self.assertFalse((work / 'briefs').exists())
+        new_cmd = dict(zip(*[iter(shlex.split(proc.stdout.splitlines()[-1])[3:])] * 2))['--new-cmd']
+        self.assert_new_cmd_reproduces(repo, work, new_cmd, ('run', 'isolated', 'directed'))
+        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work)],
+                               env=self.env, capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+
+    def test_nested_sweep_with_no_change_has_no_isolated_folder(self) -> None:
+        repo = self.make_repo('nested')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(p.name for p in work.iterdir() if p.is_dir()), ['directed', 'run'])
+        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work), '--json'],
+                               env=self.env, capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        result = json.loads(audit.stdout)
+        self.assertEqual((result.get('isolated'), result.get('isolated_na_reason')), ('NA', 'nested'))
+
+    def test_a_planted_regression_exits_1_with_one_brief_per_group(self) -> None:
+        repo = self.make_repo('flat', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        run_groups = self.groups(work, 'run')
+        self.assertTrue(run_groups)
+        self.assertEqual(len(list((work / 'briefs').glob('*.md'))), len(run_groups))
+        for folder in ('run', 'isolated', 'directed'):
+            for g in self.groups(work, folder):
+                self.assertNotIn('intended', g)
+                self.assertTrue(g['name'] and g['keys'] and g['brief'])
+        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
+        self.assertEqual(sorted(k for g in run_groups for k in g['keys']), sorted(g['key'] for g in fp['groups']))
+        self.assert_briefs_match_groups(work)
+
+    def test_inputs_are_deterministic_for_a_seed(self) -> None:
+        repo = self.make_repo('flat')
+        first, second, other = self.root / 'w1', self.root / 'w2', self.root / 'w3'
+        for work, extra in ((first, ()), (second, ('--seed', '1')), (other, ('--seed', '2'))):
+            proc = self.sweep(repo, work, *extra)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((first / 'run/inputs.jsonl').read_bytes(), (second / 'run/inputs.jsonl').read_bytes())
+        self.assertEqual((first / 'directed/inputs.jsonl').read_bytes(),
+                         (second / 'directed/inputs.jsonl').read_bytes())
+        self.assertNotEqual((first / 'run/inputs.jsonl').read_bytes(), (other / 'run/inputs.jsonl').read_bytes())
+
+    def test_the_line_before_the_gate_command_says_where_the_gate_is(self) -> None:
+        # `gate` is not on PATH: the output names the installed gate's absolute path, or says it was not found.
+        repo = self.make_repo('flat')
+        home = self.root / 'home'
+        gate = home / '.claude/skills/full-send/scripts/gate'
+        gate.parent.mkdir(parents=True)
+        gate.write_text('#!/bin/sh\n', encoding='utf-8')
+        env = {**self.env, 'HOME': str(home)}
+        env.pop('TSTACK_GATE', None)
+        proc = self.sweep(repo, self.root / 'work', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        self.assertTrue(lines[-1].startswith('gate record sweep'), lines[-1])
+        self.assertEqual(lines[-2], f'gate is {gate}; run the line below as: {gate} record sweep ...')
+        gate.unlink()
+        proc = self.sweep(repo, self.root / 'work2', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        self.assertTrue(lines[-1].startswith('gate record sweep'), lines[-1])
+        self.assertIn("full-send's gate was not found", lines[-2])
+        self.assertIn('TSTACK_GATE', lines[-2])
+
+    def test_sweep_probes_become_the_directed_inputs(self) -> None:
+        probes = ''.join(json.dumps({'id': f'p-{n}', 'x': n}) + '\n' for n in (0, -1, 7, 10 ** 6))
+        repo = self.make_repo('flat', contract_extra={'sweep_probes': 'probes.jsonl'})
+        (repo / 'probes.jsonl').write_text(probes, encoding='utf-8')
+        self.git(repo, 'add', 'probes.jsonl')
+        self.git(repo, 'commit', '-qm', 'probes')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((work / 'directed/inputs.jsonl').read_text(encoding='utf-8'), probes)
+
+    def test_last_line_is_the_gate_record_command_and_its_new_cmd_reproduces_every_capture(self) -> None:
+        repo = self.make_repo('nested', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        last = [l for l in proc.stdout.splitlines() if l.strip()][-1]
+        argv = shlex.split(last)
+        self.assertEqual(argv[:3], ['gate', 'record', 'sweep'])
+        opts = dict(zip(argv[3::2], argv[4::2]))
+        self.assertEqual(opts['--dir'], str(work))
+        self.assertEqual(opts['--base'], 'main')
+        for placeholder in ('{contract}', '{inputs}', '{out}', '{folder}'):
+            self.assertIn(placeholder, opts['--new-cmd'])
+        self.assert_new_cmd_reproduces(repo, work, opts['--new-cmd'], ('run', 'directed'))
+        # The old side was stamped from a clean checkout of the merge-base, kept for the audit and the gate.
+        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertTrue(stamp['cmd'])
+        old_root = Path(stamp['cmd_cwd'])
+        self.assertFalse(old_root.is_relative_to(work))
+        self.assertEqual(self.git(old_root, 'rev-parse', 'HEAD'),
+                         self.git(repo, 'merge-base', 'HEAD', 'origin/main'))
+        self.assertEqual(self.git(old_root, 'status', '--porcelain', '--untracked-files=no'), '')
+        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+
+
+    # Review round 1: the old side must run the base's code, and the printed command must replay the same.
+
+    def test_refuses_a_python_path_the_base_does_not_have(self) -> None:
+        # The feature moves src/ to lib/ and changes a stage; with the feature's lib/ on PYTHONPATH, an old side
+        # that fell through to PYTHONPATH would run the new code and see no change.
+        repo = self.make_repo('flat')
+        self.git(repo, 'mv', 'src', 'lib')
+        init = repo / 'lib/calc/__init__.py'
+        init.write_text(init.read_text(encoding='utf-8').replace('y * 2', 'y * 3'), encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'move and change')
+        env = {**self.env, 'PYTHONPATH': str(repo / 'lib')}
+        proc = self.sweep(repo, self.root / 'work', python_path='lib', env=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('--python-path lib does not exist at the merge-base', proc.stderr)
+        self.assertFalse((self.root / 'work').exists())
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+
+    def test_fails_when_a_target_resolves_outside_the_old_checkout(self) -> None:
+        # The feature adds src/common.py and points the contract at it. The base has src/ but no common module,
+        # so on the old side `common` would import some other common.py on the path, outside the old checkout.
+        repo = self.make_repo('flat')
+        (repo / 'src/common.py').write_text((repo / 'src/calc/__init__.py').read_text(encoding='utf-8'),
+                                            encoding='utf-8')
+        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
+        contract['entry'] = 'common.run'
+        for cp in contract['checkpoints']:
+            cp['target'] = cp['target'].replace('calc.', 'common.')
+        (repo / 'checkpoints.json').write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'common')
+        proc = self.sweep(repo, self.root / 'work')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('resolves outside the old checkout', proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.name != 'work'), ['origin.git', 'repo'])
+
+    def test_the_new_cmd_replays_the_same_with_a_perturb_setting_in_the_callers_env(self) -> None:
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        env = {**self.env, 'CHECKPOINTS_PERTURB': 'total'}
+        proc = self.sweep(repo, work, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        new_cmd = self.gate_opts(proc)['--new-cmd']
+        for folder in ('run', 'isolated', 'directed'):
+            self.assertEqual(self.replay_new_cmd(repo, work, new_cmd, folder, env),
+                             (work / folder / 'new.jsonl').read_bytes(), folder)
+
+    def test_replays_write_no_bytecode_into_either_checkout(self) -> None:
+        # No .gitignore: any __pycache__ the gate's replay writes would make the tree dirty.
+        repo = self.make_repo('flat', gitignore=False)
+        work = self.root / 'work'
+        env = {k: v for k, v in self.env.items() if k != 'PYTHONDONTWRITEBYTECODE'}
+        proc = self.sweep(repo, work, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        new_cmd = self.gate_opts(proc)['--new-cmd']
+        for folder in ('run', 'isolated', 'directed'):
+            self.replay_new_cmd(repo, work, new_cmd, folder, env)
+        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work)],
+                               env=env, capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
+        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+        self.assertEqual(self.git(old_root, 'status', '--porcelain'), '')
+
+    def test_refuses_a_work_folder_inside_the_checkout_ignored_or_not(self) -> None:
+        # The ignore rule covers both --work and the old worktree that would sit next to it (sweep-work-old-*).
+        repo = self.make_repo(gitignore=False, files={'.gitignore': '__pycache__/\nsweep-work*\n'})
+        for name, ignored in (('sweep-work', True), ('other-work', False)):
+            with self.subTest(name):
+                work = repo / name
+                check = subprocess.run(['git', 'check-ignore', '-q', name], cwd=repo, env=self.env)
+                self.assertEqual(check.returncode == 0, ignored)
+                if ignored:
+                    sibling = subprocess.run(['git', 'check-ignore', '-q', f'{name}-old-abc123/'], cwd=repo, env=self.env)
+                    self.assertEqual(sibling.returncode, 0)
+                proc = self.sweep(repo, work)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, (
+                    f'sweep.py: refused: --work {work} is inside the checkout; put it outside. The old-side worktree '
+                    "goes next to it, and the old side's capture refuses code from inside the checkout "
+                    '(--forbid-root), so neither can live there\n'))
+                self.assertFalse(work.exists())
+                self.assertEqual(self.git(repo, 'status', '--porcelain', '--ignored'), '')
+                self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+
+    def test_refuses_when_head_is_the_merge_base(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'checkout', '-q', '-b', 'nothing-new', 'origin/main')
+        self.assert_refused(repo, self.root / 'work', 'HEAD is the merge-base')
+
+    def test_refuses_a_detached_head(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'checkout', '-q', '--detach')
+        self.assert_refused(repo, self.root / 'work', 'HEAD is detached')
+
+    def test_refuses_sweep_samples_that_are_not_tracked(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'rm', '-q', '--cached', 'samples.jsonl')
+        with (repo / '.gitignore').open('a', encoding='utf-8') as f:
+            f.write('samples.jsonl\n')
+        self.git(repo, 'commit', '-qam', 'samples ignored')
+        self.assertTrue((repo / 'samples.jsonl').is_file())
+        self.assert_refused(repo, self.root / 'work', 'sweep_samples file samples.jsonl is not tracked at HEAD; '
+                            'commit it (git add -f if git ignores it)')
+
+    def test_refuses_sweep_probes_that_are_not_tracked(self) -> None:
+        repo = self.make_repo(contract_extra={'sweep_probes': 'probes.jsonl'})
+        (repo / 'probes.jsonl').write_text(json.dumps({'id': 'p-1', 'x': 1}) + '\n', encoding='utf-8')
+        with (repo / '.gitignore').open('a', encoding='utf-8') as f:
+            f.write('probes.jsonl\n')
+        self.git(repo, 'commit', '-qam', 'probes ignored')
+        self.assert_refused(repo, self.root / 'work', 'sweep_probes file probes.jsonl is not tracked at HEAD')
+
+    def test_refuses_a_contract_that_is_not_tracked(self) -> None:
+        repo = self.make_repo()
+        shutil.copyfile(repo / 'checkpoints.json', repo / 'alt.json')
+        with (repo / '.gitignore').open('a', encoding='utf-8') as f:
+            f.write('alt.json\n')
+        self.git(repo, 'commit', '-qam', 'alt ignored')
+        proc = self.sweep(repo, self.root / 'work', contract='alt.json')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('contract alt.json is not tracked at HEAD', proc.stderr)
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_a_failing_post_checkout_hook_leaves_no_worktree(self) -> None:
+        repo = self.make_repo()
+        hook = repo / '.git/hooks/post-checkout'
+        hook.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        hook.chmod(0o755)
+        self.assert_refused(repo, self.root / 'work', 'old-side worktree')
+        self.assertEqual(self.git(repo, 'worktree', 'list', '--porcelain').count('worktree '), 1)
+
+    def test_a_step_that_fails_cleans_up_the_old_worktree(self) -> None:
+        repo = self.make_repo('flaky')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('verify.py', proc.stderr)
+        self.assertIn(f'sweep.py: stopped; {work} holds partial output and the old-side worktree was removed. To sweep '
+                      'again: commit any fix, then rerun with a new --work folder (or delete this one first).',
+                      proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo', 'work'])
+
+    def test_long_keys_get_bounded_brief_names(self) -> None:
+        repo = self.make_repo('wide', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        keys = [g['key'] for g in json.loads((work / 'run/fingerprint.json').read_text())['groups']]
+        self.assertTrue(keys and all(len(k) > 260 for k in keys))
+        self.assert_briefs_match_groups(work)
+
+    def test_groups_json_carries_every_warning_undecided_and_workers_batch_the_briefs(self) -> None:
+        repo = self.make_repo('flat', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        audited = {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+        for folder in ('run', 'isolated', 'directed'):
+            fp = json.loads((work / folder / 'fingerprint.json').read_text(encoding='utf-8'))
+            want = [(w['type'], sorted(w['keys']) if 'keys' in w else [w['key']])
+                    for w in fp['warnings'] if w['type'] in audited]
+            decisions = json.loads((work / folder / 'groups.json').read_text(encoding='utf-8'))['warnings']
+            self.assertEqual([(d['warning_type'], d['keys']) for d in decisions], want, folder)
+            for d in decisions:
+                self.assertIsNone(d['decision'])
+                self.assertIsNone(d['reason'])
+            if folder == 'run':
+                self.assertIn('PROPORTIONAL', [t for t, _ in want])
+        # One worker per stage and field: every brief is assigned exactly once.
+        workers = (work / 'WORKERS.md').read_text(encoding='utf-8')
+        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
+        pairs = {tuple(g['key'].split(' | ')[:2]) for g in fp['groups']}
+        self.assertEqual(workers.count('\n## Worker '), len(pairs))
+        used: set[str] = set()
+        for g in fp['groups']:
+            self.assertEqual(workers.count(f'briefs/{self.brief_name(g["key"], used)}.md'), 1)
+        self.assertNotIn('\u2014', workers)
+
+
+    def test_the_old_side_stamps_with_verify_cmd_alone(self) -> None:
+        # capture_py.py runs under verify.py --cmd with no earlier stamp (PR #52), so sweep.py needs no --path
+        # bootstrap: the stamped command, run from the old worktree into a folder with no stamp, passes on its own.
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertEqual(stamp['paths'], [])
+        fresh = self.root / 'fresh'
+        fresh.mkdir()
+        for name in ('checkpoints.json', 'inputs.jsonl'):
+            shutil.copyfile(work / 'run' / name, fresh / name)
+        verify = subprocess.run([sys.executable, str(CHECKPOINTS / 'verify.py'), str(fresh / 'checkpoints.json'),
+                                 str(fresh / 'inputs.jsonl'), '--cmd', stamp['cmd']],
+                                cwd=stamp['cmd_cwd'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        again = json.loads((fresh / 'checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertEqual((again['result'], again['cmd']), ('pass', stamp['cmd']))
+
+
+    # Review round 2: where targets are defined, noisy imports, interrupts, case-folded names, WORKERS.md.
+
+    def test_fails_when_a_target_is_defined_outside_the_old_checkout(self) -> None:
+        # The base's calc re-exports total from a folder in the head checkout (as an editable install would), so
+        # the module calc is inside the old worktree but total is defined in the PR's code.
+        impl = self.root / 'repo' / 'impl'
+        src, _, base_k, new_k = self.STAGES['flat']
+        repo = self.make_repo('flat', files={
+            'src/calc/__init__.py': (f'import sys\nsys.path.insert(0, {str(impl)!r})\n'
+                                     'from calc_impl import total  # noqa: E402\n\n\n'
+                                     'def parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n'),
+            'impl/calc_impl.py': src.format(k=base_k)}, feature_files={'impl/calc_impl.py': src.format(k=new_k)})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('calc.total is defined outside the old checkout', proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+
+    def test_a_module_that_prints_at_import_does_not_break_target_checks(self) -> None:
+        src, _, base_k, _ = self.STAGES['flat']
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': "print('calc banner')\n" + src.format(k=base_k)})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_an_interrupt_removes_the_old_worktree(self) -> None:
+        # The base's calc blocks at import on a FIFO nobody writes to, so the interrupt lands while the old side is
+        # still importing: there is no way for the import to finish first.
+        fifo, ready = self.root / 'fifo', self.root / 'import-ready'
+        src, _, base_k, _ = self.STAGES['flat']
+        block = (f'import os\nif os.path.exists({str(fifo)!r}):\n    open({str(ready)!r}, "w").close()\n'
+                 f'    open({str(fifo)!r}).read()\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': block + src.format(k=base_k)})
+        os.mkfifo(fifo)
+        proc = subprocess.Popen([sys.executable, str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
+                                 '--work', str(self.root / 'work'), '--python-path', 'src'],
+                                cwd=repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 120
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(ready.exists(), 'the old-side import never started')
+            self.assertIsNone(proc.poll())
+            old = [p for p in self.root.iterdir() if p.name.startswith('work-old-')]
+            self.assertEqual(len(old), 1)
+            self.assertTrue((old[0] / '.git').exists())
+            self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 2)
+            proc.send_signal(signal.SIGINT)
+            out, err = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+            try:  # release any reader still blocked on the FIFO
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+        self.assertEqual(proc.returncode, 130, out + err)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['fifo', 'import-ready', 'origin.git', 'repo'])
+
+    def test_keys_that_differ_only_in_case_get_one_brief_each(self) -> None:
+        repo = self.make_repo('cased', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        fields = {g['key'].split(' | ')[1] for g in json.loads((work / 'run/fingerprint.json').read_text())['groups']}
+        self.assertEqual(fields, {'Rate', 'rate'})
+        self.assertEqual(len(list((work / 'briefs').glob('*.md'))), len(self.groups(work, 'run')))
+        self.assert_briefs_match_groups(work)
+
+    def test_a_change_only_directed_probes_see_still_gets_a_workers_file(self) -> None:
+        probes = ''.join(json.dumps({'id': f'p-{n}', 'x': n}) + '\n' for n in (1, 5, 1424241))
+        repo = self.make_repo('probe_only', regress=True, contract_extra={'sweep_probes': 'probes.jsonl'},
+                              files={'probes.jsonl': probes})
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(self.groups(work, 'run'), [])
+        self.assertTrue(self.groups(work, 'directed'))
+        self.assertFalse((work / 'briefs').exists())
+        workers = (work / 'WORKERS.md').read_text(encoding='utf-8')
+        self.assertIn('directed/', workers)
+        self.assertIn(str(work / 'WORKERS.md'), proc.stdout)
+        self.assertNotIn('brief', proc.stdout)
+
+
+    # Review round 3: the process that writes old.jsonl refuses to touch the head checkout (--forbid-root).
+
+    def assert_forbidden(self, proc: subprocess.CompletedProcess, repo: Path, path: Path) -> None:
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('inside the forbidden root', proc.stderr)
+        self.assertIn(str(path.resolve()), proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertFalse((self.root / 'work/run/old.jsonl').exists())
+
+    def test_refuses_a_decorator_wrapper_loaded_from_the_head_checkout(self) -> None:
+        # Sol's case: total is defined in the base, but the wrapper capture calls comes from the PR's code.
+        impl = self.root / 'repo' / 'impl'
+        deco = ('import functools\n\n\ndef wrap(f):\n    @functools.wraps(f)\n    def inner(*a):\n'
+                '        return f(*a){tail}\n    return inner\n')
+        calc = (f'import sys\nsys.path.insert(0, {str(impl)!r})\nfrom deco import wrap  # noqa: E402\n\n\n'
+                'def parse(x):\n    return x + 1\n\n\n@wrap\ndef total(y):\n    return y * 2\n\n\n'
+                'def run(x):\n    return total(parse(x))\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': calc, 'impl/deco.py': deco.format(tail='')},
+                              feature_files={'impl/deco.py': deco.format(tail=' // 2 * 3')})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assert_forbidden(proc, repo, impl / 'deco.py')
+
+    def test_refuses_a_call_time_import_from_the_head_checkout(self) -> None:
+        impl = self.root / 'repo' / 'impl'
+        calc = ('import sys\n\n\ndef parse(x):\n    return x + 1\n\n\ndef total(y):\n'
+                f'    if {str(impl)!r} not in sys.path:\n        sys.path.insert(0, {str(impl)!r})\n'
+                '    from factor import factor\n    return y * factor()\n\n\n'
+                'def run(x):\n    return total(parse(x))\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': calc,
+                                             'impl/factor.py': 'def factor():\n    return 2\n'},
+                              feature_files={'impl/factor.py': 'def factor():\n    return 3\n'})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assert_forbidden(proc, repo, impl / 'factor.py')
+
+    def test_capture_refuses_an_editable_pth_link_into_the_forbidden_root(self) -> None:
+        # An editable install's .pth puts the head checkout on sys.path before any code runs; the old package
+        # re-exports total from there. The guard sits in capture_py.py itself, so every replay has it too.
+        venv = self.root / 'venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True)
+        py = str(venv / 'bin' / 'python')
+        purelib = subprocess.run([py, '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        head, old, work = self.root / 'head', self.root / 'old', self.root / 'c'
+        (head / 'impl').mkdir(parents=True)
+        (head / 'impl/calc_impl.py').write_text('def total(y):\n    return y * 3\n', encoding='utf-8')
+        (old / 'calc').mkdir(parents=True)
+        (old / 'calc/__init__.py').write_text(
+            'from calc_impl import total  # noqa: F401\n\n\ndef parse(x):\n    return x + 1\n\n\n'
+            'def run(x):\n    return total(parse(x))\n', encoding='utf-8')
+        Path(purelib, 'head_editable.pth').write_text(str(head / 'impl') + '\n', encoding='utf-8')
+        work.mkdir()
+        (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
+        (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
+        base = [py, '-E', '-B', str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
+                str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
+        control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=self.env, capture_output=True,
+                                 text=True)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        guarded = subprocess.run([*base, '--forbid-root', str(head), '-o', str(work / 'old.jsonl')], env=self.env,
+                                 capture_output=True, text=True)
+        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+        self.assertIn('inside the forbidden root', guarded.stderr)
+        self.assertIn(str((head / 'impl').resolve()), guarded.stderr)
+        self.assertFalse((work / 'old.jsonl').exists())
+
+    def test_the_old_capture_command_carries_the_guard(self) -> None:
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertIn(f'--forbid-root {shlex.quote(str(repo))}', stamp['cmd'])
+
+
+    def test_capture_refuses_a_head_wrapper_or_call_time_import_itself(self) -> None:
+        # The same two escapes as the sweep tests, at the process that writes old.jsonl (what every replay runs).
+        head = self.root / 'head'
+        head.mkdir()
+        (head / 'deco.py').write_text('def wrap(f):\n    def inner(*a):\n        return f(*a) // 2 * 3\n'
+                                      '    inner.__wrapped__ = f\n    return inner\n', encoding='utf-8')
+        (head / 'factor.py').write_text('def factor():\n    return 3\n', encoding='utf-8')
+        cases = {
+            'deco': (f'import sys\nsys.path.insert(0, {str(head)!r})\nfrom deco import wrap  # noqa: E402\n\n\n'
+                     '@wrap\ndef total(y):\n    return y * 2\n', head / 'deco.py'),
+            'calltime': ('import sys\n\n\ndef total(y):\n'
+                         f'    sys.path.insert(0, {str(head)!r})\n    from factor import factor\n'
+                         '    return y * factor()\n', head / 'factor.py'),
+        }
+        for name, (body, culprit) in cases.items():
+            with self.subTest(name):
+                old, work = self.root / f'old-{name}', self.root / f'c-{name}'
+                (old / 'calc').mkdir(parents=True)
+                (old / 'calc/__init__.py').write_text(
+                    body + '\n\ndef parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n',
+                    encoding='utf-8')
+                work.mkdir()
+                (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
+                    {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
+                (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
+                base = [sys.executable, '-E', '-B', str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
+                        str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
+                control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=self.env,
+                                         capture_output=True, text=True)
+                self.assertEqual(control.returncode, 0, control.stderr)
+                guarded = subprocess.run([*base, '--forbid-root', str(head), '-o', str(work / 'old.jsonl')],
+                                         env=self.env, capture_output=True, text=True)
+                self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+                self.assertIn('inside the forbidden root', guarded.stderr)
+                self.assertIn(str(culprit.resolve()), guarded.stderr)
+                self.assertFalse((work / 'old.jsonl').exists())
+
+
+    # Review round 4: planted leaks the --forbid-root check must catch (accidental leakage, not a sandbox).
+
+    def guarded_capture(self, name: str, old_body: str, forbid: Path, *, python: str = sys.executable,
+                        flags: tuple[str, ...] = ('-E', '-B'), env: dict | None = None) -> tuple:
+        """Capture an old package whose calc module starts with old_body, without and then with --forbid-root.
+        Returns (control, guarded, out path)."""
+        old, work = self.root / f'old-{name}', self.root / f'c-{name}'
+        (old / 'calc').mkdir(parents=True)
+        (old / 'calc/__init__.py').write_text(
+            old_body + '\n\ndef parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n',
+            encoding='utf-8')
+        work.mkdir()
+        (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
+        (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
+        base = [python, *flags, str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
+                str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
+        run_env = env or self.env
+        control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=run_env, capture_output=True,
+                                 text=True, cwd=self.root)
+        out = work / 'old.jsonl'
+        guarded = subprocess.run([*base, '--forbid-root', str(forbid), '-o', str(out)], env=run_env,
+                                 capture_output=True, text=True, cwd=self.root)
+        return control, guarded, out
+
+    def assert_leak_refused(self, control, guarded, out: Path, culprit: Path) -> None:
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+        self.assertIn('inside the forbidden root', guarded.stderr)
+        self.assertIn(os.path.realpath(culprit), guarded.stderr)
+        self.assertFalse(out.exists())
+
+    def make_head(self, name: str = 'headdir') -> Path:
+        head = self.root / name
+        (head / 'impl').mkdir(parents=True)
+        (head / 'impl/calc_impl.py').write_text('def total(y):\n    return y * 3\n', encoding='utf-8')
+        return head
+
+    def make_venv(self, where: Path) -> tuple[str, Path]:
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(where)], check=True, capture_output=True)
+        py = str(where / 'bin' / 'python')
+        purelib = subprocess.run([py, '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        return py, Path(purelib)
+
+    def test_forbid_root_catches_an_editable_install_finder(self) -> None:
+        head = self.make_head()
+        py, site = self.make_venv(self.root / 'venv')
+        (site / '__editable___headpkg_finder.py').write_text(textwrap.dedent(f"""\
+            import importlib.util
+            import sys
+
+            MAPPING = {{'calc_impl': {str(head / 'impl/calc_impl.py')!r}}}
+
+
+            class _Finder:
+                @classmethod
+                def find_spec(cls, name, path=None, target=None):
+                    if name in MAPPING:
+                        return importlib.util.spec_from_file_location(name, MAPPING[name])
+                    return None
+
+
+            def install():
+                if _Finder not in sys.meta_path:
+                    sys.meta_path.append(_Finder)
+            """), encoding='utf-8')
+        (site / '__editable__.headpkg.pth').write_text(
+            'import __editable___headpkg_finder; __editable___headpkg_finder.install()\n', encoding='utf-8')
+        self.assert_leak_refused(*self.guarded_capture('editable', 'from calc_impl import total  # noqa: F401',
+                                                       head, python=py), head / 'impl/calc_impl.py')
+
+    def test_forbid_root_catches_pythonpath(self) -> None:
+        head = self.make_head()
+        env = {**self.env, 'PYTHONPATH': str(head / 'impl')}
+        self.assert_leak_refused(*self.guarded_capture('pythonpath', 'from calc_impl import total  # noqa: F401',
+                                                       head, flags=('-B',), env=env), head / 'impl')
+
+    def test_forbid_root_catches_a_symlink_alias_of_the_head(self) -> None:
+        head = self.make_head()
+        alias = self.root / 'alias'
+        alias.symlink_to(head, target_is_directory=True)
+        body = f'import sys\nsys.path.insert(0, {str(alias / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
+        self.assert_leak_refused(*self.guarded_capture('symlink', body, head), head / 'impl')
+        # And the other way round: --forbid-root names the alias, the code uses the real path.
+        body = f'import sys\nsys.path.insert(0, {str(head / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
+        self.assert_leak_refused(*self.guarded_capture('symlink-root', body, alias), head / 'impl')
+
+    def test_forbid_root_catches_a_case_alias_of_the_head(self) -> None:
+        head = self.make_head('headdir')
+        upper = self.root / 'HEADDIR'
+        body = f'import sys\nsys.path.insert(0, {str(upper / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
+        if upper.exists():
+            # Case-insensitive volume: HEADDIR is the head under another spelling, so the guard must refuse it.
+            control, guarded, out = self.guarded_capture('case', body, head)
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+            self.assertIn('inside the forbidden root', guarded.stderr)
+            self.assertIn(str(upper / 'impl'), guarded.stderr)
+            self.assertFalse(out.exists())
+        else:
+            # Case-sensitive volume: HEADDIR is a different folder, so a guard that folded case would wrongly
+            # refuse it. The guarded capture must succeed and match the unguarded one byte for byte.
+            self.make_head('HEADDIR')
+            control, guarded, out = self.guarded_capture('case', body, head)
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertEqual(guarded.returncode, 0, guarded.stdout + guarded.stderr)
+            self.assertEqual(out.read_bytes(), (out.parent / 'control.jsonl').read_bytes())
+
+    def test_forbid_root_catches_a_re_export_from_the_head(self) -> None:
+        head = self.make_head()
+        body = (f'import sys\nsys.path.insert(0, {str(head / "impl")!r})\nfrom calc_impl import total  # noqa: E402\n'
+                'del sys.modules["calc_impl"]\nsys.path.pop(0)')
+        # Even with the module and the path entry gone, total's code still comes from the head.
+        self.assert_leak_refused(*self.guarded_capture('reexport', body, head), head / 'impl/calc_impl.py')
+
+    def test_forbid_root_catches_a_helper_from_the_heads_checkpoints_folder(self) -> None:
+        # A self-sweep: the head is this checkout, whose skills/checkpoints holds the capture tools. The tools'
+        # own files are allowed; another module from that folder, used by the old code, is not.
+        clean = self.guarded_capture('selfsweep-clean', 'def total(y):\n    return y * 2', ROOT)
+        self.assertEqual(clean[1].returncode, 0, clean[1].stderr)
+        self.assert_leak_refused(*self.guarded_capture(
+            'selfsweep', 'import coverage_v8  # noqa: F401\n\n\ndef total(y):\n    return y * 2', ROOT),
+            CHECKPOINTS / 'coverage_v8.py')
+
+    def test_forbid_root_catches_a_head_built_dependency_in_an_in_checkout_venv(self) -> None:
+        head = self.make_head()
+        py, site = self.make_venv(head / '.venv')
+        shutil.copyfile(head / 'impl/calc_impl.py', site / 'calc_impl.py')
+        self.assert_leak_refused(*self.guarded_capture('venv', 'from calc_impl import total  # noqa: F401', head,
+                                                       python=py), site)
+
+
+    # Fresh-reader review: dead ends, rerun steps and plain messages.
+
+    def test_refuses_a_python_running_from_a_venv_inside_the_checkout(self) -> None:
+        repo = self.make_repo(gitignore=False, files={'.gitignore': '__pycache__/\n.venv/\n'})
+        venv = repo / '.venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True)
+        prefix = subprocess.run([str(venv / 'bin/python'), '-c', 'import sys; print(sys.prefix)'], check=True,
+                                capture_output=True, text=True).stdout.strip()
+        work = self.root / 'work'
+        proc = subprocess.run([str(venv / 'bin/python'), str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
+                               '--work', str(work), '--python-path', 'src'], cwd=repo, env=self.env,
+                              capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, (
+            f'sweep.py: refused: the Python running sweep.py ({os.path.realpath(prefix)}) is a virtualenv inside the '
+            'checkout; the old side must not load it. Create the venv outside the checkout and rerun with its '
+            'python.\n'))
+        self.assertFalse(work.exists())
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+
+    def test_help_says_what_exit_1_means(self) -> None:
+        proc = subprocess.run([sys.executable, str(SWEEP), '--help'], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('the sweep worked and found changes; decide every group and warning, then record',
+                      ' '.join(proc.stdout.split()))
+
+    def test_final_lines_name_the_gate_the_audit_and_how_to_sweep_again(self) -> None:
+        repo = self.make_repo('flat', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
+        out = proc.stdout
+        self.assertIn('exit 1: the sweep worked and found changes; decide every group and warning, then record', out)
+        self.assertIn(f'one brief per run/ group in {work / "briefs"}', out)
+        self.assertIn(f'to sweep again after fixing code: commit the fix, remove the old worktree (git worktree remove '
+                      f'{shlex.quote(str(old_root))}), and sweep into a new --work folder', out)
+        self.assertIn(f'check the hand-back by itself: python3 {CHECKPOINTS / "audit.py"} --handback {work}', out)
+        self.assertIn("the last line records the sweep with full-send's merge gate from tstack "
+                      '(skills/full-send/scripts/gate)', out)
+        self.assertIn('if the gate refuses, fix what it names and sweep again', out)
+
+
 if __name__ == '__main__':
     unittest.main()

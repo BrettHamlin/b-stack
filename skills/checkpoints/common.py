@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -38,6 +39,141 @@ def stage_base(event_name: str, contract_names: Any = ()) -> str:
 
 class CheckpointsError(Exception):
     pass
+
+
+# The checkpoints tools' own files, which may sit in a forbidden root when b-stack sweeps itself and are not the
+# code under test: exactly these files, and the folders the tools themselves put on sys.path.
+TOOL_DIR = Path(__file__).resolve().parent
+TOOL_FILES = tuple(TOOL_DIR / f for f in (
+    'capture_py.py', 'common.py', 'generator/__init__.py', 'generator/generate.py', 'generator/shape.py',
+    'generator/coverage_loop.py', 'generator/mutate.py', 'generator/shrink.py'))
+TOOL_PATH_ENTRIES = (TOOL_DIR, TOOL_DIR.parent, TOOL_DIR.parent / 'fingerprint', TOOL_DIR / 'generator')
+
+
+def _file_id(path: Any) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+class RootGuard:
+    """Catch accidental leakage of the PR's code into the old side: fail if this process uses code from inside a
+    forbidden root (the PR head checkout).
+
+    check() looks at every sys.path entry, every sys.meta_path finder and sys.path_hooks entry (by the file of the
+    module that defines it, which catches editable-install finders), and every loaded module (by __file__,
+    __spec__.origin, and the co_filename of its module-level functions and class methods). Call it once after site
+    startup, so .pth effects are visible, and again before writing output. Containment is decided by filesystem
+    identity: the candidate's resolved ancestors are compared with the root by (st_dev, st_ino), so symlinks,
+    /tmp and /private/tmp, and case aliases on a case-insensitive volume all count.
+
+    It is not a sandbox against a hostile PR author. It does not see code run from a string with exec, files opened
+    with os.open and dir_fd, subprocesses, native code, or data files the old code reads."""
+
+    def __init__(self, root: str) -> None:
+        self.root = Path(root)
+        self.root_id = _file_id(root)
+        if self.root_id is None:
+            raise CheckpointsError(f'--forbid-root {root} does not exist')
+        self.exempt_files = {i for i in map(_file_id, TOOL_FILES) if i}
+        self.exempt_entries = {i for i in map(_file_id, TOOL_PATH_ENTRIES) if i}
+        self._inside_by_id: dict[tuple[int, int], bool] = {}
+
+    def inside(self, raw: Any) -> str | None:
+        """The resolved path when raw names something inside the root (and not an exempt tool file), else None."""
+        try:
+            text = os.fsdecode(raw)
+        except TypeError:
+            return None
+        if not text or text.startswith('<'):
+            return None
+        node = Path(os.path.realpath(text))
+        while _file_id(node) is None:  # a path that no longer exists: judge it by its nearest existing ancestor
+            if node.parent == node:
+                return None
+            node = node.parent
+        if _file_id(node) in self.exempt_files:
+            return None
+        seen: list[tuple[int, int]] = []
+        result = False
+        while True:
+            key = _file_id(node)
+            if key is None:
+                break
+            if key in self._inside_by_id:
+                result = self._inside_by_id[key]
+                break
+            seen.append(key)
+            if key == self.root_id:
+                result = True
+                break
+            if node.parent == node:
+                break
+            node = node.parent
+        for key in seen:
+            self._inside_by_id[key] = result
+        return str(Path(os.path.realpath(text))) if result else None
+
+    @staticmethod
+    def _defining_file(obj: Any) -> str | None:
+        """The file that defines an import finder or path hook: its code for a function or method, else its
+        class's module."""
+        func = getattr(obj, '__func__', obj)
+        code = getattr(func, '__code__', None)
+        if code is not None:
+            return getattr(code, 'co_filename', None)
+        cls = obj if isinstance(obj, type) else type(obj)
+        return getattr(sys.modules.get(getattr(cls, '__module__', '') or ''), '__file__', None)
+
+    def _module_places(self, mod: Any) -> list[str]:
+        places = [getattr(mod, '__file__', None), getattr(getattr(mod, '__spec__', None), 'origin', None)]
+        try:
+            values = list(vars(mod).values())
+        except TypeError:
+            values = []
+        for value in values:
+            code = getattr(value, '__code__', None)
+            if code is not None:
+                places.append(getattr(code, 'co_filename', None))
+            elif isinstance(value, type):
+                try:
+                    members = list(vars(value).values())
+                except TypeError:
+                    members = []
+                for member in members:
+                    func = getattr(member, '__func__', member)
+                    code = getattr(func, '__code__', None)
+                    if code is not None:
+                        places.append(getattr(code, 'co_filename', None))
+        return [p for p in places if isinstance(p, str)]
+
+    def check(self, when: str) -> None:
+        """Raise CheckpointsError naming the first use of the root found now (when: 'at start' or 'before writing')."""
+        hits: list[tuple[str, str]] = []
+
+        def note(found: str | None, how: str) -> None:
+            if found and all(found != h for h, _ in hits):
+                hits.append((found, how))
+
+        for entry in list(sys.path):
+            if entry and _file_id(entry) not in self.exempt_entries:
+                note(self.inside(entry), 'has on sys.path')
+        for finder in list(sys.meta_path) + list(sys.path_hooks):
+            note(self.inside(self._defining_file(finder)), 'uses an import finder or path hook from')
+        checked: set[str] = set()
+        for mod in list(sys.modules.values()):
+            for place in self._module_places(mod):
+                if place not in checked:
+                    checked.add(place)
+                    note(self.inside(place), 'loaded code from')
+        if hits:
+            path, how = hits[0]
+            more = f'; also {", ".join(h for h, _ in hits[1:4])}' if len(hits) > 1 else ''
+            raise CheckpointsError(
+                f'old-side code {how} {path}, which is inside the forbidden root {self.root} (--forbid-root), '
+                f'found {when}: the PR\'s code leaked into the old side{more}')
 
 
 def parse_ignore_path(pattern: str) -> list[str]:
