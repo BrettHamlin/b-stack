@@ -11,6 +11,9 @@ Repeated calls to the same checkpoint within one input become name#1, name#2, ..
 If a checkpoint raises, its error is recorded and that input stops. If the entry
 raises outside any checkpoint, the error is recorded on a final "__entry__" checkpoint.
 
+Under verify.py --cmd (CHECKPOINTS_CONTRACT names this contract) no verify stamp is required, and
+CHECKPOINTS_PERTURB perturbs a plain return stage live; the sidecar's perturb_mode says which.
+
 Exit 0 on success, 2 on usage or input error.
 """
 from __future__ import annotations
@@ -81,11 +84,22 @@ class _RunState:
         # changed control flow, so the input's events are replaced with one marker per old event.
         self.feeding_changed: str | None = None
         self.not_isolated: dict[str, str] = {}
+        self.recorded_only_perturbs = 0
 
 
 class _NestedCallAbort(BaseException):
     """Raised inside an isolated run when a checkpointed call starts inside another one. A BaseException, so
     the code under test cannot swallow it with `except Exception`."""
+
+
+# Real values perturb_serialized_value can change in place of their recorded form, so a perturbation
+# under CHECKPOINTS_PERTURB reaches later stages. Anything else is perturbed in the recording only.
+_LIVE_PERTURB_TYPES = (type(None), bool, int, float, str, list, dict)
+
+
+def live_perturb_stage(spec: dict[str, Any] | None) -> bool:
+    """True when CHECKPOINTS_PERTURB on this stage changes the returned value, not just the recording."""
+    return bool(spec) and spec.get('capture', 'return') == 'return' and not spec.get('view') and not spec.get('ignore')
 
 
 def _is_plain_json_value(value: Any) -> bool:
@@ -330,8 +344,14 @@ def capture_records(
     coverage_base_dir: Path | None = None,
     isolated_from_map: dict[str, list[dict[str, Any]]] | None = None,
     not_isolated_out: dict[str, str] | None = None,
+    perturb_mode_out: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run contract['entry'] over inputs while recording all configured checkpoints."""
+    """Run contract['entry'] over inputs while recording all configured checkpoints.
+
+    With perturb_spec (CHECKPOINTS_PERTURB), a stage that live_perturb_stage accepts has its real
+    return value perturbed and passed on; otherwise only the recorded value changes. The mode used
+    ("live" only when every perturbation was live) goes in perturb_mode_out['mode'].
+    """
     entry_dotted = contract['entry']
     input_field = contract['input']
     cp_specs = contract['checkpoints']
@@ -360,6 +380,7 @@ def capture_records(
             capture_spec = spec.get('capture', 'return')
             view_spec = spec.get('view')
             ignore_paths = spec.get('ignore')
+            live_capable = live_perturb_stage(spec)
 
             @functools.wraps(fn)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -433,17 +454,23 @@ def capture_records(
                 if capture_spec == 'return' and name in state.perturb:
                     result = state.perturb[name](result)
                 if not state.error_recorded:
+                    state.perturb_counts[name] = state.perturb_counts.get(name, 0) + 1
+                    env_hit = False
+                    if state.perturb_spec is not None and name not in state.perturb_serialized:
+                        p_name, p_occ = state.perturb_spec
+                        env_hit = p_name == name and (p_occ is None or p_occ == state.perturb_counts[name])
+                    live_hit = env_hit and live_capable and type(result) in _LIVE_PERTURB_TYPES
+                    if live_hit:
+                        result = perturb_serialized_value(result)
                     captured = _extract_captured(fn, capture_spec, args, kwargs, result)
                     viewed = apply_view(captured, view_spec)
                     serialized = serialize(viewed, max_depth=state.max_depth)
                     serialized = apply_ignore(serialized, ignore_paths)
-                    state.perturb_counts[name] = state.perturb_counts.get(name, 0) + 1
                     if name in state.perturb_serialized:
                         serialized = state.perturb_serialized[name](serialized)
-                    elif state.perturb_spec is not None:
-                        p_name, p_occ = state.perturb_spec
-                        if p_name == name and (p_occ is None or p_occ == state.perturb_counts[name]):
-                            serialized = perturb_serialized_value(serialized)
+                    elif env_hit and not live_hit:
+                        serialized = perturb_serialized_value(serialized)
+                        state.recorded_only_perturbs += 1
                     ev = {
                         'name': name,
                         'value': serialized,
@@ -535,6 +562,7 @@ def capture_records(
         tracer = _make_tracer() if coverage_out is not None else None
 
         results: list[dict[str, Any]] = []
+        recorded_only_perturbs = 0
         for idx, rec in enumerate(inputs, 1):
             if input_field not in rec:
                 raise CheckpointsError(f'input record {rec["id"]!r} (row {idx}): missing field {input_field!r}')
@@ -580,10 +608,15 @@ def capture_records(
                 for nm, reason in state.not_isolated.items():
                     not_isolated_out.setdefault(nm, reason)
 
+            recorded_only_perturbs += state.recorded_only_perturbs
             result = {'id': rec['id'], 'checkpoints': number_checkpoints(state.events)}
             if state.nested:
                 result['nested'] = True
             results.append(result)
+
+        if perturb_spec is not None and perturb_mode_out is not None:
+            live = live_perturb_stage(spec_by_name.get(perturb_spec[0])) and recorded_only_perturbs == 0
+            perturb_mode_out['mode'] = 'live' if live else 'recorded'
 
         if coverage_out is not None:
             coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs, base_dir=coverage_base_dir))
@@ -678,6 +711,17 @@ def _check_verify_stamp(contract_path: str | Path, c_sha: str) -> str:
     return sha256_file(stamp_file)
 
 
+def _run_by_verify(contract_path: str | Path) -> bool:
+    """True when verify.py --cmd runs this capture: CHECKPOINTS_CONTRACT names this same contract."""
+    env_contract = os.environ.get('CHECKPOINTS_CONTRACT')
+    if not env_contract:
+        return False
+    try:
+        return Path(env_contract).resolve() == Path(contract_path).resolve()
+    except OSError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Capture checkpoint values from a Python target.')
     parser.add_argument('contract', help='Path to checkpoints.json')
@@ -698,7 +742,13 @@ def main(argv: list[str] | None = None) -> int:
         contract = load_contract(args.contract)
         c_sha = contract_sha(args.contract)
         stamp_sha: str | None = None
-        if not args.unverified:
+        if _run_by_verify(args.contract):
+            # verify.py --cmd is writing the stamp this run checks against, so none is required yet.
+            try:
+                stamp_sha = _check_verify_stamp(args.contract, c_sha)
+            except CheckpointsError:
+                stamp_sha = None
+        elif not args.unverified:
             stamp_sha = _check_verify_stamp(args.contract, c_sha)
         else:
             stamp_file = verify_stamp_path(args.contract)
@@ -735,10 +785,12 @@ def main(argv: list[str] | None = None) -> int:
                         cov_base = Path(stamp_cwd).resolve()
                 except (OSError, json.JSONDecodeError):
                     pass
+        perturb_mode: dict[str, str] = {}
         records = capture_records(
             contract,
             inputs,
             perturb_spec=env_perturb,
+            perturb_mode_out=perturb_mode,
             coverage_out=cov_data,
             coverage_base_dir=cov_base,
             isolated_from_map=isolated_from_map,
@@ -775,6 +827,8 @@ def main(argv: list[str] | None = None) -> int:
                 meta['coverage'] = cov_data
             if args.unverified:
                 meta['unverified'] = True
+            if 'mode' in perturb_mode:
+                meta['perturb_mode'] = perturb_mode['mode']
             meta_path(args.out).write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         except OSError as exc:
             print(f'capture_py.py: cannot write {args.out}: {exc}', file=sys.stderr)
