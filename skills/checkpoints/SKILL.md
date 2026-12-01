@@ -63,6 +63,7 @@ Inputs are JSONL, one object per line with a string `id`, the field named by `in
   - `ignore` (optional): field paths to drop after serialization (dot-separated segments, `*` for any dict key, `[]` for list items, e.g. `"items[].timestamp"`, `"*.secret"`).
 - `ignore` (optional, top level): paths dropped at every checkpoint before per-checkpoint `ignore`. Use it for noise that rides along with an object from stage to stage (ids, caches, timestamps), **noting that a top-level `ignore` disables isolated-stage feeding for every stage** (prefer per-stage `ignore` where you want later stages isolated).
 - `serialize`: optional `{"max_depth": N}` (default `6`).
+- `sweep_paths` (optional, top level): repo paths the contract covers; full-send's gate reads it to require a regression sweep only when one changes. The checkpoint tools ignore it.
 
 Cross-language limits:
 - Integers above `2^53`: IEEE-754 doubles (e.g. TypeScript `number`) round integers past `2^53`; `record.ts` writes the exact digits the double holds so a rounding difference surfaces rather than hiding behind shortest-form printing.

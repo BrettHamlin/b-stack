@@ -1,4 +1,5 @@
 {
+  "sweep_paths": ["skills/fingerprint/fingerprint.py"],
   "entry": "fp_entry.run_batch",
   "input": "batch",
   "isolation": "none",
