@@ -4670,6 +4670,41 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(values, [['parse', []], ['total', 1]])
         self.assertEqual(meta.get('perturb_mode'), 'recorded')
 
+    def test_live_set_perturbation_tie_falls_back_to_recorded_under_any_seed(self) -> None:
+        # "nan" and NaN serialize alike, so which one sorts last would come from iteration order:
+        # a tie at the last place is perturbed in the recording, the same under every hash seed.
+        pkg, contract, inputs = self._cmd_pipe('tie', 'def parse(x):\n    return frozenset({"nan", float("nan")})\n',
+                                               'def total(s):\n    return len(s)\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+        seen = set()
+        for seed in ('0', '1', '2', '3', '4', '5'):
+            out = self.root / 'tie' / f'out{seed}.jsonl'
+            proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                                   '--path', str(pkg), '-o', str(out), '--unverified'],
+                                  env=dict(env, PYTHONHASHSEED=seed, CHECKPOINTS_PERTURB='parse'),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            meta = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
+            seen.add((out.read_text(encoding='utf-8'), meta.get('perturb_mode')))
+        self.assertEqual(len(seen), 1, seen)
+        recording, mode = seen.pop()
+        self.assertEqual(mode, 'recorded')
+        first = json.loads(recording.splitlines()[0])
+        self.assertEqual([c['value'] for c in first['checkpoints']], [['nan'], 2])
+
+    def test_live_set_perturbation_orders_elements_at_recorded_depth(self) -> None:
+        # With max_depth 1 the tuple is recorded as "<max_depth:tuple>", which sorts before "a",
+        # so "a" is the element to drop (at depth 0 the tuple, [1], would sort last instead).
+        pkg, contract, inputs = self._cmd_pipe('depth', 'def parse(x):\n    return frozenset({(1,), "a"})\n',
+                                               'def total(s):\n    return len(s)\n')
+        data = json.loads(contract.read_text(encoding='utf-8'))
+        contract.write_text(json.dumps({**data, 'serialize': {'max_depth': 1}}), encoding='utf-8')
+        out = self.root / 'depth' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', ['<max_depth:tuple>']], ['total', 1]])
+        self.assertEqual(meta.get('perturb_mode'), 'live')
+
     def test_verify_cmd_wrapping_capture_py_is_live_without_bootstrap_stamp(self) -> None:
         # verify.py --cmd around capture_py.py, with no earlier stamp, localizes both stages live,
         # catches a leak between inputs, and the resulting capture passes the audit.

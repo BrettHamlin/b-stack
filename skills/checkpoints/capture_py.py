@@ -92,9 +92,19 @@ class _NestedCallAbort(BaseException):
     the code under test cannot swallow it with `except Exception`."""
 
 
+class _NoLivePerturbation(Exception):
+    """The real value has no deterministic live perturbation; perturb the recorded value instead."""
+
+
 def _last_in_serialized_order(items: Any, max_depth: int) -> Any:
-    """The set element that sorts last by canonical JSON of its serialized form, as sets are recorded."""
-    return max(items, key=lambda item: canonical_json(serialize(item, max_depth=max_depth)))
+    """The set element that sorts last by canonical JSON of its serialized form, keyed at the depth the
+    recorder serializes a returned set's elements (1). A tie for last would leave the choice to
+    iteration order, so it raises _NoLivePerturbation."""
+    keyed = sorted(((canonical_json(serialize(item, max_depth=max_depth, _depth=1)), idx, item)
+                    for idx, item in enumerate(items)), key=lambda t: t[0])
+    if len(keyed) > 1 and keyed[-1][0] == keyed[-2][0]:
+        raise _NoLivePerturbation
+    return keyed[-1][2]
 
 
 def _perturb_real_value(value: Any, max_depth: int) -> Any:
@@ -152,13 +162,16 @@ def perturb_live_value(value: Any, *, max_depth: int = DEFAULT_MAX_DEPTH) -> tup
     """Perturb a stage's real return value for verify.py --path and CHECKPOINTS_PERTURB alike.
 
     Returns (perturbed, True), or (value, False) when the value cannot change in place (a non-finite
-    float, or a perturbation whose serialized form is unchanged, like dropping NaN from a set), so the
-    caller perturbs the recorded value instead (FORMAT.md).
+    float, a set whose last element ties with another, or a perturbation whose serialized form is
+    unchanged, like dropping NaN from a set), so the caller perturbs the recorded value instead (FORMAT.md).
     """
     if isinstance(value, float) and not math.isfinite(value):
         return value, False
     before = canonical_json(serialize(value, max_depth=max_depth))
-    perturbed = _perturb_real_value(value, max_depth)
+    try:
+        perturbed = _perturb_real_value(value, max_depth)
+    except _NoLivePerturbation:
+        return value, False
     if canonical_json(serialize(perturbed, max_depth=max_depth)) == before:
         return value, False
     return perturbed, True
