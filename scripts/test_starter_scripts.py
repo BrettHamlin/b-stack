@@ -6041,8 +6041,8 @@ class CheckpointsTests(unittest.TestCase):
                     val id = row["id"]!!.asString()
                     val x = row["x"]!!.asInt()
                     rec.begin(id)
-                    val a = rec.checkpoint("s1", linkedMapOf("v" to (x + sharedBias)))
-                    val b = rec.checkpoint("s2", linkedMapOf("total" to (((a["v"] as? Int) ?: 0) * 2)))
+                    val a = rec.checkpoint("s1", mapOf("v" to (x + sharedBias)))
+                    val b = rec.checkpoint("s2", mapOf("total" to (((a["v"] as? Int) ?: 0) * 2)))
                     sharedBias = (b["total"] as? Int) ?: -1
                     rec.confirmEntry(true)
                     rec.end()
@@ -8303,6 +8303,28 @@ class CheckpointsTests(unittest.TestCase):
         aud = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), str(run_d), '--json'],
                              cwd=str(self.root), env=py_env, capture_output=True, text=True)
         self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+
+    def test_capture_py_no_path_handles_non_dict_stamp_file(self) -> None:
+        # Nit: a no-path capture_py --unverified --no-coverage run must not crash when a leftover
+        # stamp file contains a non-dict JSON value like [].
+        proj = self.root / 'badstamp_proj'
+        proj.mkdir()
+        (proj / 'bs_mod.py').write_text('def step(x):\n    return x + 1\ndef run(x):\n    return step(x)\n', encoding='utf-8')
+        inp = self.write_jsonl('badstamp_proj/inputs.jsonl', [{'id': 'i1', 'x': 1}])
+        contract = proj / 'checkpoints.json'
+        contract.write_text(json.dumps({
+            'entry': 'bs_mod.run', 'input': 'x',
+            'checkpoints': [{'name': 'step', 'target': 'bs_mod.step', 'why': 'adds 1'}],
+        }), encoding='utf-8')
+        (proj / 'checkpoints.json.verified.json').write_text('[]\n', encoding='utf-8')
+        py_env = dict(os.environ, PYTHONPATH=str(proj))
+        out_p = proj / 'out.jsonl'
+        p = subprocess.run(
+            [sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inp),
+             '--unverified', '--no-coverage', '-o', str(out_p)],
+            cwd=str(proj), env=py_env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
 if __name__ == '__main__':

@@ -606,7 +606,8 @@ def main(argv: list[str] | None = None) -> int:
             stamp_file = verify_stamp_path(args.contract)
             if stamp_file.is_file():
                 try:
-                    stamp_cwd = json.loads(stamp_file.read_text(encoding='utf-8')).get('cmd_cwd')
+                    stamp_obj = json.loads(stamp_file.read_text(encoding='utf-8'))
+                    stamp_cwd = stamp_obj.get('cmd_cwd') if isinstance(stamp_obj, dict) else None
                     if isinstance(stamp_cwd, str) and stamp_cwd:
                         cov_base = Path(stamp_cwd).resolve()
                 except (OSError, json.JSONDecodeError):

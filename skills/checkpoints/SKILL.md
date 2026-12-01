@@ -143,7 +143,7 @@ Refuses to run without a passing `<contract>.verified.json` matching the contrac
 
 ### TypeScript (`record.ts`)
 
-Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Use the pinned Node from `starters/typescript/template/tools.toml` in your cache folder (works directly with unflagged native type stripping on Node >= 23.6 or >= 22.18; Node 22.6 to 22.17 need `--experimental-strip-types`; note type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies:
+Copy `record.ts` next to your harness (or import it by path; relative paths resolve from `cmd_cwd`). Use the pinned Node from `starters/typescript/template/tools.toml` in your cache folder (works directly with unflagged native type stripping on Node >= 23.6 or >= 22.18; Node 22.6 to 22.17 need `--experimental-strip-types`; note type stripping rejects TS `enum`, `namespace`, and parameter properties; in a compiled TS project enable `allowImportingTsExtensions` or bundle; Node >= 21 provides `JSON.rawJSON` for exact digits past `2^53`; b-stack pins Node 26 in `starters/typescript/template/tools.toml`) or Bun with no dependencies. Past `2^53`, TypeScript writes integral values as integer digits; if the old side holds floats there, compare through a `view` (e.g. convert to string on both sides):
 
 ```ts
 import * as fs from "node:fs";

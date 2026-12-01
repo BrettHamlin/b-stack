@@ -603,13 +603,6 @@ fun applyIgnore(value: JsonValue, patterns: List<String>): JsonValue {
     return out
 }
 
-private data class LivePerturbResult<out T>(val ok: Boolean, val value: T)
-
-private fun <T : Any> checkedLive(value: T, next: Any): LivePerturbResult<T> {
-    if (next.javaClass != value.javaClass) return LivePerturbResult(false, value)
-    return LivePerturbResult(true, value.javaClass.cast(next))
-}
-
 private fun <K, V> copyTreeMapWithout(orig: TreeMap<K, V>, dropKey: Any?): TreeMap<K, V> {
     val copy = TreeMap<K, V>(orig.comparator())
     for ((k, v) in orig) {
@@ -618,34 +611,36 @@ private fun <K, V> copyTreeMapWithout(orig: TreeMap<K, V>, dropKey: Any?): TreeM
     return copy
 }
 
-private fun <T> perturbLive(value: T): LivePerturbResult<T> {
-    if (value == null) return LivePerturbResult(false, value)
+private fun perturbLiveRaw(value: Any?): Any? {
+    if (value == null) return null
     return when (value) {
-        is Boolean -> checkedLive(value, !value)
-        is Byte -> if (value == Byte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1).toByte())
-        is Short -> if (value == Short.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1).toShort())
-        is Int -> if (value == Int.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1)
-        is Long -> if (value == Long.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1L)
-        is UByte -> if (value == UByte.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1u).toUByte())
-        is UShort -> if (value == UShort.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, (value + 1u).toUShort())
-        is UInt -> if (value == UInt.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1u)
-        is ULong -> if (value == ULong.MAX_VALUE) LivePerturbResult(false, value) else checkedLive(value, value + 1uL)
-        is Double -> if (value.isFinite() && (value + 1.0).isFinite()) checkedLive(value, value + 1.0) else LivePerturbResult(false, value)
-        is Float -> if (value.isFinite() && (value + 1.0f).isFinite()) checkedLive(value, value + 1.0f) else LivePerturbResult(false, value)
-        is String -> checkedLive(value, value + "x")
+        is Boolean -> !value
+        is Byte -> if (value == Byte.MAX_VALUE) null else (value + 1).toByte()
+        is Short -> if (value == Short.MAX_VALUE) null else (value + 1).toShort()
+        is Int -> if (value == Int.MAX_VALUE) null else value + 1
+        is Long -> if (value == Long.MAX_VALUE) null else value + 1L
+        is UByte -> if (value == UByte.MAX_VALUE) null else (value + 1u).toUByte()
+        is UShort -> if (value == UShort.MAX_VALUE) null else (value + 1u).toUShort()
+        is UInt -> if (value == UInt.MAX_VALUE) null else value + 1u
+        is ULong -> if (value == ULong.MAX_VALUE) null else value + 1uL
+        is Double -> if (value.isFinite() && (value + 1.0).isFinite()) value + 1.0 else null
+        is Float -> if (value.isFinite() && (value + 1.0f).isFinite()) value + 1.0f else null
+        is String -> value + "x"
         is List<*> -> {
-            if (value.isEmpty()) return LivePerturbResult(false, value)
+            if (value.isEmpty()) return null
             val cls = value.javaClass
             when {
-                cls == ArrayList::class.java -> checkedLive(value, ArrayList(value.dropLast(1)))
-                cls == LinkedList::class.java -> checkedLive(value, LinkedList(value.dropLast(1)))
+                cls == ArrayList::class.java -> ArrayList(value.dropLast(1))
+                cls == LinkedList::class.java -> LinkedList(value.dropLast(1))
                 cls.name == "java.util.Arrays\$ArrayList" ->
-                    checkedLive(value, Arrays.asList(*value.dropLast(1).toTypedArray()))
-                else -> LivePerturbResult(false, value)
+                    Arrays.asList(*value.dropLast(1).toTypedArray())
+                cls.name == "java.util.Collections\$SingletonList" ->
+                    java.util.Collections.emptyList<Any?>()
+                else -> null
             }
         }
         is Map<*, *> -> {
-            if (value.isEmpty() || !value.keys.all { it is String }) return LivePerturbResult(false, value)
+            if (value.isEmpty() || !value.keys.all { it is String }) return null
             val strKeys = value.keys.map { it as String }
             val dropKey = strKeys.sortedWith(codePointComparator).last()
             val cls = value.javaClass
@@ -653,18 +648,20 @@ private fun <T> perturbLive(value: T): LivePerturbResult<T> {
                 cls == LinkedHashMap::class.java -> {
                     val copy = LinkedHashMap<Any?, Any?>()
                     for ((k, v) in value) if (k != dropKey) copy[k] = v
-                    checkedLive(value, copy)
+                    copy
                 }
                 cls == HashMap::class.java -> {
                     val copy = HashMap<Any?, Any?>()
                     for ((k, v) in value) if (k != dropKey) copy[k] = v
-                    checkedLive(value, copy)
+                    copy
                 }
-                cls == TreeMap::class.java -> checkedLive(value, copyTreeMapWithout(value as TreeMap<*, *>, dropKey))
-                else -> LivePerturbResult(false, value)
+                cls == TreeMap::class.java -> copyTreeMapWithout(value as TreeMap<*, *>, dropKey)
+                cls.name == "java.util.Collections\$SingletonMap" ->
+                    java.util.Collections.emptyMap<Any?, Any?>()
+                else -> null
             }
         }
-        else -> LivePerturbResult(false, value)
+        else -> null
     }
 }
 
@@ -988,13 +985,15 @@ class CheckpointRecorder {
         return isolatedReason ?: "not isolated"
     }
 
-    private fun <T> recordCheckpointInternal(
+    @PublishedApi
+    internal fun <T> recordCheckpointInternal(
         name: String,
         value: T,
         error: String?,
         isolated: Boolean?,
         isolatedReason: String?,
         view: ((T) -> Any?)? = null,
+        acceptLive: (Any) -> T?,
     ): T {
         check(currentId != null) { "checkpoint() called before begin(id)" }
         val unisolated = isolated == false
@@ -1043,15 +1042,16 @@ class CheckpointRecorder {
                 recorded = perturbSerialized(cleanSerialized)
                 perturbMode = "recorded"
             } else {
-                val live = perturbLive(value)
-                if (live.ok) {
-                    var liveSerialized = serializeCheckpointValue(live.value, maxDepth = maxDepth)
+                val rawNext = perturbLiveRaw(value)
+                val liveNext = if (rawNext != null) acceptLive(rawNext) else null
+                if (liveNext != null) {
+                    var liveSerialized = serializeCheckpointValue(liveNext, maxDepth = maxDepth)
                     if (patterns.isNotEmpty()) {
                         liveSerialized = applyIgnore(liveSerialized, patterns)
                     }
                     if (canonicalJson(liveSerialized) != canonicalJson(cleanSerialized)) {
                         recorded = liveSerialized
-                        returned = live.value
+                        returned = liveNext
                         if (perturbMode != "recorded") {
                             perturbMode = "live"
                         }
@@ -1079,47 +1079,91 @@ class CheckpointRecorder {
         return returned
     }
 
-    fun <T> stage(
+    @PublishedApi
+    internal fun recordStageError(
+        name: String,
+        err: Throwable,
+        isolated: Boolean?,
+        isolatedReason: String?,
+        hasView: Boolean,
+    ) {
+        val unisolated = isolated == false
+        val isoReason = resolveIsolatedReason(isolated, isolatedReason)
+        if (unisolated && name !in notIsolatedByName) {
+            notIsolatedByName[name] = isoReason
+        }
+        val isoEventFlag: Boolean? = if (isolated == true) true else if (unisolated) false else null
+        currentCallCounts[name] = (currentCallCounts[name] ?: 0) + 1
+        hasError = true
+        currentEvents.add(
+            CheckpointEvent(
+                name = name,
+                value = JsonValue.Null,
+                error = errorText(err),
+                isolated = isoEventFlag,
+                isolatedReason = if (unisolated) isoReason else null,
+                view = if (hasView) true else null,
+            )
+        )
+    }
+
+    inline fun <reified T> stage(
         name: String,
         isolated: Boolean? = null,
         isolatedReason: String? = null,
-        view: ((T) -> Any?)? = null,
+        noinline view: ((T) -> Any?)? = null,
         block: () -> T,
     ): T {
         return try {
             val value = block()
-            recordCheckpointInternal(name, value, error = null, isolated = isolated, isolatedReason = isolatedReason, view = view)
-        } catch (err: Throwable) {
-            val unisolated = isolated == false
-            val isoReason = resolveIsolatedReason(isolated, isolatedReason)
-            if (unisolated && name !in notIsolatedByName) {
-                notIsolatedByName[name] = isoReason
-            }
-            val isoEventFlag: Boolean? = if (isolated == true) true else if (unisolated) false else null
-            currentCallCounts[name] = (currentCallCounts[name] ?: 0) + 1
-            hasError = true
-            currentEvents.add(
-                CheckpointEvent(
-                    name = name,
-                    value = JsonValue.Null,
-                    error = errorText(err),
-                    isolated = isoEventFlag,
-                    isolatedReason = if (unisolated) isoReason else null,
-                    view = if (view != null) true else null,
-                )
+            recordCheckpointInternal(
+                name = name,
+                value = value,
+                error = null,
+                isolated = isolated,
+                isolatedReason = isolatedReason,
+                view = view,
+                acceptLive = { next -> next as? T },
             )
+        } catch (err: Throwable) {
+            recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
             throw err
         }
     }
 
-    fun <T> checkpoint(
+    fun checkpoint(
+        name: String,
+        value: Nothing?,
+        error: String? = null,
+        isolated: Boolean? = null,
+        isolatedReason: String? = null,
+        view: ((Nothing?) -> Any?)? = null,
+    ): Nothing? = recordCheckpointInternal(
+        name = name,
+        value = null,
+        error = error,
+        isolated = isolated,
+        isolatedReason = isolatedReason,
+        view = view,
+        acceptLive = { null },
+    )
+
+    inline fun <reified T> checkpoint(
         name: String,
         value: T,
         error: String? = null,
         isolated: Boolean? = null,
         isolatedReason: String? = null,
-        view: ((T) -> Any?)? = null,
-    ): T = recordCheckpointInternal(name, value, error = error, isolated = isolated, isolatedReason = isolatedReason, view = view)
+        noinline view: ((T) -> Any?)? = null,
+    ): T = recordCheckpointInternal(
+        name = name,
+        value = value,
+        error = error,
+        isolated = isolated,
+        isolatedReason = isolatedReason,
+        view = view,
+        acceptLive = { next -> next as? T },
+    )
 
     private fun numberCheckpoints(events: List<CheckpointEvent>): List<CheckpointEvent> {
         val totals = LinkedHashMap<String, Int>()
