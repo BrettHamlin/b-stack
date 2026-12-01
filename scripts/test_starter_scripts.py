@@ -8391,10 +8391,11 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(clean_cps, {'s1': 10, 's2': 20})
         self.assertEqual(pert_cps, {'s1': 11, 's2': 22})
 
-        # (b) & (c) Kotlin erased-generic wrapper + untyped stage("failure") { error("thrown") }
+        # (b) & (c) Kotlin erased-generic wrapper + Nothing-typed stage calls (standalone, runCatching, stored () -> Nothing, explicit Nothing return)
         java_bin2, kt_jar = self._compile_kotlin_harness('kotlin_generic_and_nothing', '''
             fun <T> wrapCheckpoint(rec: CheckpointRecorder, x: T): T = rec.checkpointAny("s1", x)
             fun <T> wrapStage(rec: CheckpointRecorder, fn: () -> T): T = rec.stageAny("s2", block = fn)
+            fun failExplicit(rec: CheckpointRecorder): Nothing = rec.stage("explicit_nothing") { error("dead") }
             fun main(args: Array<String>) {
                 val rec = CheckpointRecorder.shared
                 rec.setContract(args[0])
@@ -8413,6 +8414,28 @@ class CheckpointsTests(unittest.TestCase):
                 }
                 rec.confirmEntry(true)
                 rec.end()
+                rec.begin("g-3")
+                val rc = runCatching { rec.stage("rc_nothing") { error("rc bad") } }
+                check(rc.isFailure) { "runCatching should capture thrown error" }
+                rec.confirmEntry(true)
+                rec.end()
+                rec.begin("g-4")
+                val f: () -> Nothing = { error("stored bad") }
+                try {
+                    rec.stage("stored_nothing", f)
+                } catch (_: IllegalStateException) {
+                    // expected
+                }
+                rec.confirmEntry(true)
+                rec.end()
+                rec.begin("g-5")
+                try {
+                    failExplicit(rec)
+                } catch (_: IllegalStateException) {
+                    // expected
+                }
+                rec.confirmEntry(true)
+                rec.end()
                 rec.finish()
             }
         ''')
@@ -8424,6 +8447,12 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual({c['name']: c['value'] for c in kt_recs[0]['checkpoints']}, {'s1': 10, 's2': 20})
         self.assertEqual(kt_recs[1]['checkpoints'][0]['name'], 'failure')
         self.assertEqual(kt_recs[1]['checkpoints'][0]['error'], 'IllegalStateException: thrown')
+        self.assertEqual(kt_recs[2]['checkpoints'][0]['name'], 'rc_nothing')
+        self.assertEqual(kt_recs[2]['checkpoints'][0]['error'], 'IllegalStateException: rc bad')
+        self.assertEqual(kt_recs[3]['checkpoints'][0]['name'], 'stored_nothing')
+        self.assertEqual(kt_recs[3]['checkpoints'][0]['error'], 'IllegalStateException: stored bad')
+        self.assertEqual(kt_recs[4]['checkpoints'][0]['name'], 'explicit_nothing')
+        self.assertEqual(kt_recs[4]['checkpoints'][0]['error'], 'IllegalStateException: dead')
 
 
 if __name__ == '__main__':

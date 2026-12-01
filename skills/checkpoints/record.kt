@@ -1107,8 +1107,17 @@ class CheckpointRecorder {
         )
     }
 
-    @JvmOverloads
-    fun <T> stageAny(
+    // `stage` is non-inline/non-reified so Kotlin calls where T is inferred as `Nothing`
+    // (runCatching { rec.stage("x") { error(...) } }, stored `() -> Nothing`, explicit `: Nothing`),
+    // erased generic wrappers, and Java callers all compile cleanly. On kotlinc 2.4.21, a `reified T`
+    // overload cannot accept `Nothing` and any `() -> Nothing` overload beats `<T> () -> T` for all
+    // lambdas. Live perturbation here checks exact runtime class via `value.javaClass.cast(next)` with
+    // zero unchecked-cast suppressions; typed `checkpoint()` stays `inline reified` so single-entry
+    // `mapOf`/`listOf` wrappers also perturb live to empty collections without suppression.
+    fun <T> stage(name: String, block: () -> T): T =
+        stage(name, isolated = null, isolatedReason = null, view = null, block = block)
+
+    fun <T> stage(
         name: String,
         isolated: Boolean? = null,
         isolatedReason: String? = null,
@@ -1134,32 +1143,14 @@ class CheckpointRecorder {
         }
     }
 
-    @JvmName("stage")
-    fun <T> stageForJava(name: String, block: () -> T): T = stageAny(name, block = block)
-
-    inline fun <reified T> stage(
+    @JvmOverloads
+    fun <T> stageAny(
         name: String,
         isolated: Boolean? = null,
         isolatedReason: String? = null,
-        noinline view: ((T) -> Any?)? = null,
+        view: ((T) -> Any?)? = null,
         block: () -> T,
-    ): T {
-        return try {
-            val value = block()
-            recordCheckpointInternal(
-                name = name,
-                value = value,
-                error = null,
-                isolated = isolated,
-                isolatedReason = isolatedReason,
-                view = view,
-                acceptLive = { next -> next as? T },
-            )
-        } catch (err: Throwable) {
-            recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
-            throw err
-        }
-    }
+    ): T = stage(name, isolated = isolated, isolatedReason = isolatedReason, view = view, block = block)
 
     @JvmOverloads
     fun <T> checkpointAny(
@@ -1344,20 +1335,5 @@ class CheckpointRecorder {
         if (target != null) {
             writeMeta(target)
         }
-    }
-}
-
-fun CheckpointRecorder.stage(
-    name: String,
-    isolated: Boolean? = null,
-    isolatedReason: String? = null,
-    view: ((Nothing) -> Any?)? = null,
-    block: () -> Nothing,
-): Nothing {
-    try {
-        block()
-    } catch (err: Throwable) {
-        recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
-        throw err
     }
 }
