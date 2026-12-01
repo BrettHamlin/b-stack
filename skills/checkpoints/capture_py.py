@@ -29,9 +29,6 @@ from typing import Any, Callable
 from common import (
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
-    NESTED_CALL_REASON,
-    RECURSIVE_CALL_REASON,
-    UNFINISHED_PREVIOUS_REASON,
     add_sys_paths,
     apply_ignore,
     apply_view,
@@ -59,7 +56,6 @@ class _RunState:
         perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
         perturb_spec: tuple[str, int | None] | None = None,
         old_checkpoints: list[dict[str, Any]] | None = None,
-        never_feed: frozenset[str] = frozenset(),
     ) -> None:
         self.max_depth = max_depth
         self.perturb = perturb or {}
@@ -67,15 +63,6 @@ class _RunState:
         self.perturb_spec = perturb_spec
         self.old_checkpoints = old_checkpoints
         self.call_counts: dict[str, int] = {}
-        # Checkpointed calls in progress, and how many times each name has returned or raised, so an
-        # isolated sweep never feeds a stage called inside another one or before its predecessor finished.
-        self.depth = 0
-        self.finished_counts: dict[str, int] = {}
-        # Names never fed in this run, and names whose fed call returned as a different occurrence than it was
-        # entered as (it called itself), which sends the input round again with them in never_feed.
-        self.never_feed = never_feed
-        self.mismatched: set[str] = set()
-        self.not_isolated: dict[str, str] = {}
         self.perturb_counts: dict[str, int] = {}
         self.events: list[dict[str, Any]] = []
         self.error_recorded = False
@@ -97,7 +84,7 @@ def _is_plain_json_value(value: Any) -> bool:
 
 def _recorded_through_view_or_ignore(spec_by_name: dict[str, dict[str, Any]], cp: dict[str, Any]) -> bool:
     """True when a recorded checkpoint value is a view or has ignored paths, so it is not the real value."""
-    spec = spec_by_name.get(_split_numbered(str(cp.get('name', '')), spec_by_name)[0], {})
+    spec = spec_by_name.get(str(cp.get('name', '')).split('#')[0], {})
     return bool(spec.get('view') or spec.get('ignore'))
 
 
@@ -158,34 +145,6 @@ def _find_old_checkpoint_pos(old_cps: list[dict[str, Any]], name: str, call_num:
             if cp.get('name') == name:
                 return idx
     return None
-
-
-def _input_sha(args: tuple[Any, ...], kwargs: dict[str, Any], max_depth: int) -> str | None:
-    """Digest of a call's serialized arguments, or None when serialization cut something off."""
-    ser = {'args': [serialize(a, max_depth=max_depth) for a in args],
-           'kwargs': {k: serialize(v, max_depth=max_depth) for k, v in kwargs.items()}}
-
-    def cut(v: Any) -> bool:
-        if isinstance(v, str):
-            return v.startswith('<cycle:') or v.startswith('<max_depth:')
-        if isinstance(v, list):
-            return any(cut(x) for x in v)
-        if isinstance(v, dict):
-            return any(cut(x) for x in v.values())
-        return False
-
-    return None if cut(ser) else sha256_bytes(canonical_json(ser).encode('utf-8'))
-
-
-def _split_numbered(event_name: str, contract_names: Any) -> tuple[str, int]:
-    """'name#k' -> ('name', k); a plain 'name' is its first call. A contract name is read as written first,
-    so a stage named 'parse#1' is not the first call of 'parse'."""
-    if event_name in contract_names:
-        return event_name, 1
-    base, sep, num = event_name.rpartition('#')
-    if sep and num.isdigit():
-        return base, int(num)
-    return event_name, 1
 
 
 def _extract_captured(fn: Any, capture_spec: str, args: tuple[Any, ...], kwargs: dict[str, Any], result: Any) -> Any:
@@ -389,25 +348,16 @@ def capture_records(
                     return fn(*args, **kwargs)
                 iso_flag: bool | None = None
                 iso_reason: str | None = None
-                entered_as = 0
                 if state.old_checkpoints is not None:
                     state.call_counts[name] = state.call_counts.get(name, 0) + 1
-                    entered_as = state.call_counts[name]
                     pos = _find_old_checkpoint_pos(state.old_checkpoints, name, state.call_counts[name])
                     if pos is None:
                         iso_flag, iso_reason = False, 'checkpoint not found in old capture'
                     elif pos == 0:
                         iso_flag, iso_reason = False, 'no earlier checkpoint'
-                    elif state.depth > 0:
-                        iso_flag, iso_reason = False, NESTED_CALL_REASON
-                    elif name in state.never_feed:
-                        iso_flag, iso_reason = False, RECURSIVE_CALL_REASON
                     else:
                         prev_cp = state.old_checkpoints[pos - 1]
-                        prev_name, prev_num = _split_numbered(prev_cp.get('name', ''), spec_by_name)
-                        if state.finished_counts.get(prev_name, 0) < prev_num:
-                            iso_flag, iso_reason = False, UNFINISHED_PREVIOUS_REASON
-                        elif prev_cp.get('error'):
+                        if prev_cp.get('error'):
                             iso_flag, iso_reason = False, 'previous checkpoint errored'
                         elif _recorded_through_view_or_ignore(spec_by_name, prev_cp):
                             iso_flag, iso_reason = False, 'previous checkpoint is recorded through a view or ignore, not its real value'
@@ -427,17 +377,13 @@ def capture_records(
                             else:
                                 args, kwargs, _ = replaced
                                 iso_flag = True
-                    if iso_flag is False and iso_reason is not None:
-                        state.not_isolated.setdefault(name, iso_reason)
-                input_sha = _input_sha(args, kwargs, state.max_depth)
-                state.depth += 1
+                    if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
+                        not_isolated_out.setdefault(name, iso_reason)
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as exc:
                     if not state.error_recorded:
                         ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc)}
-                        if input_sha is not None:
-                            ev['input_sha'] = input_sha
                         if iso_flag is True:
                             ev['isolated'] = True
                         elif iso_flag is False:
@@ -446,11 +392,6 @@ def capture_records(
                         state.events.append(ev)
                         state.error_recorded = True
                     raise
-                finally:
-                    state.depth -= 1
-                    state.finished_counts[name] = state.finished_counts.get(name, 0) + 1
-                    if iso_flag is True and state.finished_counts[name] != entered_as:
-                        state.mismatched.add(name)
                 if capture_spec == 'return' and name in state.perturb:
                     result = state.perturb[name](result)
                 if not state.error_recorded:
@@ -470,8 +411,6 @@ def capture_records(
                         'value': serialized,
                         'error': None,
                     }
-                    if input_sha is not None:
-                        ev['input_sha'] = input_sha
                     if iso_flag is True:
                         ev['isolated'] = True
                     elif iso_flag is False:
@@ -561,38 +500,27 @@ def capture_records(
             if input_field not in rec:
                 raise CheckpointsError(f'input record {rec["id"]!r} (row {idx}): missing field {input_field!r}')
             old_cps = isolated_from_map.get(rec['id'], []) if isolated_from_map is not None else None
-            never_feed: frozenset[str] = frozenset()
-            while True:
-                state = _RunState(
-                    max_depth=max_depth,
-                    perturb=perturb,
-                    perturb_serialized=perturb_serialized,
-                    perturb_spec=perturb_spec,
-                    old_checkpoints=old_cps,
-                    never_feed=never_feed,
-                )
-                active_state[0] = state
-                arg = copy.deepcopy(rec[input_field])
+            state = _RunState(
+                max_depth=max_depth,
+                perturb=perturb,
+                perturb_serialized=perturb_serialized,
+                perturb_spec=perturb_spec,
+                old_checkpoints=old_cps,
+            )
+            active_state[0] = state
+            arg = copy.deepcopy(rec[input_field])
+            if tracer is not None:
+                sys.settrace(tracer)
+            try:
+                entry_fn(arg)
+            except Exception as exc:
+                if not state.error_recorded:
+                    state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc)})
+                    state.error_recorded = True
+            finally:
                 if tracer is not None:
-                    sys.settrace(tracer)
-                try:
-                    entry_fn(arg)
-                except Exception as exc:
-                    if not state.error_recorded:
-                        state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc)})
-                        state.error_recorded = True
-                finally:
-                    if tracer is not None:
-                        sys.settrace(None)
-                    active_state[0] = None
-                # A fed call matched by entry order returned as another occurrence (it called itself), so it was
-                # fed some other call's old input. Discard this run and run the input again with it never fed.
-                if not state.mismatched:
-                    break
-                never_feed = never_feed | state.mismatched
-            if not_isolated_out is not None:
-                for nm, reason in state.not_isolated.items():
-                    not_isolated_out.setdefault(nm, reason)
+                    sys.settrace(None)
+                active_state[0] = None
 
             results.append({
                 'id': rec['id'],
