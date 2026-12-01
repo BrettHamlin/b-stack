@@ -11518,7 +11518,7 @@ class SweepTests(unittest.TestCase):
         work = repo / 'sweep-work'
         proc = self.sweep(repo, work)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn('inside the checkout and not ignored', proc.stderr)
+        self.assertIn('is inside the checkout', proc.stderr)
         self.assertFalse(work.exists())
         self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
         self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
@@ -11661,25 +11661,41 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_an_interrupt_removes_the_old_worktree(self) -> None:
-        flag, started = self.root / 'slow-import', self.root / 'import-started'
+        # The base's calc blocks at import on a FIFO nobody writes to, so the interrupt lands while the old side is
+        # still importing: there is no way for the import to finish first.
+        fifo, ready = self.root / 'fifo', self.root / 'import-ready'
         src, _, base_k, _ = self.STAGES['flat']
-        slow = (f'import os, time\nif os.path.exists({str(flag)!r}):\n    open({str(started)!r}, "w").close()\n'
-                '    time.sleep(120)\n')
-        repo = self.make_repo('flat', files={'src/calc/__init__.py': slow + src.format(k=base_k)})
-        flag.write_text('', encoding='utf-8')
+        block = (f'import os\nif os.path.exists({str(fifo)!r}):\n    open({str(ready)!r}, "w").close()\n'
+                 f'    open({str(fifo)!r}).read()\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': block + src.format(k=base_k)})
+        os.mkfifo(fifo)
         proc = subprocess.Popen([sys.executable, str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
                                  '--work', str(self.root / 'work'), '--python-path', 'src'],
                                 cwd=repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + 120
-        while not started.exists() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertTrue(started.exists(), 'the slow import never started')
-        proc.send_signal(signal.SIGINT)
-        out, err = proc.communicate(timeout=120)
+        try:
+            deadline = time.monotonic() + 120
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(ready.exists(), 'the old-side import never started')
+            self.assertIsNone(proc.poll())
+            old = [p for p in self.root.iterdir() if p.name.startswith('work-old-')]
+            self.assertEqual(len(old), 1)
+            self.assertTrue((old[0] / '.git').exists())
+            self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 2)
+            proc.send_signal(signal.SIGINT)
+            out, err = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+            try:  # release any reader still blocked on the FIFO
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
         self.assertEqual(proc.returncode, 130, out + err)
         self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
-                         ['import-started', 'origin.git', 'repo', 'slow-import'])
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['fifo', 'import-ready', 'origin.git', 'repo'])
 
     def test_keys_that_differ_only_in_case_get_one_brief_each(self) -> None:
         repo = self.make_repo('cased', regress=True)
@@ -11704,6 +11720,119 @@ class SweepTests(unittest.TestCase):
         workers = (work / 'WORKERS.md').read_text(encoding='utf-8')
         self.assertIn('directed/', workers)
         self.assertIn(str(work / 'WORKERS.md'), proc.stdout)
+
+
+    # Review round 3: the process that writes old.jsonl refuses to touch the head checkout (--forbid-root).
+
+    def assert_forbidden(self, proc: subprocess.CompletedProcess, repo: Path, path: Path) -> None:
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('inside the forbidden root', proc.stderr)
+        self.assertIn(str(path.resolve()), proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertFalse((self.root / 'work/run/old.jsonl').exists())
+
+    def test_refuses_a_decorator_wrapper_loaded_from_the_head_checkout(self) -> None:
+        # Sol's case: total is defined in the base, but the wrapper capture calls comes from the PR's code.
+        impl = self.root / 'repo' / 'impl'
+        deco = ('import functools\n\n\ndef wrap(f):\n    @functools.wraps(f)\n    def inner(*a):\n'
+                '        return f(*a){tail}\n    return inner\n')
+        calc = (f'import sys\nsys.path.insert(0, {str(impl)!r})\nfrom deco import wrap  # noqa: E402\n\n\n'
+                'def parse(x):\n    return x + 1\n\n\n@wrap\ndef total(y):\n    return y * 2\n\n\n'
+                'def run(x):\n    return total(parse(x))\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': calc, 'impl/deco.py': deco.format(tail='')},
+                              feature_files={'impl/deco.py': deco.format(tail=' // 2 * 3')})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assert_forbidden(proc, repo, impl / 'deco.py')
+
+    def test_refuses_a_call_time_import_from_the_head_checkout(self) -> None:
+        impl = self.root / 'repo' / 'impl'
+        calc = ('import sys\n\n\ndef parse(x):\n    return x + 1\n\n\ndef total(y):\n'
+                f'    if {str(impl)!r} not in sys.path:\n        sys.path.insert(0, {str(impl)!r})\n'
+                '    from factor import factor\n    return y * factor()\n\n\n'
+                'def run(x):\n    return total(parse(x))\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': calc,
+                                             'impl/factor.py': 'def factor():\n    return 2\n'},
+                              feature_files={'impl/factor.py': 'def factor():\n    return 3\n'})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assert_forbidden(proc, repo, impl / 'factor.py')
+
+    def test_capture_refuses_an_editable_pth_link_into_the_forbidden_root(self) -> None:
+        # An editable install's .pth puts the head checkout on sys.path before any code runs; the old package
+        # re-exports total from there. The guard sits in capture_py.py itself, so every replay has it too.
+        venv = self.root / 'venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True)
+        py = str(venv / 'bin' / 'python')
+        purelib = subprocess.run([py, '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        head, old, work = self.root / 'head', self.root / 'old', self.root / 'c'
+        (head / 'impl').mkdir(parents=True)
+        (head / 'impl/calc_impl.py').write_text('def total(y):\n    return y * 3\n', encoding='utf-8')
+        (old / 'calc').mkdir(parents=True)
+        (old / 'calc/__init__.py').write_text(
+            'from calc_impl import total  # noqa: F401\n\n\ndef parse(x):\n    return x + 1\n\n\n'
+            'def run(x):\n    return total(parse(x))\n', encoding='utf-8')
+        Path(purelib, 'head_editable.pth').write_text(str(head / 'impl') + '\n', encoding='utf-8')
+        work.mkdir()
+        (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
+        (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
+        base = [py, '-E', '-B', str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
+                str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
+        control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=self.env, capture_output=True,
+                                 text=True)
+        self.assertEqual(control.returncode, 0, control.stderr)
+        guarded = subprocess.run([*base, '--forbid-root', str(head), '-o', str(work / 'old.jsonl')], env=self.env,
+                                 capture_output=True, text=True)
+        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+        self.assertIn('inside the forbidden root', guarded.stderr)
+        self.assertIn(str((head / 'impl').resolve()), guarded.stderr)
+        self.assertFalse((work / 'old.jsonl').exists())
+
+    def test_the_old_capture_command_carries_the_guard(self) -> None:
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertIn(f'--forbid-root {shlex.quote(str(repo))}', stamp['cmd'])
+
+
+    def test_capture_refuses_a_head_wrapper_or_call_time_import_itself(self) -> None:
+        # The same two escapes as the sweep tests, at the process that writes old.jsonl (what every replay runs).
+        head = self.root / 'head'
+        head.mkdir()
+        (head / 'deco.py').write_text('def wrap(f):\n    def inner(*a):\n        return f(*a) // 2 * 3\n'
+                                      '    inner.__wrapped__ = f\n    return inner\n', encoding='utf-8')
+        (head / 'factor.py').write_text('def factor():\n    return 3\n', encoding='utf-8')
+        cases = {
+            'deco': (f'import sys\nsys.path.insert(0, {str(head)!r})\nfrom deco import wrap  # noqa: E402\n\n\n'
+                     '@wrap\ndef total(y):\n    return y * 2\n', head / 'deco.py'),
+            'calltime': ('import sys\n\n\ndef total(y):\n'
+                         f'    sys.path.insert(0, {str(head)!r})\n    from factor import factor\n'
+                         '    return y * factor()\n', head / 'factor.py'),
+        }
+        for name, (body, culprit) in cases.items():
+            with self.subTest(name):
+                old, work = self.root / f'old-{name}', self.root / f'c-{name}'
+                (old / 'calc').mkdir(parents=True)
+                (old / 'calc/__init__.py').write_text(
+                    body + '\n\ndef parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n',
+                    encoding='utf-8')
+                work.mkdir()
+                (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
+                    {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
+                (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
+                base = [sys.executable, '-E', '-B', str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
+                        str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
+                control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=self.env,
+                                         capture_output=True, text=True)
+                self.assertEqual(control.returncode, 0, control.stderr)
+                guarded = subprocess.run([*base, '--forbid-root', str(head), '-o', str(work / 'old.jsonl')],
+                                         env=self.env, capture_output=True, text=True)
+                self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
+                self.assertIn('inside the forbidden root', guarded.stderr)
+                self.assertIn(str(culprit.resolve()), guarded.stderr)
+                self.assertFalse((work / 'old.jsonl').exists())
 
 
 if __name__ == '__main__':

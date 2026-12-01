@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -38,6 +39,120 @@ def stage_base(event_name: str, contract_names: Any = ()) -> str:
 
 class CheckpointsError(Exception):
     pass
+
+
+# The checkpoints tools' own folder: its files may sit in a forbidden root (b-stack sweeping itself) and are not the
+# code under test. The interpreter's own install (sys.prefix, sys.base_prefix) is exempt too, so a virtualenv kept in
+# the checkout still works; an editable install's link into the root is not exempt.
+TOOL_DIR = Path(__file__).resolve().parent
+_TOOL_PATH_ENTRIES = {TOOL_DIR, TOOL_DIR.parent, TOOL_DIR.parent / 'fingerprint'}
+
+
+class RootGuard:
+    """Refuse to let this process use any file inside a forbidden root (the PR head, when capturing the old side).
+
+    install() checks sys.path and adds an audit hook that refuses import, open, exec/compile and ctypes.dlopen
+    events for paths inside the root; finish() also checks every loaded module's __file__, __path__ and
+    __spec__.origin. A refused event raises inside the old code, which may catch it, so every hit is also kept and
+    finish() fails on any. Child processes the old code starts are not covered. Paths are compared with symlinks
+    resolved on both sides."""
+
+    def __init__(self, root: str, allow_files: list[str] | None = None) -> None:
+        self.root = Path(root).resolve()
+        self.exempt = [TOOL_DIR] + sorted({Path(p).resolve() for p in (sys.prefix, sys.base_prefix)})
+        self.allow = {Path(f).resolve() for f in (allow_files or []) if f}
+        self.hits: list[str] = []
+        self._cache: dict[str, bool] = {}
+        self._busy = False
+
+    def _inside(self, raw: Any) -> str | None:
+        """The resolved path when raw names a forbidden file, else None."""
+        if raw is None or isinstance(raw, int):
+            return None
+        try:
+            text = raw if isinstance(raw, str) else (raw.decode() if isinstance(raw, bytes) else str(raw))
+        except (UnicodeDecodeError, TypeError, ValueError):
+            return None
+        if not text or text.startswith('<'):
+            return None
+        if text in self._cache:
+            return str(Path(text).resolve()) if self._cache[text] else None
+        resolved = Path(text).resolve()
+        bad = ((resolved == self.root or self.root in resolved.parents) and resolved not in self.allow
+               and not any(resolved == d or d in resolved.parents for d in self.exempt))
+        self._cache[text] = bad
+        return str(resolved) if bad else None
+
+    def _record(self, path: str) -> str:
+        """Keep a hit, naming a module's source file rather than the cached bytecode the loader tries first (the
+        audit event fires before the open, whether or not the .pyc exists)."""
+        if '__pycache__' in path and path.endswith('.pyc'):
+            try:
+                path = importlib.util.source_from_cache(path)
+            except ValueError:
+                pass
+        if path not in self.hits:
+            self.hits.append(path)
+        return path
+
+    def _refuse(self, path: str, how: str) -> None:
+        raise CheckpointsError(self.message(self._record(path), how))
+
+    def message(self, path: str, how: str) -> str:
+        return (f'old-side code {how} {path}, which is inside the forbidden root {self.root} '
+                '(--forbid-root): the old side must run only the base\'s code')
+
+    def _hook(self, event: str, args: tuple) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            if event == 'open':
+                found, how = self._inside(args[0] if args else None), 'opened'
+            elif event == 'import':
+                found, how = self._inside(args[1] if len(args) > 1 else None), 'imported'
+            elif event == 'exec':
+                code = args[0] if args else None
+                found, how = self._inside(getattr(code, 'co_filename', None)), 'ran code from'
+            elif event == 'compile':
+                found, how = self._inside(args[1] if len(args) > 1 else None), 'compiled'
+            elif event == 'ctypes.dlopen':
+                found, how = self._inside(args[0] if args else None), 'loaded the library'
+            else:
+                return
+        finally:
+            self._busy = False
+        if found:
+            self._refuse(found, how)
+
+    def install(self) -> None:
+        for entry in list(sys.path):
+            if not entry:
+                continue
+            resolved = Path(entry).resolve()
+            if resolved in _TOOL_PATH_ENTRIES:
+                continue
+            found = self._inside(entry)
+            if found:
+                raise CheckpointsError(self.message(self._record(found), 'has on sys.path'))
+        sys.addaudithook(self._hook)
+
+    def finish(self) -> None:
+        """Fail if anything was refused or any loaded module comes from the root. Call before writing output."""
+        for name, mod in list(sys.modules.items()):
+            spec = getattr(mod, '__spec__', None)
+            places = [getattr(mod, '__file__', None), getattr(spec, 'origin', None)]
+            try:
+                places += list(getattr(mod, '__path__', None) or [])
+            except TypeError:
+                pass
+            for place in places:
+                found = self._inside(place) if isinstance(place, str) else None
+                if found:
+                    self._record(found)
+        if self.hits:
+            more = f'; also {", ".join(self.hits[1:4])}' if len(self.hits) > 1 else ''
+            raise CheckpointsError(self.message(self.hits[0], 'used') + more)
 
 
 def parse_ignore_path(pattern: str) -> list[str]:

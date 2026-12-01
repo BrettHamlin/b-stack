@@ -175,12 +175,6 @@ def tracked_at_head(root: Path, path: Path) -> bool:
     return rel is not None and git('cat-file', '-t', f'HEAD:{rel}', cwd=root).stdout.strip() == 'blob'
 
 
-def ignored(root: Path, path: Path) -> bool:
-    """Whether git ignores a (possibly not yet existing) folder at path inside the checkout."""
-    rel = rel_to(path, root)
-    return rel is not None and any(git('check-ignore', '-q', p, cwd=root).returncode == 0 for p in (rel, rel + '/'))
-
-
 def preflight(args: argparse.Namespace) -> Plan:
     """Check everything the sweep and the gate need before creating anything."""
     top = git('rev-parse', '--show-toplevel', cwd=Path.cwd())
@@ -192,13 +186,9 @@ def preflight(args: argparse.Namespace) -> Plan:
         raise Refused(f'--work {work} already exists; pick a folder that does not exist yet (it is left as it is)')
     if not work.parent.is_dir():
         raise Refused(f'the parent of --work ({work.parent}) does not exist')
-    if rel_to(work, root) is not None and not ignored(root, work):
-        raise Refused(f'--work {work} is inside the checkout and not ignored by git, so the sweep would leave the '
-                      'tree dirty and the gate would refuse it; put it outside the checkout or in an ignored folder')
-    old_probe = work.parent / f'{work.name}-old-x'
-    if rel_to(old_probe, root) is not None and not ignored(root, old_probe):
-        raise Refused(f'the old-side worktree goes next to --work ({work.parent}/{work.name}-old-*), which is inside '
-                      'the checkout and not ignored by git; put --work outside the checkout or in an ignored folder')
+    if rel_to(work, root) is not None:
+        raise Refused(f'--work {work} is inside the checkout; put it outside. The old-side worktree goes next to it, '
+                      'and the old side refuses every file in the checkout (--forbid-root), so neither can live there')
     if git('status', '--porcelain', cwd=root).stdout.strip():
         raise Refused('the working tree has uncommitted changes; commit first, so the sweep covers the head')
     if git('symbolic-ref', '-q', 'HEAD', cwd=root).returncode != 0:
@@ -278,8 +268,11 @@ def fill(template: str, folder: Path, out: Path, name: str) -> str:
 # Each carries its own run settings, so a replay from any shell runs the same way.
 def old_cmd_template(plan: Plan, old_root: Path) -> str:
     # No `env -u CHECKPOINTS_PERTURB` here: verify.py plants its changes through that variable.
+    # --forbid-root: the capture process itself refuses any file in the head checkout, so every replay (verify,
+    # audit, gate) is guarded the same way.
     return (f'{PY_CMD} {shlex.quote(str(CAPTURE_PY))} {{contract}} {{inputs}} '
-            f'--path {shlex.quote(str(plan.old_python_path(old_root)))} -o {{out}}')
+            f'--path {shlex.quote(str(plan.old_python_path(old_root)))} '
+            f'--forbid-root {shlex.quote(str(plan.root))} -o {{out}}')
 
 
 def new_cmd_template(plan: Plan) -> str:
@@ -325,7 +318,8 @@ def check_targets(plan: Plan, checkout: Path, python_path: Path, side: str) -> N
 
 def generate(plan: Plan, old_root: Path, folder: Path, count: int, seed: int, id_prefix: str | None) -> None:
     cmd = [*PY, GENERATE, folder / 'checkpoints.json', '--samples', plan.samples, '--tier', 'valid',
-           '--path', plan.old_python_path(old_root), '-n', str(count), '--seed', str(seed), '-o', folder / 'inputs.jsonl']
+           '--path', plan.old_python_path(old_root), '--forbid-root', plan.root, '-n', str(count), '--seed', str(seed),
+           '-o', folder / 'inputs.jsonl']
     if id_prefix:
         cmd += ['--id-prefix', id_prefix]
     run_step(f'generate.py for {folder.name}/', cmd, cwd=old_root)
