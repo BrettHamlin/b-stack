@@ -45,6 +45,7 @@ import rank as flaw_rank  # noqa: E402
 TEST_INTEGRITY = ROOT / 'skills/test-integrity/scan.py'
 FINGERPRINT = ROOT / 'skills/fingerprint/fingerprint.py'
 CHECKPOINTS = ROOT / 'skills/checkpoints'
+ANSWER_KEY = ROOT / 'skills/answer-key/keytool.py'
 
 ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
        'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
@@ -5050,6 +5051,223 @@ class CheckpointsTests(unittest.TestCase):
                 or (stage == 'summarize' and key.startswith('summarize | groups[].key | changed | end len+'))
             )
             self.assertTrue(intended, f'unexpected regression group: {key}')
+
+
+class AnswerKeyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def run_kt(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ANSWER_KEY), *args],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def write_json(self, name: str, data: object) -> Path:
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2) + '\n')
+        return p
+
+    def test_validate_rejects_digits_in_label_and_missing_rules(self) -> None:
+        bad = self.write_json('bad.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'case 1', 'input': {'x': 1}, 'expected': 2},
+        ]})
+        proc = self.run_kt('validate', '--key', str(bad), '--require-rules', 'R1,R2', '--json')
+        self.assertEqual(proc.returncode, 1)
+        out = json.loads(proc.stdout)
+        self.assertFalse(out['ok'])
+        self.assertTrue(any('digits' in e for e in out['errors']))
+        self.assertTrue(any('R2' in e for e in out['errors']))
+
+    def test_reconcile_rejects_same_family_and_locks_on_agreement(self) -> None:
+        ka = self.write_json('a.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'ok', 'input': {'x': 1}, 'expected': 'OK'},
+            {'layer': 'model', 'rule': 'R1', 'label': 'bad', 'input': {'x': -1}, 'expected': {'error': 'E_NEG'}},
+        ]})
+        kb = self.write_json('b.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'ok', 'input': {'x': 1}, 'expected': 'OK'},
+            {'layer': 'logic', 'rule': 'R2', 'label': 'sum', 'input': {'x': 2}, 'expected': 4},
+        ]})
+        vault = self.root / 'vault/locked.json'
+        # Same family rejected
+        same = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(kb), '--model-b', 'claude-sonnet-5-5', '--out', str(vault))
+        self.assertEqual(same.returncode, 2)
+        self.assertFalse(vault.exists())
+
+        # Different families agree -> locked automatically (exit 0)
+        ok = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                         '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault), '--json')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        summary = json.loads(ok.stdout)
+        self.assertEqual(summary['status'], 'LOCKED')
+        self.assertEqual(summary['cases'], 3)
+        self.assertEqual(summary['agreed_overlap'], 1)
+        locked = json.loads(vault.read_text())
+        self.assertEqual(len(locked['canary']), 32)
+
+    def test_reconcile_surfaces_only_disagreements_and_applies_resolutions(self) -> None:
+        ka = self.write_json('a.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R1', 'label': 'diff', 'input': {'x': 2}, 'expected': 20},
+        ]})
+        kb = self.write_json('b.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R1', 'label': 'diff', 'input': {'x': 2}, 'expected': 25},
+        ]})
+        vault = self.root / 'vault/locked.json'
+        dis_out = self.root / 'vault/disagreements.json'
+        proc = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
+                           '--disagreements-out', str(dis_out), '--json')
+        self.assertEqual(proc.returncode, 3)
+        self.assertFalse(vault.exists())
+        rep = json.loads(dis_out.read_text())
+        self.assertEqual(len(rep['disagreements']), 1)
+        did = rep['disagreements'][0]['id']
+        self.assertEqual(rep['disagreements'][0]['expected_a'], 20)
+        self.assertEqual(rep['disagreements'][0]['expected_b'], 25)
+
+        res_file = self.write_json('resolutions.json', {did: 'B'})
+        proc2 = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
+                            '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
+                            '--resolutions', str(res_file), '--json')
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        locked = json.loads(vault.read_text())
+        by_x = {c['input']['x']: c['expected'] for c in locked['cases']}
+        self.assertEqual(by_x, {1: 10, 2: 25})
+
+    def test_grade_f1_feedback_no_leak_and_redraw_and_canary(self) -> None:
+        vault = self.write_json('vault/k.json', {
+            'canary': 'deadbeefcafebabe0123456789abcdef',
+            'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'a', 'input': {'x': 2}, 'expected': 4},
+                {'layer': 'logic', 'rule': 'R2', 'label': 'b', 'input': {'x': 3}, 'expected': 9},
+            ],
+        })
+        runner = self.root / 'runner.py'
+        runner.write_text(textwrap.dedent('''\
+            import json, sys
+            req = json.loads(sys.stdin.read())
+            mode = sys.argv[1]
+            if mode == 'leak':
+                print('deadbeefcafebabe0123456789abcdef')
+                sys.exit(0)
+            out = []
+            for c in req['cases']:
+                x = c['input']['x']
+                val = x * x if mode == 'good' else (x * x if x == 2 else 999)
+                out.append({'ok': True, 'value': val})
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        fb = self.root / 'FEEDBACK.md'
+        rec = self.root / 'receipt.json'
+
+        # Failing run writes F1 rule-id-only feedback (no expected value, no input)
+        p_fail = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} bad',
+                             '--attempt', '1', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_fail.returncode, 1)
+        fb_txt = fb.read_text()
+        self.assertIn('R2', fb_txt)
+        self.assertNotIn('R1', fb_txt)
+        self.assertNotIn('9', fb_txt)
+        self.assertNotIn('deadbeef', fb_txt)
+
+        # Passing run
+        p_ok = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
+                           '--attempt', '2', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertTrue(json.loads(rec.read_text())['accepted'])
+
+        # Redraw-cmd replaces fixed inputs per attempt
+        redraw = self.root / 'redraw.py'
+        redraw.write_text(textwrap.dedent('''\
+            import json, sys
+            att = int(sys.argv[sys.argv.index('--attempt') + 1])
+            print(json.dumps({'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'dyn', 'input': {'x': att + 4}, 'expected': (att + 4) ** 2}
+            ]}))
+        '''))
+        p_red = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
+                            '--redraw-cmd', f'{sys.executable} {redraw}', '--attempt', '4',
+                            '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_red.returncode, 0, p_red.stderr)
+        r_red = json.loads(rec.read_text())
+        self.assertTrue(r_red['redrawn'])
+        self.assertTrue(r_red['accepted'])
+
+        # Canary leak fails closed
+        p_leak = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} leak',
+                             '--attempt', '3', '--receipt-out', str(rec), '--json')
+        self.assertEqual(p_leak.returncode, 1)
+        r_leak = json.loads(rec.read_text())
+        self.assertTrue(r_leak['canary_leaked'])
+        self.assertEqual(r_leak['status'], 'canary_leak')
+
+    def test_lock_and_check_layers_requires_amended_key(self) -> None:
+        f = self.root / 'model.py'
+        f.write_text('x = 1\n')
+        manifest = self.root / 'vault/layers.json'
+        p1 = self.run_kt('lock-layer', '--manifest', str(manifest), '--layer', 'model',
+                         '--key-sha256', 'aaa111', '--files', str(f))
+        self.assertEqual(p1.returncode, 0)
+        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 0)
+
+        # Undeclared edit fails
+        f.write_text('x = 2\n')
+        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 1)
+
+        # --amend with same key SHA fails
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key-sha256', 'aaa111').returncode,
+            1,
+        )
+        # --amend with new amended key SHA passes
+        self.assertEqual(
+            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                        '--amended-key-sha256', 'bbb222').returncode,
+            0,
+        )
+
+    def test_overlap_detects_verbatim_renamed_and_forbidden_names(self) -> None:
+        orig = self.root / 'orig.py'
+        orig.write_text(textwrap.dedent('''\
+            def secret_flange(items, gate):
+                total = 0
+                for idx, val in enumerate(items):
+                    if val > gate:
+                        total += (val * 3) // 2
+                    else:
+                        total += val
+                return total
+        '''))
+        clean = self.root / 'clean.md'
+        clean.write_text('Sum each item; values above the gate are scaled by three halves using floor division.\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(clean), '--original', str(orig),
+                                     '--forbidden-names', 'secret_flange').returncode, 0)
+
+        renamed = self.root / 'renamed.md'
+        renamed.write_text(textwrap.dedent('''\
+            ```python
+            def renamed_fn(xs, lim):
+                acc = 0
+                for i, v in enumerate(xs):
+                    if v > lim:
+                        acc += (v * 3) // 2
+                    else:
+                        acc += v
+                return acc
+            ```
+        '''))
+        self.assertEqual(self.run_kt('overlap', '--notes', str(renamed), '--original', str(orig)).returncode, 1)
+
+        forbid = self.root / 'forbid.md'
+        forbid.write_text('Uses secret_flange internally.\n')
+        self.assertEqual(self.run_kt('overlap', '--notes', str(forbid), '--original', str(orig),
+                                     '--forbidden-names', 'secret_flange').returncode, 1)
 
 
 if __name__ == '__main__':

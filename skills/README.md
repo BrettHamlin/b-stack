@@ -10,6 +10,7 @@ Procedures for agents, as plain `SKILL.md` folders (usable from Claude Code, Cod
 | [art-eval](art-eval/SKILL.md) | A project needs graphics (sprites, icons, 3D models, animation, characters, backgrounds), you're choosing a model or method to make them, new art involves an existing character, or finished art goes to an app |
 | [fingerprint](fingerprint/SKILL.md) | A batch of differential tests, port checks, replays, or migration checks fails against an answer key and needs sorting into bugs before fixing |
 | [checkpoints](checkpoints/SKILL.md) | Setting up stage-by-stage capture and comparison between an old Python answer key and a new implementation before running `fingerprint` |
+| [answer-key](answer-key/SKILL.md) | Building new behavior or a clean-room port: two models from different families write hidden keys before coding, code surfaces only disagreements to the owner, code grades with rule-id-only feedback, and accepted layers are hash-locked |
 
 ## Principles for judgment calls
 
