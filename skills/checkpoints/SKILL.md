@@ -30,6 +30,21 @@ Work in a single work folder with three run subfolders: `run/` (normal sweep), `
 7. **Unmask & probe**: run the isolated-stage sweep in `isolated/` (joined with `--split-stages`) and the directed input-handling batch in `directed/` through the same chain. If any stage runs inside another (a `depth` above 0 in `run/old.jsonl` or `run/new.jsonl`), an isolated sweep cannot feed the stages: set `"isolation": "none"` in `checkpoints.json` in `run/` and `directed/` (this changes the contract hash, so run `verify.py` and the captures again), leave out `isolated/`, and make `directed/` compare every stage. The same applies, without the field, when the old side was captured by `record.ts`, `record.swift` or `record.kt` (no `depth` in `run/old.jsonl`); any other old-side recorder must write `depth`.
 8. **Audit (`audit.py`)**: run `audit.py --handback .` from the work folder to verify `run/`, `isolated/`, and `directed/` together. Do not hand back until it passes.
 
+## Run the whole sweep with sweep.py
+
+For a regression sweep (the old side is the PR's base, the new side is the PR head, both Python), `sweep.py` runs every step above in one command from a clean checkout of the PR head:
+
+```sh
+python3 <this skill's folder>/sweep.py --contract checkpoints.json --base main --work ../sweep-work --python-path src [--seed N]
+```
+
+- **Needs:** a tracked contract that names `sweep_samples` (and optionally `sweep_probes`, see [FORMAT.md](FORMAT.md)), `origin/<base>` fetched, no uncommitted changes, and a `--work` folder that does not exist yet. Otherwise it exits `2` and creates nothing.
+- **Old side:** a clean detached worktree at the merge-base of HEAD and `origin/<base>`, made next to `--work` (`<work>-old-*`). Each folder is stamped there with `verify.py --cmd` wrapping `capture_py.py`, and `old.jsonl` is that exact command's output. Keep the worktree until the sweep is recorded (`audit.py` and the gate rerun the stamp in it), then remove it with the `git worktree remove` line the script prints.
+- **Inputs:** `run/inputs.jsonl` is `generator/generate.py --tier valid -n 200 --seed <seed>` on the samples, traced on the old code. `directed/inputs.jsonl` is a copy of `sweep_probes`, or 12 generated rows with a second seed and ids starting `probe-`. The same seed gives the same inputs.
+- **Folders:** `run/`, `directed/`, and `isolated/` (built from `run/` as in section 4) unless the contract sets `"isolation": "none"`. Each gets old and new captures, `join.py`, `fingerprint.py --json --provenance`, and a `groups.json` with one entry per key and no `intended`: deciding intent is yours.
+- **Briefs:** when any folder has groups, `<work>/briefs/` holds one `.md` per `run/` group: stage, old-code target, field, kind, the shortest example's old and new values, and the member ids.
+- **Exit and last line:** `0` with no groups, `1` with groups. The last line of output is the `gate record sweep --dir <work> --new-cmd '...' --base <base>` command; run it after marking every group intended with a reason (or fixing the code and sweeping again).
+
 ## Contract: `checkpoints.json`
 
 Both sides must emit the same checkpoint names in the same data shape (full specification in [FORMAT.md](FORMAT.md)).

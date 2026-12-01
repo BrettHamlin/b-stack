@@ -11150,5 +11150,238 @@ class AnswerKeyTests(unittest.TestCase):
                                      '--forbidden-names', 'parse_row').returncode, 1)
 
 
+SWEEP = CHECKPOINTS / 'sweep.py'
+
+
+class SweepTests(unittest.TestCase):
+    """skills/checkpoints/sweep.py: one command for a whole regression sweep, old side at the merge-base."""
+
+    STAGES = {
+        'flat': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n    return y * {k}\n\n\n'
+                 'def run(x):\n    return total(parse(x))\n', ['parse', 'total'], '2', '3'),
+        'nested': ('def parse(x):\n    return x + 1\n\n\ndef inner(y):\n    return y * 2\n\n\n'
+                   'def outer(y):\n    return inner(y) + {k}\n\n\ndef run(x):\n    return outer(parse(x))\n',
+                   ['parse', 'inner', 'outer'], '5', '6'),
+    }
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.env = {k: v for k, v in ENV.items() if not k.startswith('CHECKPOINTS_')}
+        self.env['PYTHONDONTWRITEBYTECODE'] = '1'
+
+    def git(self, repo: Path, *args: str) -> str:
+        return subprocess.run(['git', *args], cwd=repo, env=self.env, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def make_repo(self, kind: str = 'flat', *, regress: bool = False, contract_extra: dict | None = None) -> Path:
+        """A clone of a bare origin with main pushed and branch feature checked out: a README edit, or, with
+        regress, the last stage returning one more."""
+        src, names, base_k, new_k = self.STAGES[kind]
+        origin, repo = self.root / 'origin.git', self.root / 'repo'
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(origin)], env=self.env, check=True)
+        subprocess.run(['git', 'clone', '-q', str(origin), str(repo)], env=self.env, check=True,
+                       capture_output=True)
+        (repo / 'src/calc').mkdir(parents=True)
+        (repo / 'src/calc/__init__.py').write_text(src.format(k=base_k), encoding='utf-8')
+        contract = {'entry': 'calc.run', 'input': 'x', 'sweep_samples': 'samples.jsonl',
+                    'checkpoints': [{'name': n, 'target': f'calc.{n}', 'why': f'Computes {n}'} for n in names]}
+        if kind == 'nested':
+            contract['isolation'] = 'none'
+        contract.update(contract_extra or {})
+        (repo / 'checkpoints.json').write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+        (repo / 'samples.jsonl').write_text(''.join(json.dumps({'id': f's{n}', 'x': n}) + '\n'
+                                                    for n in range(1, 11)), encoding='utf-8')
+        (repo / 'README').write_text('base\n', encoding='utf-8')
+        (repo / '.gitignore').write_text('__pycache__/\n', encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'base')
+        self.git(repo, 'push', '-q', 'origin', 'main')
+        self.git(repo, 'checkout', '-qb', 'feature')
+        if regress:
+            (repo / 'src/calc/__init__.py').write_text(src.format(k=new_k), encoding='utf-8')
+        else:
+            (repo / 'README').write_text('feature\n', encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'feature')
+        return repo
+
+    def sweep(self, repo: Path, work: Path, *extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
+                               '--work', str(work), '--python-path', 'src', *extra],
+                              cwd=repo, env=self.env, capture_output=True, text=True, timeout=900)
+
+    def groups(self, work: Path, folder: str) -> list[dict]:
+        return json.loads((work / folder / 'groups.json').read_text(encoding='utf-8'))['groups']
+
+    def assert_refused(self, repo: Path, work: Path, needle: str) -> None:
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(needle, proc.stderr)
+        self.assertFalse(work.exists())
+        # Nothing else was made either: no old-side checkout next to the work folder, no worktree registered.
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+
+    def assert_new_cmd_reproduces(self, repo: Path, work: Path, new_cmd: str, folders: tuple[str, ...]) -> None:
+        """What the gate does: run --new-cmd from the repo root per folder; each output must equal new.jsonl."""
+        for folder in folders:
+            out = self.root / f'{folder}-again.jsonl'
+            cmd = (new_cmd.replace('{contract}', shlex.quote(str(work / folder / 'checkpoints.json')))
+                   .replace('{inputs}', shlex.quote(str(work / folder / 'inputs.jsonl')))
+                   .replace('{out}', shlex.quote(str(out))).replace('{folder}', folder))
+            subprocess.run(['sh', '-c', cmd], cwd=repo, env=self.env, check=True, capture_output=True)
+            self.assertEqual(out.read_bytes(), (work / folder / 'new.jsonl').read_bytes(), folder)
+
+    def test_refuses_an_uncommitted_change(self) -> None:
+        repo = self.make_repo()
+        (repo / 'README').write_text('uncommitted\n', encoding='utf-8')
+        self.assert_refused(repo, self.root / 'work', 'uncommitted changes')
+
+    def test_refuses_a_base_that_is_not_fetched(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'update-ref', '-d', 'refs/remotes/origin/main')
+        self.assert_refused(repo, self.root / 'work', 'refs/remotes/origin/main')
+
+    def test_refuses_a_contract_without_sweep_samples(self) -> None:
+        repo = self.make_repo()
+        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
+        contract.pop('sweep_samples')
+        (repo / 'checkpoints.json').write_text(json.dumps(contract), encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'no samples')
+        self.assert_refused(repo, self.root / 'work', 'sweep_samples')
+
+    def test_refuses_sweep_samples_that_do_not_exist(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'rm', '-q', 'samples.jsonl')
+        self.git(repo, 'commit', '-qm', 'samples gone')
+        self.assert_refused(repo, self.root / 'work', 'samples.jsonl')
+
+    def test_refuses_and_leaves_an_existing_work_folder_alone(self) -> None:
+        repo = self.make_repo()
+        work = self.root / 'work'
+        work.mkdir()
+        (work / 'keep.txt').write_text('mine\n', encoding='utf-8')
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('already exists', proc.stderr)
+        self.assertEqual([p.name for p in work.iterdir()], ['keep.txt'])
+        self.assertEqual((work / 'keep.txt').read_text(encoding='utf-8'), 'mine\n')
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo', 'work'])
+
+    def test_flat_sweep_with_no_change_passes_the_handback_audit(self) -> None:
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(p.name for p in work.iterdir() if p.is_dir()), ['directed', 'isolated', 'run'])
+        for folder in ('run', 'isolated', 'directed'):
+            for name in ('checkpoints.json', 'inputs.jsonl', 'old.jsonl', 'new.jsonl', 'sweep.jsonl',
+                         'fingerprint.json', 'groups.json'):
+                self.assertTrue((work / folder / name).is_file(), f'{folder}/{name}')
+            self.assertEqual(json.loads((work / folder / 'fingerprint.json').read_text())['groups'], [])
+            self.assertEqual(self.groups(work, folder), [])
+        # run/ inputs are the shared generator's valid tier, 200 asked for, seed 1, traced on the old side's code.
+        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
+        again = self.root / 'inputs-again.jsonl'
+        subprocess.run([sys.executable, str(CHECKPOINTS / 'generator/generate.py'), str(work / 'run/checkpoints.json'),
+                        '--samples', str(repo / 'samples.jsonl'), '--tier', 'valid', '--path', str(old_root / 'src'),
+                        '-n', '200', '--seed', '1', '-o', str(again)], cwd=old_root, env=self.env, check=True,
+                       capture_output=True)
+        self.assertEqual(again.read_bytes(), (work / 'run/inputs.jsonl').read_bytes())
+        directed_ids = [json.loads(l)['id'] for l in (work / 'directed/inputs.jsonl').read_text().splitlines()]
+        self.assertTrue(directed_ids and all(i.startswith('probe-') for i in directed_ids))
+        self.assertFalse((work / 'briefs').exists())
+        new_cmd = dict(zip(*[iter(shlex.split(proc.stdout.splitlines()[-1])[3:])] * 2))['--new-cmd']
+        self.assert_new_cmd_reproduces(repo, work, new_cmd, ('run', 'isolated', 'directed'))
+        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work)],
+                               env=self.env, capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+
+    def test_nested_sweep_with_no_change_has_no_isolated_folder(self) -> None:
+        repo = self.make_repo('nested')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(p.name for p in work.iterdir() if p.is_dir()), ['directed', 'run'])
+        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work), '--json'],
+                               env=self.env, capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        result = json.loads(audit.stdout)
+        self.assertEqual((result.get('isolated'), result.get('isolated_na_reason')), ('NA', 'nested'))
+
+    def test_a_planted_regression_exits_1_with_one_brief_per_group(self) -> None:
+        repo = self.make_repo('flat', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        run_groups = self.groups(work, 'run')
+        self.assertTrue(run_groups)
+        briefs = sorted((work / 'briefs').glob('*.md'))
+        self.assertEqual(len(briefs), len(run_groups))
+        for folder in ('run', 'isolated', 'directed'):
+            for g in self.groups(work, folder):
+                self.assertNotIn('intended', g)
+                self.assertTrue(g['name'] and g['keys'] and g['brief'])
+        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
+        self.assertEqual(sorted(k for g in run_groups for k in g['keys']), sorted(g['key'] for g in fp['groups']))
+        text = '\n'.join(b.read_text(encoding='utf-8') for b in briefs)
+        group = fp['groups'][0]
+        shortest = group['shortest_id']
+        joined = next(r for r in map(json.loads, (work / 'run/sweep.jsonl').read_text().splitlines())
+                      if r['id'] == shortest)
+        stage = next(s for s in joined['stages'] if s['name'] == 'total')
+        for needle in ('Stage: `total`', 'Kind: `changed`', 'calc.total', shortest,
+                       json.dumps(stage['expected']), json.dumps(stage['actual'])):
+            self.assertIn(needle, text)
+        self.assertTrue(all(i in text for i in group['ids']))
+        self.assertNotIn('—', text)
+
+    def test_inputs_are_deterministic_for_a_seed(self) -> None:
+        repo = self.make_repo('flat')
+        first, second, other = self.root / 'w1', self.root / 'w2', self.root / 'w3'
+        for work, extra in ((first, ()), (second, ('--seed', '1')), (other, ('--seed', '2'))):
+            proc = self.sweep(repo, work, *extra)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((first / 'run/inputs.jsonl').read_bytes(), (second / 'run/inputs.jsonl').read_bytes())
+        self.assertEqual((first / 'directed/inputs.jsonl').read_bytes(),
+                         (second / 'directed/inputs.jsonl').read_bytes())
+        self.assertNotEqual((first / 'run/inputs.jsonl').read_bytes(), (other / 'run/inputs.jsonl').read_bytes())
+
+    def test_sweep_probes_become_the_directed_inputs(self) -> None:
+        probes = ''.join(json.dumps({'id': f'p-{n}', 'x': n}) + '\n' for n in (0, -1, 7, 10 ** 6))
+        repo = self.make_repo('flat', contract_extra={'sweep_probes': 'probes.jsonl'})
+        (repo / 'probes.jsonl').write_text(probes, encoding='utf-8')
+        self.git(repo, 'add', 'probes.jsonl')
+        self.git(repo, 'commit', '-qm', 'probes')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((work / 'directed/inputs.jsonl').read_text(encoding='utf-8'), probes)
+
+    def test_last_line_is_the_gate_record_command_and_its_new_cmd_reproduces_every_capture(self) -> None:
+        repo = self.make_repo('nested', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        last = [l for l in proc.stdout.splitlines() if l.strip()][-1]
+        argv = shlex.split(last)
+        self.assertEqual(argv[:3], ['gate', 'record', 'sweep'])
+        opts = dict(zip(argv[3::2], argv[4::2]))
+        self.assertEqual(opts['--dir'], str(work))
+        self.assertEqual(opts['--base'], 'main')
+        for placeholder in ('{contract}', '{inputs}', '{out}', '{folder}'):
+            self.assertIn(placeholder, opts['--new-cmd'])
+        self.assert_new_cmd_reproduces(repo, work, opts['--new-cmd'], ('run', 'directed'))
+        # The old side was stamped from a clean checkout of the merge-base, kept for the audit and the gate.
+        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
+        self.assertTrue(stamp['cmd'])
+        old_root = Path(stamp['cmd_cwd'])
+        self.assertFalse(old_root.is_relative_to(work))
+        self.assertEqual(self.git(old_root, 'rev-parse', 'HEAD'),
+                         self.git(repo, 'merge-base', 'HEAD', 'origin/main'))
+        self.assertEqual(self.git(old_root, 'status', '--porcelain', '--untracked-files=no'), '')
+        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+
+
 if __name__ == '__main__':
     unittest.main()
