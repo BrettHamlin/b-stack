@@ -6,6 +6,12 @@ It started from Lauren Tan's talk [*All Code Is Slop (Except Mine)*](https://www
 
 **Status: early.** Three starters. The iOS one uses TCA for state flow and enforces 13 tested rules through the compiler, unit tests, [Tuist](https://tuist.dev), [SwiftLint](https://github.com/realm/SwiftLint), [Harmonize](https://github.com/perrystreetsoftware/Harmonize), and verification: XCUITest journeys from a feature map, run against a test-mode build of the app, with screenshot evidence. The Rust one enforces 12 tested rules through the compiler, [Clippy](https://doc.rust-lang.org/clippy/), [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), an architecture checker built on [syn](https://github.com/dtolnay/syn), and journeys that run the built binary. The TypeScript one is an Electron app laid out like [T3 Code](https://github.com/pingdotgg/t3code) (pnpm, Effect, React, vite-plus) and enforces 15 tested rules through TypeScript 7 with the Effect language service, type-aware [oxlint](https://oxc.rs) with rules of our own, a dependency and architecture check, and journeys that drive the built app through Playwright; it has a new-feature command, packaging and a CI workflow. The iOS and Rust starters don't have CI or a new-feature command yet. b-stack's own CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the repo checks and the Rust and TypeScript rule suites; the iOS suite needs Xcode 27.2, so it runs on a Mac by hand.
 
+## The loops
+
+![Three nested loops: the build loop runs on every edit, the full-send loop takes a change from evidence to merge, and the correction loop turns an escaped mistake into a tested rule](.github/loops.svg)
+
+The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop, full send, takes one change from evidence to a merged PR. The outer loop turns a mistake found twice into a rule with test cases on every platform. Colors show which repo owns a step: b-stack, or [tstack](https://github.com/BrettHamlin/tstack). The differential sweep (yellow) is still being wired into the loops.
+
 ## Using it
 
 Ask your agent (Claude Code, Codex, …) from this repo:
