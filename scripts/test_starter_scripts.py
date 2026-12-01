@@ -8502,6 +8502,22 @@ class CheckpointsTests(unittest.TestCase):
         self.assertNotEqual(ep.returncode, 0, 'non-local return inside stage() must fail to compile')
         self.assertIn('return', (ep.stdout + ep.stderr).lower(), ep.stdout + ep.stderr)
 
+    def test_audit_unisolated_summary_reads_line_separator_values(self) -> None:
+        # A captured string holding U+2028 must not split its JSONL row (same rule as the hand-back readers).
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import audit as audit_mod
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        p = self.root / 'iso_new.jsonl'
+        row = {'id': 'a', 'checkpoints': [
+            {'name': 'parse', 'value': 'x\u2028y', 'error': None, 'isolated': False, 'isolated_reason': 'first stage'},
+            {'name': 'totals', 'value': 1, 'error': None, 'isolated': True},
+        ]}
+        p.write_text(json.dumps(row, ensure_ascii=False) + '\n', encoding='utf-8')
+        self.assertIn('\u2028', p.read_text(encoding='utf-8'))
+        self.assertEqual([name for name, _ in audit_mod._unisolated_summary_from_jsonl(p)], ['parse'])
+
     def test_record_kt_stage_mapof_live_and_catches_leak(self) -> None:
         # Option B: typed reified `stage` must perturb one-entry mapOf live (to {}) and catch
         # a cross-input leak routed through `stage` as NOT LOCALIZED.

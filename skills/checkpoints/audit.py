@@ -790,7 +790,7 @@ def _unisolated_summary_from_jsonl(new_path: Path) -> list[tuple[str, str]]:
     reasons: dict[str, str] = {}
     if not new_path.is_file():
         return []
-    for line in new_path.read_text(encoding='utf-8').splitlines():
+    for line in new_path.read_text(encoding='utf-8').split('\n'):
         if not line.strip():
             continue
         cps = json.loads(line).get('checkpoints') or []
