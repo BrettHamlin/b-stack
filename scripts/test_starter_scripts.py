@@ -8391,11 +8391,12 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(clean_cps, {'s1': 10, 's2': 20})
         self.assertEqual(pert_cps, {'s1': 11, 's2': 22})
 
-        # (b) & (c) Kotlin erased-generic wrapper + Nothing-typed stage calls (standalone, runCatching, stored () -> Nothing, explicit Nothing return)
+        # (b) & (c) Kotlin erased-generic wrapper + Nothing-typed stageAny calls + reified stage forms
         java_bin2, kt_jar = self._compile_kotlin_harness('kotlin_generic_and_nothing', '''
             fun <T> wrapCheckpoint(rec: CheckpointRecorder, x: T): T = rec.checkpointAny("s1", x)
             fun <T> wrapStage(rec: CheckpointRecorder, fn: () -> T): T = rec.stageAny("s2", block = fn)
-            fun failExplicit(rec: CheckpointRecorder): Nothing = rec.stage("explicit_nothing") { error("dead") }
+            fun failExplicit(rec: CheckpointRecorder): Nothing = rec.stageAny("explicit_nothing") { error("dead") }
+            fun helperFn(): Int = 7
             fun main(args: Array<String>) {
                 val rec = CheckpointRecorder.shared
                 rec.setContract(args[0])
@@ -8415,14 +8416,14 @@ class CheckpointsTests(unittest.TestCase):
                 rec.confirmEntry(true)
                 rec.end()
                 rec.begin("g-3")
-                val rc = runCatching { rec.stage("rc_nothing") { error("rc bad") } }
+                val rc = runCatching { rec.stageAny("rc_nothing") { error("rc bad") } }
                 check(rc.isFailure) { "runCatching should capture thrown error" }
                 rec.confirmEntry(true)
                 rec.end()
                 rec.begin("g-4")
                 val f: () -> Nothing = { error("stored bad") }
                 try {
-                    rec.stage("stored_nothing", f)
+                    rec.stageAny("stored_nothing", f)
                 } catch (_: IllegalStateException) {
                     // expected
                 }
@@ -8435,6 +8436,23 @@ class CheckpointsTests(unittest.TestCase):
                     // expected
                 }
                 rec.confirmEntry(true)
+                rec.end()
+                rec.begin("g-6")
+                val ok = true
+                val cond = rec.stage("cond") { if (ok) 3 else error("x") }
+                val refVal = rec.stage("ref", block = ::helperFn)
+                val vi = rec.stage("vi", isolated = true, view = { mapOf("seen" to it) }) { cond + refVal }
+                try {
+                    rec.stage("thr") { throw IllegalArgumentException("boom") }
+                } catch (_: IllegalArgumentException) {
+                    // expected
+                }
+                try {
+                    rec.stage("todo") { TODO("later") }
+                } catch (_: NotImplementedError) {
+                    // expected
+                }
+                rec.confirmEntry(vi == 10)
                 rec.end()
                 rec.finish()
             }
@@ -8453,6 +8471,72 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(kt_recs[3]['checkpoints'][0]['error'], 'IllegalStateException: stored bad')
         self.assertEqual(kt_recs[4]['checkpoints'][0]['name'], 'explicit_nothing')
         self.assertEqual(kt_recs[4]['checkpoints'][0]['error'], 'IllegalStateException: dead')
+        g6_cps = {c['name']: c for c in kt_recs[5]['checkpoints']}
+        self.assertEqual(g6_cps['cond']['value'], 3)
+        self.assertEqual(g6_cps['ref']['value'], 7)
+        self.assertEqual(g6_cps['vi']['value'], {'seen': 10})
+        self.assertIs(g6_cps['vi']['isolated'], True)
+        self.assertEqual(g6_cps['thr']['error'], 'IllegalArgumentException: boom')
+        self.assertIn('NotImplementedError', g6_cps['todo']['error'])
+
+    def test_record_kt_stage_mapof_live_and_catches_leak(self) -> None:
+        # Option B: typed reified `stage` must perturb one-entry mapOf live (to {}) and catch
+        # a cross-input leak routed through `stage` as NOT LOCALIZED.
+        inputs = self.write_jsonl('stage_leak_in.jsonl', [
+            {'id': 'i1', 'x': 10},
+            {'id': 'i2', 'x': 20},
+            {'id': 'i3', 'x': 30},
+        ])
+        contract = self.root / 'stage_leak.json'
+        contract.write_text(json.dumps({
+            'entry': 'StageLeak.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 's1', 'why': 'First stage'},
+                {'name': 's2', 'target': 's2', 'why': 'Second stage'},
+            ],
+        }), encoding='utf-8')
+        java_bin, leak_jar = self._compile_kotlin_harness('kotlin_stage_mapof_leak', '''
+            import java.io.File
+            fun main(args: Array<String>) {
+                val rec = CheckpointRecorder.shared
+                rec.setContract(args[0])
+                rec.setInputs(args[1])
+                rec.setOutput(args[2])
+                var sharedBias = 0
+                for (line in File(args[1]).readLines().filter { it.isNotBlank() }) {
+                    val row = parseJson(line).asObject()
+                    val id = row["id"]!!.asString()
+                    val x = row["x"]!!.asInt()
+                    rec.begin(id)
+                    val a = rec.stage("s1") { mapOf("v" to (x + sharedBias)) }
+                    val b = rec.stage("s2") { mapOf("total" to (((a["v"] as? Int) ?: 0) * 2)) }
+                    sharedBias = (b["total"] as? Int) ?: -1
+                    rec.confirmEntry(true)
+                    rec.end()
+                }
+                rec.finish()
+            }
+        ''')
+        # Direct perturb run on s1 must report perturb_mode == "live"
+        pert_out = self.root / 'stage_s1_pert.jsonl'
+        subprocess.run([java_bin, '-jar', str(leak_jar), str(contract), str(inputs), str(pert_out)],
+                       env=dict(os.environ, CHECKPOINTS_PERTURB='s1'), check=True, capture_output=True, text=True)
+        meta = json.loads(Path(f'{pert_out}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual(meta.get('perturb_mode'), 'live', meta)
+        first_rec = json.loads(pert_out.read_text(encoding='utf-8').splitlines()[0])
+        self.assertEqual(first_rec['checkpoints'][0]['value'], {})
+
+        # verify.py --cmd must catch s2 NOT LOCALIZED at s1 on i2
+        v_bad = self.run_tool(
+            'verify.py', str(contract), str(inputs),
+            '--cmd', f'{java_bin} -jar {leak_jar} {{contract}} {{inputs}} {{out}}', '--json',
+        )
+        self.assertEqual(v_bad.returncode, 1, v_bad.stdout + v_bad.stderr)
+        d_bad = json.loads(v_bad.stdout)
+        by_name = {c['name']: c for c in d_bad['checkpoints']}
+        self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED', d_bad)
+        self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
+        self.assertEqual(by_name['s2']['example_id'], 'i2')
 
 
 if __name__ == '__main__':
