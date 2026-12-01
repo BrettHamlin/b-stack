@@ -8369,7 +8369,8 @@ class CheckpointsTests(unittest.TestCase):
                     rec.begin("j-1");
                     Integer a = rec.checkpoint("s1", 10);
                     Integer b = rec.stage("s2", () -> a * 2);
-                    rec.confirmEntry(b == 20);
+                    Integer c = rec.stageAny("s3", true, () -> b + 1);
+                    rec.confirmEntry(c == 21);
                     rec.end();
                     rec.finish();
                 }
@@ -8388,8 +8389,8 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(jr2.returncode, 0, jr2.stdout + jr2.stderr)
         clean_cps = {c['name']: c['value'] for c in json.loads(java_clean.read_text(encoding='utf-8').strip())['checkpoints']}
         pert_cps = {c['name']: c['value'] for c in json.loads(java_pert.read_text(encoding='utf-8').strip())['checkpoints']}
-        self.assertEqual(clean_cps, {'s1': 10, 's2': 20})
-        self.assertEqual(pert_cps, {'s1': 11, 's2': 22})
+        self.assertEqual(clean_cps, {'s1': 10, 's2': 20, 's3': 21})
+        self.assertEqual(pert_cps, {'s1': 11, 's2': 22, 's3': 23})
 
         # (b) & (c) Kotlin erased-generic wrapper + Nothing-typed stageAny calls + reified stage forms
         java_bin2, kt_jar = self._compile_kotlin_harness('kotlin_generic_and_nothing', '''
@@ -8440,7 +8441,9 @@ class CheckpointsTests(unittest.TestCase):
                 rec.begin("g-6")
                 val ok = true
                 val cond = rec.stage("cond") { if (ok) 3 else error("x") }
-                val refVal = rec.stage("ref", block = ::helperFn)
+                val posFn: () -> Int = { 5 }
+                val posVal = rec.stage("pos", posFn)
+                val refVal = rec.stage("ref", ::helperFn)
                 val vi = rec.stage("vi", isolated = true, view = { mapOf("seen" to it) }) { cond + refVal }
                 try {
                     rec.stage("thr") { throw IllegalArgumentException("boom") }
@@ -8473,11 +8476,30 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(kt_recs[4]['checkpoints'][0]['error'], 'IllegalStateException: dead')
         g6_cps = {c['name']: c for c in kt_recs[5]['checkpoints']}
         self.assertEqual(g6_cps['cond']['value'], 3)
+        self.assertEqual(g6_cps['pos']['value'], 5)
         self.assertEqual(g6_cps['ref']['value'], 7)
         self.assertEqual(g6_cps['vi']['value'], {'seen': 10})
         self.assertIs(g6_cps['vi']['isolated'], True)
         self.assertEqual(g6_cps['thr']['error'], 'IllegalArgumentException: boom')
         self.assertIn('NotImplementedError', g6_cps['todo']['error'])
+
+        # (d) Early non-local `return` inside inline `stage` must be rejected at compile time (crossinline)
+        early_src = self.root / 'early_return_stage.kt'
+        early_src.write_text(textwrap.dedent('''\
+            fun early(rec: CheckpointRecorder, positive: Boolean): Int =
+                rec.stage("early") { if (positive) return 7 else 8 }
+            fun main() {
+                println(early(CheckpointRecorder.shared, true))
+            }
+        '''), encoding='utf-8')
+        early_jar = self._kotlin_test_cache_dir() / f'early-ret-{os.getpid()}.jar'
+        early_jar.unlink(missing_ok=True)
+        ep = subprocess.run(
+            [kotlinc_bin, str(CHECKPOINTS / 'record.kt'), str(early_src), '-include-runtime', '-d', str(early_jar)],
+            env=kt_env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(ep.returncode, 0, 'non-local return inside stage() must fail to compile')
+        self.assertIn('return', (ep.stdout + ep.stderr).lower(), ep.stdout + ep.stderr)
 
     def test_record_kt_stage_mapof_live_and_catches_leak(self) -> None:
         # Option B: typed reified `stage` must perturb one-entry mapOf live (to {}) and catch

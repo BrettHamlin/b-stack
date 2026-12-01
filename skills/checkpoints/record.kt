@@ -1112,12 +1112,16 @@ class CheckpointRecorder {
     // `cannot use 'Nothing' as reified type parameter`, the block always throws: call `stageAny` instead.
     // Also use `stageAny` from `fun <T>` wrappers. There, and from Java, a one-entry `mapOf`/`listOf`
     // or `Map.of` gets `perturbation: recorded`, so return a `LinkedHashMap`/`ArrayList` where leaks matter.
+    @JvmName("stageBlock")
+    inline fun <reified T> stage(name: String, crossinline block: () -> T): T =
+        stage(name, isolated = null, isolatedReason = null, view = null, block = block)
+
     inline fun <reified T> stage(
         name: String,
         isolated: Boolean? = null,
         isolatedReason: String? = null,
         noinline view: ((T) -> Any?)? = null,
-        block: () -> T,
+        crossinline block: () -> T,
     ): T {
         return try {
             val value = block()
@@ -1136,9 +1140,11 @@ class CheckpointRecorder {
         }
     }
 
+    @JvmName("stageAnyBlock")
     fun <T> stageAny(name: String, block: () -> T): T =
         stageAny(name, isolated = null, isolatedReason = null, view = null, block = block)
 
+    @JvmOverloads
     fun <T> stageAny(
         name: String,
         isolated: Boolean? = null,
