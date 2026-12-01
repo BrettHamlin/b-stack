@@ -518,8 +518,8 @@ def cmd_grade(args: argparse.Namespace) -> int:
                 status = 'protocol_error'
                 passed = [False] * len(cases)
 
-    # Verify graded files were not mutated while the runner executed
-    if graded_files:
+    # Verify graded files were not mutated while the runner executed (preserve canary_leak as terminal status)
+    if graded_files and not canary_leaked:
         for fp, before_sha in graded_files.items():
             p = Path(fp)
             if not p.is_file() or _sha256_file(p) != before_sha:
@@ -646,6 +646,14 @@ def cmd_lock_layer(args: argparse.Namespace) -> int:
             return 1
         if layer_cases_sha == existing.get('layer_cases_sha256'):
             print(f'keytool: --amend for layer {args.layer!r} requires changed cases for that layer', file=sys.stderr)
+            return 1
+        new_resolved = {str(Path(fp).resolve()) for fp in args.files}
+        missing_prev = sorted(set(existing.get('files', {}).keys()) - new_resolved)
+        if missing_prev:
+            print(
+                f'keytool: --amend for layer {args.layer!r} cannot drop previously locked file(s): {", ".join(missing_prev)}',
+                file=sys.stderr,
+            )
             return 1
 
     try:

@@ -5169,12 +5169,28 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(by_x, {1: 10, 2: 25})
         self.assertEqual(locked['resolved_disagreements'], 1)
 
-        # Resolution that drops a required rule (R2) must be rejected by --require-rules R1,R2
-        res_drop_r2 = self.write_json('res_drop_r2.json', {did: 'A'})
-        proc_drop = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                                '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
+        # Resolution that drops a required rule (R2) must reach merged validation and fail
+        ka2 = self.write_json('a2.json', {'cases': [
+            {'layer': 'model', 'rule': 'R1', 'label': 'x', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R2', 'label': 'y', 'input': {'x': 2}, 'expected': 20},
+        ]})
+        kb2 = self.write_json('b2.json', {'cases': [
+            {'layer': 'model', 'rule': 'R2', 'label': 'x', 'input': {'x': 1}, 'expected': 10},
+            {'layer': 'model', 'rule': 'R1', 'label': 'y', 'input': {'x': 2}, 'expected': 20},
+        ]})
+        dis2 = self.root / 'vault/dis2.json'
+        p_d2 = self.run_kt('reconcile', '--key-a', str(ka2), '--model-a', 'claude-opus-5-5',
+                           '--key-b', str(kb2), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
+                           '--require-rules', 'R1,R2', '--disagreements-out', str(dis2), '--json')
+        self.assertEqual(p_d2.returncode, 3)
+        d_rows = {d['input']['x']: d['id'] for d in json.loads(dis2.read_text())['disagreements']}
+        # Pick A (R1) for x=1 and B (R1) for x=2 -> merged key loses R2
+        res_drop_r2 = self.write_json('res_drop_r2.json', {d_rows[1]: 'A', d_rows[2]: 'B'})
+        proc_drop = self.run_kt('reconcile', '--key-a', str(ka2), '--model-a', 'claude-opus-5-5',
+                                '--key-b', str(kb2), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
                                 '--require-rules', 'R1,R2', '--resolutions', str(res_drop_r2))
         self.assertEqual(proc_drop.returncode, 1)
+        self.assertIn('ERROR merged: missing required rule: R2', proc_drop.stderr)
 
     def test_grade_strict_types_f1_redraw_and_timeout_canary(self) -> None:
         vault = self.write_json('vault/k.json', {
@@ -5297,20 +5313,28 @@ class AnswerKeyTests(unittest.TestCase):
             1,
         )
 
-        # Tampered stored cases_sha256 with identical cases must fail
+        # Tampered stored cases_sha256 with CHANGED model cases must fail with digest-mismatch diagnostic
         k1_fake = self.write_json('vault/k1_fake.json', {'canary': 'f'*32, 'cases_sha256': 'a'*64, 'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1}
+            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
+            {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
         ]})
         rec1_fake = self.root / 'vault/rec1_fake.json'
         self.assertEqual(self.run_kt('grade', '--key', str(k1_fake), '--runner', f'{sys.executable} {runner}',
                                      '--files', str(f), '--receipt-out', str(rec1_fake)).returncode, 0)
-        self.assertEqual(
-            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
-                        '--amended-key', str(k1_fake), '--amended-receipt', str(rec1_fake)).returncode,
-            1,
-        )
+        p_fake = self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
+                             '--amended-key', str(k1_fake), '--amended-receipt', str(rec1_fake))
+        self.assertEqual(p_fake.returncode, 1)
+        self.assertIn('does not match recomputed cases digest', p_fake.stderr)
 
-        # Genuine amended key with changed model cases + passing receipt passes
+        # lock-layer --amend cannot silently drop a previously locked file
+        f2 = self.root / 'model_extra.py'
+        f2.write_text('y = 1\n')
+        m2 = self.root / 'vault/layers2.json'
+        rec_pair = self.root / 'vault/rec_pair.json'
+        self.assertEqual(self.run_kt('grade', '--key', str(k1), '--runner', f'{sys.executable} {runner}',
+                                     '--files', str(f), str(f2), '--receipt-out', str(rec_pair)).returncode, 0)
+        self.assertEqual(self.run_kt('lock-layer', '--manifest', str(m2), '--layer', 'model',
+                                     '--key', str(k1), '--receipt', str(rec_pair), '--files', str(f), str(f2)).returncode, 0)
         k2 = self.write_json('vault/k2.json', {'canary': '1'*32, 'cases': [
             {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
             {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
@@ -5318,6 +5342,10 @@ class AnswerKeyTests(unittest.TestCase):
         rec2 = self.root / 'vault/rec2.json'
         self.assertEqual(self.run_kt('grade', '--key', str(k2), '--runner', f'{sys.executable} {runner}',
                                      '--files', str(f), '--receipt-out', str(rec2)).returncode, 0)
+        p_drop_file = self.run_kt('lock-layer', '--amend', '--manifest', str(m2), '--layer', 'model',
+                                  '--key', str(k2), '--receipt', str(rec2), '--files', str(f))
+        self.assertEqual(p_drop_file.returncode, 1)
+        self.assertIn('cannot drop previously locked file', p_drop_file.stderr)
         self.assertEqual(
             self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
                         '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
