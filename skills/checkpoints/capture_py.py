@@ -92,7 +92,12 @@ class _NestedCallAbort(BaseException):
     the code under test cannot swallow it with `except Exception`."""
 
 
-def _perturb_real_value(value: Any) -> Any:
+def _last_in_serialized_order(items: Any, max_depth: int) -> Any:
+    """The set element that sorts last by canonical JSON of its serialized form, as sets are recorded."""
+    return max(items, key=lambda item: canonical_json(serialize(item, max_depth=max_depth)))
+
+
+def _perturb_real_value(value: Any, max_depth: int) -> Any:
     if isinstance(value, bool):
         return not value
     if isinstance(value, (int, float)):
@@ -118,13 +123,13 @@ def _perturb_real_value(value: Any) -> Any:
     if isinstance(value, set):
         out_set = set(value)
         if out_set:
-            out_set.remove(sorted(out_set, key=repr)[-1])
+            out_set.remove(_last_in_serialized_order(out_set, max_depth))
         else:
             out_set.add('__perturbed__')
         return out_set
     if isinstance(value, frozenset):
         if value:
-            drop = sorted(value, key=repr)[-1]
+            drop = _last_in_serialized_order(value, max_depth)
             return frozenset(x for x in value if x != drop)
         return frozenset({'__perturbed__'})
     if value is None:
@@ -143,15 +148,20 @@ def _perturb_real_value(value: Any) -> Any:
     return '__perturbed__'
 
 
-def perturb_live_value(value: Any) -> tuple[Any, bool]:
+def perturb_live_value(value: Any, *, max_depth: int = DEFAULT_MAX_DEPTH) -> tuple[Any, bool]:
     """Perturb a stage's real return value for verify.py --path and CHECKPOINTS_PERTURB alike.
 
     Returns (perturbed, True), or (value, False) when the value cannot change in place (a non-finite
-    float, where + 1 changes nothing), so the caller perturbs the recorded value instead (FORMAT.md).
+    float, or a perturbation whose serialized form is unchanged, like dropping NaN from a set), so the
+    caller perturbs the recorded value instead (FORMAT.md).
     """
     if isinstance(value, float) and not math.isfinite(value):
         return value, False
-    return _perturb_real_value(value), True
+    before = canonical_json(serialize(value, max_depth=max_depth))
+    perturbed = _perturb_real_value(value, max_depth)
+    if canonical_json(serialize(perturbed, max_depth=max_depth)) == before:
+        return value, False
+    return perturbed, True
 
 
 def live_perturb_stage(spec: dict[str, Any] | None) -> bool:
@@ -507,23 +517,24 @@ def capture_records(
                     raise
                 finally:
                     state.stack.pop()
+                # Every call counts and is perturbed, even after the program caught an earlier stage's
+                # error (nothing more is recorded then, but a leak into the next input still shows).
+                state.perturb_counts[name] = state.perturb_counts.get(name, 0) + 1
+                hit = False
+                if state.perturb_spec is not None:
+                    p_name, p_occ = state.perturb_spec
+                    hit = p_name == name and (p_occ is None or p_occ == state.perturb_counts[name])
+                live_hit = False
+                # An isolated sweep feeds the next stage the old value, so keep perturbations in the recording.
+                if hit and live_capable and state.old_checkpoints is None:
+                    result, live_hit = perturb_live_value(result, max_depth=state.max_depth)
+                    state.live_perturbs += live_hit
                 if not state.error_recorded:
-                    state.perturb_counts[name] = state.perturb_counts.get(name, 0) + 1
-                    hit = False
-                    if state.perturb_spec is not None:
-                        p_name, p_occ = state.perturb_spec
-                        hit = p_name == name and (p_occ is None or p_occ == state.perturb_counts[name])
-                    live_hit = False
-                    # An isolated sweep feeds the next stage the old value, so keep perturbations in the recording.
-                    if hit and live_capable and state.old_checkpoints is None:
-                        result, live_hit = perturb_live_value(result)
                     captured = _extract_captured(fn, capture_spec, args, kwargs, result)
                     viewed = apply_view(captured, view_spec)
                     serialized = serialize(viewed, max_depth=state.max_depth)
                     serialized = apply_ignore(serialized, ignore_paths)
-                    if live_hit:
-                        state.live_perturbs += 1
-                    elif hit:
+                    if hit and not live_hit:
                         serialized = perturb_serialized_value(serialized)
                         state.recorded_perturbs += 1
                     ev = {

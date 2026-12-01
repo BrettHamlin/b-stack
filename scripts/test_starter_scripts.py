@@ -4629,6 +4629,47 @@ class CheckpointsTests(unittest.TestCase):
         code, _, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse#1', env_contract=str(contract))
         self.assertEqual((code, meta.get('perturb_mode')), (0, 'live'))
 
+    def test_perturbation_reaches_stages_after_a_caught_stage_error(self) -> None:
+        # parse raises on input 1 and run() catches it; total still runs there. Perturbing that total
+        # must still change the real value, so the leak into input 2's parse is caught under both routes.
+        pkg, contract, inputs = self._cmd_pipe(
+            'caught', '_last = [0]\ndef parse(x):\n    if x == 1:\n        raise ValueError("bad")\n    return x + _last[0]\n',
+            'def total(y):\n    return y * 2\n',
+            run_src='def run(x):\n    try:\n        p = parse(x)\n    except ValueError:\n        p = 0\n'
+                    '    t = total(p)\n    _last[0] = t\n    return t\n')
+        inputs = self.write_jsonl('caught/inputs.jsonl', [{'id': 'i1', 'x': 1}, {'id': 'i2', 'x': 2}])
+        modes = self._verify_modes(contract, inputs, pkg)
+        for route in ('path', 'cmd'):
+            self.assertEqual(modes[route]['total'], ('NOT LOCALIZED', 'live'), route)
+
+    def test_live_set_perturbation_ignores_hash_seed(self) -> None:
+        # The element dropped from a set is the last one in serialized order, whatever PYTHONHASHSEED is.
+        code = textwrap.dedent(f"""
+            import sys
+            sys.path.insert(0, {str(CHECKPOINTS)!r})
+            from capture_py import perturb_live_value
+            from common import canonical_json, serialize
+            value, live = perturb_live_value(frozenset({{frozenset({{'a', 'z'}}), frozenset({{'b', 'y'}})}}))
+            print(canonical_json(serialize(value)), live)
+        """)
+        seen = set()
+        for seed in ('0', '1', '2'):
+            proc = subprocess.run([sys.executable, '-c', code], env=dict(os.environ, PYTHONHASHSEED=seed),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            seen.add(proc.stdout.strip())
+        self.assertEqual(seen, {'[["a","z"]] True'})
+
+    def test_live_perturbation_that_changes_nothing_falls_back_to_recorded(self) -> None:
+        # NaN != NaN, so dropping it from a frozenset leaves the set as it was: record the change instead.
+        pkg, contract, inputs = self._cmd_pipe('nanset', 'def parse(x):\n    return frozenset({float("nan")})\n',
+                                               'def total(s):\n    return len(s)\n')
+        out = self.root / 'nanset' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', []], ['total', 1]])
+        self.assertEqual(meta.get('perturb_mode'), 'recorded')
+
     def test_verify_cmd_wrapping_capture_py_is_live_without_bootstrap_stamp(self) -> None:
         # verify.py --cmd around capture_py.py, with no earlier stamp, localizes both stages live,
         # catches a leak between inputs, and the resulting capture passes the audit.
