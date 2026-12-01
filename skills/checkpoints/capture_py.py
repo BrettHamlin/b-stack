@@ -78,7 +78,7 @@ class _RunState:
         self.nested = False
         self.fed: list[str] = []
         # Set when a checkpointed call starts inside another after a stage was fed in this input: feeding may have
-        # changed control flow, so the input's events are replaced with markers (spec D5).
+        # changed control flow, so the input's events are replaced with one marker per old event.
         self.feeding_changed: str | None = None
         self.not_isolated: dict[str, str] = {}
 
@@ -596,7 +596,8 @@ def capture_records(
                 pass
 
 
-_NESTS_FIX = ('add "isolation": "none" to checkpoints.json, skip isolated/, and make sure directed/ reaches every '
+_NESTS_FIX = ('add "isolation": "none" to checkpoints.json in run/ and directed/ (this changes the contract hash, so '
+              'run verify.py and the captures again), leave out isolated/, and make sure directed/ compares every '
               'stage instead')
 
 
@@ -623,9 +624,11 @@ def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> 
             depth = cp.get('depth')
             if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
                 raise CheckpointsError(
-                    f'{path}: input {rec.get("id")!r} event {cp.get("name")!r} has no valid "depth" (a whole number 0 or more), so this old capture '
-                    'cannot show whether its stages call each other. Capture the old side again with this '
-                    'capture_py.py, then run the isolated sweep again'
+                    f'{path}: input {rec.get("id")!r} event {cp.get("name")!r} has no valid "depth" (a whole number 0 '
+                    'or more), so this old capture cannot show whether its stages call each other: an isolated sweep '
+                    'needs an old side captured by this capture_py.py (Python). For a Python old side, capture it '
+                    'with this capture_py.py; for an old side from another recorder, leave out isolated/ and cover '
+                    'every stage in directed/'
                 )
             if depth > 0 and nested is None:
                 nested = (rec.get('id'), str(cp.get('name')), depth)
@@ -634,15 +637,13 @@ def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> 
             raise CheckpointsError(
                 f'{path}: input {rec.get("id")!r} has "nested": true: a checkpointed stage ran inside another after '
                 'an earlier error stopped recording, so the old pipeline nests and an isolated sweep cannot feed its '
-                'stages. Add "isolation": "none" to checkpoints.json, skip isolated/, and make sure directed/ '
-                'reaches every stage instead'
+                f'stages: {_NESTS_FIX}'
             )
     if nested is not None:
         rec_id, name, depth = nested
         raise CheckpointsError(
             f'{path}: input {rec_id!r} stage {name!r} ran inside another checkpointed call (depth {depth}), so the '
-            'old pipeline nests and an isolated sweep cannot feed its stages. Add "isolation": "none" to '
-            'checkpoints.json, skip isolated/, and make sure directed/ reaches every stage instead'
+            f'old pipeline nests and an isolated sweep cannot feed its stages: {_NESTS_FIX}'
         )
 
 
@@ -707,7 +708,9 @@ def main(argv: list[str] | None = None) -> int:
             if contract.get('isolation') == 'none':
                 raise CheckpointsError(
                     f'{args.contract} sets "isolation": "none" because its stages call each other, so it has no '
-                    'isolated sweep: leave out isolated/ and cover every stage in directed/ instead'
+                    'isolated sweep: leave out isolated/ and make sure directed/ compares every stage instead. If its '
+                    'stages no longer call each other, remove the field from checkpoints.json in run/ and directed/ '
+                    '(this changes the contract hash, so run verify.py and the captures again)'
                 )
             isolated_from_sha = sha256_file(args.isolated_from)
             old_records = load_jsonl(args.isolated_from)

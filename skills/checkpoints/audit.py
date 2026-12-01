@@ -773,33 +773,48 @@ def _first_failure(res: dict[str, Any]) -> str:
     return 'audit failed'
 
 
+class _MalformedFile(Exception):
+    """A capture or sweep line that is not JSON; reported as a failed check, never a traceback."""
+
+
+def _jsonl(path: Path) -> list[dict[str, Any]]:
+    """The records of a JSONL file (split on LF only), or _MalformedFile naming the folder, file and line."""
+    if not path.is_file():
+        return []
+    out = []
+    for n, line in enumerate(path.read_text(encoding='utf-8').split('\n'), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            rec = None
+        if not isinstance(rec, dict):
+            raise _MalformedFile(f'{path.parent.name}/{path.name} line {n} is not valid JSON (the file may be cut '
+                                 'short); rebuild it with the tool that wrote it')
+        out.append(rec)
+    return out
+
+
 def _unisolated_later_stages(new_path: Path) -> set[str]:
     """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed:
     derived strictly from the hash-checked JSONL. Every isolated occurrence must carry explicit `isolated: true`;
-    both `isolated: false` and absent markers count as unisolated."""
+    both `isolated: false` and absent markers count as unisolated. The first event is normally never fed, so it is
+    skipped, but a marker ("feeding changed control flow") is not: its whole input was discarded."""
     out: set[str] = set()
-    if not new_path.is_file():
-        return out
-    for line in new_path.read_text(encoding='utf-8').split('\n'):
-        if not line.strip():
-            continue
-        cps = json.loads(line).get('checkpoints') or []
-        for cp in cps[1:]:
+    for rec in _jsonl(new_path):
+        for i, cp in enumerate(rec.get('checkpoints') or []):
+            if i == 0 and not is_marker(cp):
+                continue
             if cp.get('isolated') is not True:
                 out.add(str(cp.get('name')))
     return out
 
-
 def _unisolated_summary_from_jsonl(new_path: Path, contract_names: Any = ()) -> list[tuple[str, str]]:
     """Derive [(base_stage_name, reason)] for every checkpoint occurrence not marked `isolated: true` in the JSONL."""
     reasons: dict[str, str] = {}
-    if not new_path.is_file():
-        return []
-    for line in new_path.read_text(encoding='utf-8').split('\n'):
-        if not line.strip():
-            continue
-        cps = json.loads(line).get('checkpoints') or []
-        for cp in cps:
+    for rec in _jsonl(new_path):
+        for cp in rec.get('checkpoints') or []:
             if cp.get('isolated') is not True:
                 base = stage_base(str(cp.get('name', '')), contract_names)
                 if base and base not in reasons:
@@ -807,19 +822,12 @@ def _unisolated_summary_from_jsonl(new_path: Path, contract_names: Any = ()) -> 
                     reasons[base] = str(reason) if isinstance(reason, str) and reason.strip() else 'not marked isolated'
     return sorted(reasons.items())
 
-
 def _first_nested_event(run_dir: Path) -> tuple[str, Any, str] | None:
     """(file, input id, what happened) for the first input in run/old.jsonl or run/new.jsonl where a checkpointed
     call ran inside another: an event with depth above 0, or a record marked "nested": true (nesting after an error
     stopped recording). run/ is never fed, so this is how the code really calls its stages."""
     for fname in ('old.jsonl', 'new.jsonl'):
-        path = run_dir / fname
-        if not path.is_file():
-            continue
-        for line in path.read_text(encoding='utf-8').split('\n'):
-            if not line.strip():
-                continue
-            rec = json.loads(line)
+        for rec in _jsonl(run_dir / fname):
             for cp in rec.get('checkpoints') or []:
                 depth = cp.get('depth')
                 if isinstance(depth, int) and not isinstance(depth, bool) and depth > 0:
@@ -830,22 +838,26 @@ def _first_nested_event(run_dir: Path) -> tuple[str, Any, str] | None:
     return None
 
 
+def _old_depth_state(run_dir: Path) -> str:
+    """Whether run/old.jsonl records depth: "all" (capture_py.py writes it on every event), "none" (another
+    recorder, so no isolated sweep can be fed from it), or "mixed", which is malformed."""
+    has = [('depth' in cp) for rec in _jsonl(run_dir / 'old.jsonl') for cp in rec.get('checkpoints') or []
+           if isinstance(cp, dict) and not is_marker(cp)]
+    if has and not any(has):
+        return 'none'
+    return 'all' if all(has) else 'mixed'
+
+
 def _marker_problem(new_path: Path) -> str | None:
     """A marker ("feeding changed control flow") stands for an old event whose input the isolated run could not
     trust, so it must not carry a value or a depth."""
-    if not new_path.is_file():
-        return None
-    for line in new_path.read_text(encoding='utf-8').split('\n'):
-        if not line.strip():
-            continue
-        rec = json.loads(line)
+    for rec in _jsonl(new_path):
         for cp in rec.get('checkpoints') or []:
             if is_marker(cp) and ('value' in cp or 'depth' in cp or cp.get('isolated') is not False):
                 return (f'input {rec.get("id")!r} stage {str(cp.get("name"))!r} is marked "feeding changed control flow" '
                         'but carries a value, a depth, or isolated: true. A marker only names a stage whose input the '
                         'isolated run could not trust, so it has no value and no depth')
     return None
-
 
 def _same_contract_problem(run_dir: Path, dir_dir: Path) -> str | None:
     """None when run/ and directed/ use the same contract (same contract hash); otherwise why not. Fails closed."""
@@ -862,24 +874,143 @@ def _same_contract_problem(run_dir: Path, dir_dir: Path) -> str | None:
 
 
 def _same_input_stages(run_dir: Path) -> set[str]:
-    """Stages compared on the same input in a normal sweep: on each input of sweep.jsonl, every stage up to and
-    including the first one fingerprint.py counts as failing (a later stage can hide its own bug behind it). The
-    pass/fail decision is fingerprint.py's own, so 1 and 1.0 agree here exactly when they do there."""
+    """Stages compared on the same input in a normal sweep. On each input of sweep.jsonl, in the old capture's return
+    order, every stage up to and including the first one fingerprint.py counts as failing is credited (a later stage
+    can hide its own bug behind it), using fingerprint.py's own pass/fail decision. A stage counts only when both
+    old.jsonl and new.jsonl recorded a real event for it on that input: join.py fills a missing side with null, which
+    can look equal, so a one-sided stage stops the run of credit like a failing one, without being credited."""
     out: set[str] = set()
-    sweep = run_dir / 'sweep.jsonl'
-    if not sweep.is_file():
-        return out
     fp_mod = _load_fingerprint_module()
-    for line in sweep.read_text(encoding='utf-8').split('\n'):
-        if not line.strip():
-            continue
-        rec = json.loads(line)
+
+    def recorded(fname: str) -> dict[Any, set[str]]:
+        return {rec.get('id'): {str(cp.get('name')) for cp in rec.get('checkpoints') or []
+                                if isinstance(cp, dict) and not is_marker(cp)}
+                for rec in _jsonl(run_dir / fname)}
+
+    old_names, new_names = recorded('old.jsonl'), recorded('new.jsonl')
+    for rec in _jsonl(run_dir / 'sweep.jsonl'):
+        both = old_names.get(rec.get('id'), set()) & new_names.get(rec.get('id'), set())
         first_bad = fp_mod.first_failing_stage(rec)
         for stage in rec.get('stages') or []:
-            out.add(str(stage.get('name')))
-            if stage.get('name') == first_bad:
+            name = str(stage.get('name'))
+            if name not in both:
+                break
+            out.add(name)
+            if name == first_bad:
                 break
     return out
+
+def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir_dir: Path, *, run_in_sha: str | None,
+                                     no_recheck: bool, verify_cache: dict, sub_results: dict, state: dict) -> None:
+    """Hand-back steps 2 and 3: the isolated sweep (or why there is none) and the directed probes."""
+    # 2. Isolated-stage sweep, unless there can be none. run/ is never fed, so its depths show whether any stage
+    # runs inside another (feeding such a stage its previous stage's old value would not be its input), and an old
+    # side without depth came from another recorder, which capture_py.py --isolated-from cannot feed from.
+    try:
+        run_contract: dict[str, Any] | None = load_contract(run_dir / 'checkpoints.json')
+    except CheckpointsError:
+        run_contract = None
+    contract_names = {c['name'] for c in run_contract['checkpoints']} if run_contract else set()
+    isolation_none = bool(run_contract) and run_contract.get('isolation') == 'none'
+    depth_state = _old_depth_state(run_dir)
+    no_depth = depth_state == 'none'
+    nested = _first_nested_event(run_dir)
+    field_fix = ('add "isolation": "none" to checkpoints.json in run/ and directed/ (this changes the contract hash, so run verify.py and the captures again), leave out isolated/, and make sure directed/ compares every stage')
+    if depth_state == 'mixed':
+        add('isolation', 'FAIL',
+            'some events in run/old.jsonl have "depth" and some do not, so it is malformed: capture_py.py writes depth '
+            'on every event, and another recorder writes it on every event or on none. Capture the old side again')
+    elif nested is not None and not isolation_none and not no_depth:
+        fname, rec_id, what = nested
+        add('isolation', 'FAIL',
+            f'stages in this contract call each other: in run/{fname}, input {rec_id!r}, {what}. An isolated sweep '
+            f'cannot feed stages like that, so {field_fix}')
+    elif nested is None and isolation_none and not no_depth:
+        markers = any(is_marker(cp) for rec in _jsonl(iso_dir / 'new.jsonl') for cp in rec.get('checkpoints') or [])
+        if markers:
+            add('isolation', 'FAIL',
+                '"isolation": "none" is only for contracts whose stages call each other, and no stage in run/ ran '
+                'inside another. isolated/new.jsonl has inputs marked "feeding changed control flow": feeding '
+                'rerouted some inputs, not the code, so "isolation": "none" is not the fix. Remove it from '
+                'checkpoints.json in run/ and directed/ (this changes the contract hash, so run verify.py and the '
+                'captures again), and compare the marked stages on the same input in run/ or directed/')
+        else:
+            add('isolation', 'FAIL',
+                '"isolation": "none" is only for contracts whose stages call each other, but no stage in run/ ran '
+                'inside another (every depth in run/old.jsonl and run/new.jsonl is 0), so this contract is flat. '
+                'Remove "isolation" from checkpoints.json in run/ and directed/ (this changes the contract hash, so '
+                'run verify.py and the captures again) and run the isolated sweep in isolated/')
+    no_isolated_sweep = isolation_none or no_depth
+    state['no_isolated_sweep'] = no_isolated_sweep
+    why_none = ('checkpoints.json sets "isolation": "none" because its stages call each other' if isolation_none else
+                'run/old.jsonl has no "depth" (its old side was not captured by capture_py.py), so no isolated sweep '
+                'can be fed from it')
+    if no_isolated_sweep:
+        if iso_dir.exists():
+            add('isolated', 'FAIL', f'{why_none}, so this hand-back has no isolated sweep: remove isolated/ ({iso_dir})')
+        else:
+            add('isolated', 'NA', f'not applicable: {why_none}, so directed/ must compare every stage instead')
+    elif not iso_dir.is_dir():
+        add('isolated', 'FAIL', f'missing required isolated folder {iso_dir}')
+    else:
+        iso_res = audit_run(
+            **_dir_paths(iso_dir),
+            main_paths=_dir_paths(run_dir),
+            no_recheck=no_recheck,
+            sweep_label='isolated',
+            _verify_cache=verify_cache,
+        )
+        sub_results['isolated'] = iso_res
+        if not iso_res['ok']:
+            add('isolated', 'FAIL', _first_failure(iso_res))
+        else:
+            add('isolated', 'PASS', f'isolated sweep at {iso_dir} passed against {run_dir}')
+        # A stage the isolated sweep could not feed keeps only the comparisons where every earlier stage
+        # already agreed, so its own bug can hide behind an earlier one. Which stages ran unisolated comes
+        # from the capture itself (hash-chained), and each must be compared on the same input somewhere audited.
+        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl')
+        compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
+        missing = sorted(n for n in unisolated if n not in compared)
+        skipped = _unisolated_summary_from_jsonl(iso_dir / 'new.jsonl', contract_names)
+        if missing:
+            add('not_isolated', 'FAIL', f'later stages ran unisolated and were never compared on the same input in run/ or directed/: '
+                f'{", ".join(missing)}; fix the earlier stage that differs, or add a directed probe where the earlier stages agree')
+        elif skipped:
+            add('not_isolated', 'NOTE', '; '.join(f'{name} ({reason})' for name, reason in skipped))
+
+    # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
+    if not dir_dir.is_dir():
+        add('directed', 'FAIL', f'missing required directed folder {dir_dir}')
+        return
+    dir_res = audit_run(
+        **_dir_paths(dir_dir),
+        no_recheck=no_recheck,
+        sweep_label='directed',
+        _verify_cache=verify_cache,
+    )
+    sub_results['directed'] = dir_res
+    dir_old_meta, _ = _read_json(meta_path(dir_dir / 'old.jsonl'))
+    dir_in_sha = dir_old_meta.get('inputs_sha') if dir_old_meta else None
+    if not dir_res['ok']:
+        add('directed', 'FAIL', _first_failure(dir_res))
+    elif run_in_sha and dir_in_sha and dir_in_sha == run_in_sha:
+        add('directed', 'FAIL', f'directed inputs ({dir_in_sha[:12]}) match run inputs; directed/ must use distinct probe inputs')
+    elif no_isolated_sweep and (contract_problem := _same_contract_problem(run_dir, dir_dir)):
+        add('directed', 'FAIL', contract_problem)
+    elif no_isolated_sweep and (unreached := sorted(
+            contract_names - {stage_base(n, contract_names) for n in _same_input_stages(dir_dir)})):
+        add('directed', 'FAIL',
+            f'{why_none}, so directed/ stands in for the isolated sweep and must compare every stage. Each directed '
+            "input counts for its stages, in the old capture's return order (inner stages come before the outer "
+            'stage that calls them), up to and including the first stage fingerprint.py counts as failing, and only '
+            'where both sides recorded the stage; a later stage could hide its own bug behind that one, so an outer '
+            'stage counts only on inputs where every inner stage agrees. These stages were never counted: '
+            f'{", ".join(unreached)}. Each group key in directed/fingerprint.json starts with an input\'s first '
+            'failing stage: add directed inputs where the stages before the missing ones agree, or fix that first '
+            'difference')
+    else:
+        add('directed', 'PASS', f'directed sweep at {dir_dir} passed with distinct inputs'
+            + (', comparing every stage on some input where the stages before it agree' if no_isolated_sweep else ''))
 
 
 def audit_handback(
@@ -898,6 +1029,7 @@ def audit_handback(
     run_dir = root / 'run'
     iso_dir = root / 'isolated'
     dir_dir = root / 'directed'
+    state: dict[str, Any] = {}
 
     # 1. Normal sweep: ROOT/run
     run_in_sha: str | None = None
@@ -918,96 +1050,12 @@ def audit_handback(
         else:
             add('run', 'PASS', f'normal sweep at {run_dir} passed')
 
-    # 2. Isolated-stage sweep, unless the contract nests. run/ is never fed, so its depths show whether any
-    # stage runs inside another; feeding such a stage its previous stage's old value would not be its input.
     try:
-        run_contract: dict[str, Any] | None = load_contract(run_dir / 'checkpoints.json')
-    except CheckpointsError:
-        run_contract = None
-    contract_names = {c['name'] for c in run_contract['checkpoints']} if run_contract else set()
-    isolation_none = bool(run_contract) and run_contract.get('isolation') == 'none'
-    nested = _first_nested_event(run_dir)
-    if nested is not None and not isolation_none:
-        fname, rec_id, what = nested
-        add('isolation', 'FAIL',
-            f'stages in this contract call each other: in run/{fname}, input {rec_id!r}, {what}. An isolated sweep cannot feed stages like that, so add '
-            '"isolation": "none" to checkpoints.json in run/ and directed/, run verify.py and the captures again, '
-            'remove isolated/, and make sure directed/ reaches every stage on both sides')
-    if nested is None and isolation_none:
-        add('isolation', 'FAIL',
-            '"isolation": "none" is only for contracts whose stages call each other, but no stage in run/ ran inside '
-            'another (every depth in run/old.jsonl and run/new.jsonl is 0), so this contract is flat. Remove '
-            '"isolation" from checkpoints.json and run the isolated sweep in isolated/. If capture_py.py --isolated-from '
-            'marked inputs "feeding changed control flow", that nesting came from feeding, not from the code: a fed '
-            "stage got the previous stage's old value, which is not its real input, so the code took another path. "
-            'Those stages must then be compared in run/ or directed/ instead')
-    if isolation_none:
-        if iso_dir.exists():
-            add('isolated', 'FAIL',
-                f'checkpoints.json sets "isolation": "none", so this hand-back has no isolated sweep: remove isolated/ ({iso_dir})')
-        else:
-            add('isolated', 'NA',
-                'not applicable: checkpoints.json sets "isolation": "none" because its stages call each other, '
-                'so directed/ must compare every stage instead')
-    else:
-        if not iso_dir.is_dir():
-            add('isolated', 'FAIL', f'missing required isolated folder {iso_dir}')
-        else:
-            iso_res = audit_run(
-                **_dir_paths(iso_dir),
-                main_paths=_dir_paths(run_dir),
-                no_recheck=no_recheck,
-                sweep_label='isolated',
-                _verify_cache=verify_cache,
-            )
-            sub_results['isolated'] = iso_res
-            if not iso_res['ok']:
-                add('isolated', 'FAIL', _first_failure(iso_res))
-            else:
-                add('isolated', 'PASS', f'isolated sweep at {iso_dir} passed against {run_dir}')
-            # A stage the isolated sweep could not feed keeps only the comparisons where every earlier stage
-            # already agreed, so its own bug can hide behind an earlier one. Which stages ran unisolated comes
-            # from the capture itself (hash-chained), and each must be compared on the same input somewhere audited.
-            unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl')
-            compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
-            missing = sorted(n for n in unisolated if n not in compared)
-            skipped = _unisolated_summary_from_jsonl(iso_dir / 'new.jsonl', contract_names)
-            if missing:
-                add('not_isolated', 'FAIL', f'later stages ran unisolated and were never compared on the same input in run/ or directed/: '
-                    f'{", ".join(missing)}; fix the earlier stage that differs, or add a directed probe where the earlier stages agree')
-            elif skipped:
-                add('not_isolated', 'NOTE', '; '.join(f'{name} ({reason})' for name, reason in skipped))
-
-    # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
-    if not dir_dir.is_dir():
-        add('directed', 'FAIL', f'missing required directed folder {dir_dir}')
-    else:
-        dir_res = audit_run(
-            **_dir_paths(dir_dir),
-            no_recheck=no_recheck,
-            sweep_label='directed',
-            _verify_cache=verify_cache,
-        )
-        sub_results['directed'] = dir_res
-        dir_old_meta, _ = _read_json(meta_path(dir_dir / 'old.jsonl'))
-        dir_in_sha = dir_old_meta.get('inputs_sha') if dir_old_meta else None
-        if not dir_res['ok']:
-            add('directed', 'FAIL', _first_failure(dir_res))
-        elif run_in_sha and dir_in_sha and dir_in_sha == run_in_sha:
-            add('directed', 'FAIL', f'directed inputs ({dir_in_sha[:12]}) match run inputs; directed/ must use distinct probe inputs')
-        elif isolation_none and (contract_problem := _same_contract_problem(run_dir, dir_dir)):
-            add('directed', 'FAIL', contract_problem)
-        elif isolation_none and (unreached := sorted(
-                contract_names - {stage_base(n, contract_names) for n in _same_input_stages(dir_dir)})):
-            add('directed', 'FAIL',
-                'with "isolation": "none", directed/ stands in for the isolated sweep and must compare every stage. '
-                'Each directed input counts for its stages up to and including the first stage that differs between '
-                'old and new, since a later stage can hide its own bug behind that one. These stages were never '
-                f'counted: {", ".join(unreached)}. Add directed inputs where the stages before them agree, or fix '
-                'the first difference')
-        else:
-            add('directed', 'PASS', f'directed sweep at {dir_dir} passed with distinct inputs'
-                + (', comparing every stage on some input where the stages before it agree' if isolation_none else ''))
+        _handback_isolation_and_directed(
+            add, run_dir, iso_dir, dir_dir, run_in_sha=run_in_sha, no_recheck=no_recheck,
+            verify_cache=verify_cache, sub_results=sub_results, state=state)
+    except _MalformedFile as exc:
+        add('malformed', 'FAIL', str(exc))
 
     raw_unaudited: list[dict[str, Any]] = []
     for sweep_name in ('run', 'isolated', 'directed'):
@@ -1027,7 +1075,7 @@ def audit_handback(
 
     ok = all(c['status'] != 'FAIL' for c in checks)
     result: dict[str, Any] = {'ok': ok, 'checks': checks, 'runs': sub_results, 'coverage_unaudited': agg_unaudited}
-    if isolation_none:
+    if state.get('no_isolated_sweep'):
         result['isolated'] = 'NA'
     return result
 
