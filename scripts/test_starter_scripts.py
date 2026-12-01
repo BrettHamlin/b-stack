@@ -4753,6 +4753,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn('has no valid "depth"', proc.stderr)
         self.assertIn('an isolated sweep needs an old side captured by this capture_py.py (Python)', proc.stderr)
         self.assertIn('for an old side from another recorder, leave out isolated/ and cover every stage in directed/', proc.stderr)
+        self.assertIn('a custom recorder must write depth (0 on a flat contract) instead', proc.stderr)
 
     def test_isolated_from_feeds_flat_pipelines_and_aborts_when_the_new_code_nests(self) -> None:
         old = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
@@ -5088,11 +5089,12 @@ class CheckpointsTests(unittest.TestCase):
                                  directed_rows=[{'id': 'd0', 'x': 0}])
         code, data, text = self._handback(work)
         self.assertEqual(code, 0, json.dumps(data['checks'], indent=1))
-        self.assertEqual(data['isolated'], 'NA')
+        self.assertEqual({k: data.get(k) for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
+                         {'isolated': 'NA', 'isolated_na_reason': 'nested', 'isolated_na_tool': None})
         self.assertEqual([(c['name'], c['status']) for c in data['checks']],
                          [('run', 'PASS'), ('isolated', 'NA'), ('directed', 'PASS')])
         self.assertIn('NA isolated: ', text)
-        self.assertIn('AUDIT PASS', text)
+        self.assertEqual(text.strip().splitlines()[-1], 'AUDIT PASS')
 
         # An isolated/ folder contradicts the field.
         (work / 'isolated').mkdir()
@@ -5122,6 +5124,9 @@ class CheckpointsTests(unittest.TestCase):
         ichk = next(c for c in data['checks'] if c['name'] == 'isolation')
         self.assertEqual(ichk['status'], 'FAIL')
         self.assertIn('no stage in run/ ran inside another', ichk['detail'])
+        # The field on a flat contract is not a valid grant: no "isolated": "NA" in --json for the gate to accept.
+        self.assertNotIn('isolated', data)
+        self.assertNotIn('isolated_na_reason', data)
         self.assertIn('Remove "isolation" from checkpoints.json in run/ and directed/', ichk['detail'])
         self.assertNotIn('feeding', ichk['detail'])
 
@@ -5201,7 +5206,8 @@ class CheckpointsTests(unittest.TestCase):
             (folder / 'groups.json').write_text(json.dumps({'groups': [], 'warnings': []}), encoding='utf-8')
         code, data, text = self._handback(work)
         self.assertEqual(code, 0, text)
-        self.assertEqual(data['isolated'], 'NA')
+        self.assertEqual({k: data.get(k) for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
+                         {'isolated': 'NA', 'isolated_na_reason': 'nested', 'isolated_na_tool': None})
         self.assertEqual([(c['name'], c['status']) for c in data['checks']],
                          [('run', 'PASS'), ('isolated', 'NA'), ('directed', 'PASS')])
 
@@ -5383,9 +5389,10 @@ class CheckpointsTests(unittest.TestCase):
             'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(data['groups'])],
             'warnings': []}), encoding='utf-8')
 
-    def test_handback_without_depth_in_run_old_has_no_isolated_sweep(self) -> None:
-        # A TypeScript, Swift or Kotlin old side writes no depth, so capture_py.py cannot feed from it: the hand-back
-        # needs no isolated/, reports it NA, and asks directed/ to compare every stage instead.
+    def test_handback_refuses_a_depth_less_old_side_from_a_custom_recorder(self) -> None:
+        # Only record.ts, record.swift and record.kt may leave depth out. This --cmd recorder wraps capture_py.py
+        # and strips depth from a flat contract: if that earned "isolated: NA" it would skip the isolated sweep, so
+        # the hand-back fails and says the recorder must write depth.
         flat = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
         old_dir = self.write_pkg('nodepth_old', {'mk/__init__.py': flat})
         new_dir = self.write_pkg('nodepth_new', {'mk/__init__.py': flat})
@@ -5394,17 +5401,13 @@ class CheckpointsTests(unittest.TestCase):
         self._cmd_old_folder(work / 'run', [{'id': f'm{i}', 'x': i} for i in range(1, 4)], old_dir, new_dir, cps, 'all')
         self._cmd_old_folder(work / 'directed', [{'id': 'd0', 'x': 0}], old_dir, new_dir, cps, 'all')
         code, data, text = self._handback(work)
-        self.assertEqual(code, 0, json.dumps(data['checks'], indent=1))
-        self.assertEqual(data['isolated'], 'NA')
-        iso = next(c for c in data['checks'] if c['name'] == 'isolated')
-        self.assertEqual(iso['status'], 'NA')
-        self.assertIn('run/old.jsonl has no "depth"', iso['detail'])
-        self.assertIn('NA isolated: ', text)
-        # isolated/ must then be absent.
-        (work / 'isolated').mkdir()
-        code, data, _ = self._handback(work)
         self.assertEqual(code, 1)
-        self.assertEqual(next(c for c in data['checks'] if c['name'] == 'isolated')['status'], 'FAIL')
+        self.assertNotEqual(data.get('isolated'), 'NA')
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn("recorded by 'other_recorder'", chk['detail'])
+        self.assertIn('this recorder must write depth (0 on a flat contract)', chk['detail'])
+        self.assertNotIn('NA isolated', text)
         # depth on some events and not others is malformed, never flat.
         mixed = self.root / 'nodepth_mixed'
         self._cmd_old_folder(mixed / 'run', [{'id': f'm{i}', 'x': i} for i in range(1, 4)], old_dir, new_dir, cps, 'first')
@@ -5414,6 +5417,68 @@ class CheckpointsTests(unittest.TestCase):
         chk = next(c for c in data['checks'] if c['name'] == 'isolation')
         self.assertEqual(chk['status'], 'FAIL')
         self.assertIn('some events in run/old.jsonl have "depth" and some do not', chk['detail'])
+
+    def test_handback_with_a_record_ts_old_side_discloses_isolation_na(self) -> None:
+        # A TypeScript old side recorded with record.ts writes no depth, so no isolated sweep can be fed from it:
+        # the hand-back passes without isolated/, and, since the tool name is self-reported, says so on the
+        # AUDIT PASS line and in stable --json fields.
+        node = pinned_node()
+        harness = self.root / 'old_harness.ts'
+        harness.write_text(textwrap.dedent(f"""
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [, , cPath, iPath, oPath] = process.argv;
+            setContract(cPath!);
+            setInputs(iPath!);
+            setOutput(oPath!);
+            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              const p = checkpoint("parse", row.x + 1);
+              checkpoint("total", p * 2);
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        """), encoding='utf-8')
+        cmd = f'{node} {harness} {{contract}} {{inputs}} {{out}}'
+        flat = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        new_dir = self.write_pkg('ts_old_new', {'mk/__init__.py': flat})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'total')]
+        work = self.root / 'ts_old'
+        for sub, rows in (('run', [{'id': f'm{i}', 'x': i} for i in range(1, 4)]), ('directed', [{'id': 'd0', 'x': 0}])):
+            folder = work / sub
+            folder.mkdir(parents=True)
+            inp = self.write_jsonl(str((folder / 'inputs.jsonl').relative_to(self.root)), rows)
+            contract = folder / 'checkpoints.json'
+            contract.write_text(json.dumps({'entry': 'mk.run', 'input': 'x', 'checkpoints': cps}), encoding='utf-8')
+            ver = self.run_tool('verify.py', str(contract), str(inp), '--cmd', cmd)
+            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+            old = subprocess.run([node, str(harness), str(contract), str(inp), str(folder / 'old.jsonl')], capture_output=True, text=True)
+            self.assertEqual(old.returncode, 0, old.stderr)
+            self.assertEqual(json.loads(Path(f'{folder}/old.jsonl.meta.json').read_text(encoding='utf-8'))['tool'], 'record.ts')
+            for args in (['capture_py.py', str(contract), str(inp), '--path', str(new_dir), '-o', str(folder / 'new.jsonl')],
+                         ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'), '--contract', str(contract),
+                          '--inputs', str(inp), '-o', str(folder / 'sweep.jsonl')]):
+                proc = self.run_tool(*args)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                                 str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self._write_groups_from_fp(json.loads(fp.stdout), folder / 'groups.json')
+        self.assertNotIn('depth', (work / 'run' / 'old.jsonl').read_text(encoding='utf-8'))
+        code, data, text = self._handback(work)
+        self.assertEqual(code, 0, text)
+        self.assertEqual({k: data.get(k) for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
+                         {'isolated': 'NA', 'isolated_na_reason': 'no_depth', 'isolated_na_tool': 'record.ts'})
+        self.assertIn('NA isolated: ', text)
+        self.assertIn('isolation not applicable: old side from record.ts writes no depth', text.strip().splitlines()[-1])
+        self.assertTrue(text.strip().splitlines()[-1].startswith('AUDIT PASS ('))
+        # isolated/ must then be absent.
+        (work / 'isolated').mkdir()
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        self.assertEqual(next(c for c in data['checks'] if c['name'] == 'isolated')['status'], 'FAIL')
 
     def test_handback_flat_contract_with_isolation_none_and_markers(self) -> None:
         # run/ is flat but carries "isolation": "none", and an isolated/ made before the field was added marked
@@ -7898,7 +7963,6 @@ class CheckpointsTests(unittest.TestCase):
     def test_audit_cli_exemption_visibility_and_spoofed_builtin_tool(self) -> None:
         # (a) --allow-no-coverage-tool is removed (exits 2).
         # (b) Unaudited --cmd old-side coverage is visibly reported in AUDIT PASS text, --handback text, and --json.
-        # (c) A non-TS command claiming tool="record.ts" without referencing record.ts fails the tool check.
         contract_obj = {
             'entry': 'demo.run', 'input': 'x',
             'checkpoints': [{'name': 's1', 'target': 'demo.s1', 'why': 'Adds one'}],
@@ -8000,21 +8064,17 @@ class CheckpointsTests(unittest.TestCase):
         iso_js = json.loads(self.run_tool('audit.py', str(hb_root / 'isolated'), '--main', str(hb_root / 'run'), '--json').stdout)
         self.assertEqual(iso_js['coverage_unaudited'][0]['sweeps'], ['isolated', 'run'])
 
-        # --handback text + json. This old side writes no depth, so the hand-back has no isolated sweep: with
-        # isolated/ present it fails, and without it it passes with isolated NA and the same disclosure.
-        with_iso = self.run_tool('audit.py', '--handback', str(hb_root))
-        self.assertEqual(with_iso.returncode, 1, with_iso.stdout)
-        self.assertIn('FAIL isolated: run/old.jsonl has no "depth"', with_iso.stdout)
-        shutil.rmtree(hb_root / 'isolated')
-        hb_txt = self.run_tool('audit.py', '--handback', str(hb_root))
-        self.assertEqual(hb_txt.returncode, 0, hb_txt.stdout + hb_txt.stderr)
-        hb_pass = hb_txt.stdout.strip().splitlines()[-1]
-        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.custom on run, directed; see the hand-back)', hb_pass)
-        hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--json')
-        self.assertEqual(hb_js.returncode, 0, hb_js.stdout)
-        hb_data = json.loads(hb_js.stdout)
-        self.assertEqual(hb_data.get('isolated'), 'NA')
-        self.assertEqual(hb_data.get('coverage_unaudited'), [{'tool': 'record.custom', 'sweeps': ['run', 'directed'], 'reason': 'not_recorded'}])
+        # --handback: this custom recorder writes no depth, and only record.ts, record.swift and record.kt may
+        # leave it out, so the hand-back fails with or without isolated/ (no "isolated: NA" for it).
+        for with_isolated in (True, False):
+            if not with_isolated:
+                shutil.rmtree(hb_root / 'isolated')
+            hb_txt = self.run_tool('audit.py', '--handback', str(hb_root))
+            self.assertEqual(hb_txt.returncode, 1, hb_txt.stdout)
+            self.assertIn("FAIL isolation: run/old.jsonl has no \"depth\", and its old side was recorded by 'record.custom'",
+                          hb_txt.stdout)
+            self.assertIn('this recorder must write depth (0 on a flat contract)', hb_txt.stdout)
+            self.assertNotEqual(json.loads(self.run_tool('audit.py', '--handback', str(hb_root), '--json').stdout).get('isolated'), 'NA')
 
         # The same recorder writing depth (a flat contract): the hand-back keeps all three sweeps, and the
         # disclosure names every one of them.

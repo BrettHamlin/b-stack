@@ -631,7 +631,9 @@ def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> 
                     'or more), so this old capture cannot show whether its stages call each other: an isolated sweep '
                     'needs an old side captured by this capture_py.py (Python). For a Python old side, capture it '
                     'with this capture_py.py; for an old side from another recorder, leave out isolated/ and cover '
-                    'every stage in directed/ (no "isolation" field is needed: the audit sees the missing depth)'
+                    'every stage in directed/ (no "isolation" field is needed: the audit sees the missing depth). '
+                    'That holds for record.ts, record.swift and record.kt; a custom recorder must write depth (0 on '
+                    'a flat contract) instead'
                 )
             if depth > 0 and nested is None:
                 nested = (rec.get('id'), str(cp.get('name')), depth)
