@@ -29,6 +29,7 @@ from common import (
     load_contract,
     load_jsonl,
     meta_path,
+    is_marker,
     sha256_file,
     stage_base,
 )
@@ -157,6 +158,9 @@ def join_pair(
     for name in _ordered_stage_names(old_cps, new_cps):
         o = old_map.get(name)
         n = new_map.get(name)
+        if n is not None and is_marker(n):
+            # An isolated run could not trust this input (feeding changed control flow): nothing to compare.
+            n = None
         if split_stages and (o is None or n is None):
             if uncompared_out is not None:
                 missing_side = 'new' if n is None else 'old'

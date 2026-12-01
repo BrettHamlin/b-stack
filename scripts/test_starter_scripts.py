@@ -4764,36 +4764,42 @@ class CheckpointsTests(unittest.TestCase):
                                                                    'try:\n        return inner(y) + 7\n    except Exception:\n        return 0')),
                               ('fgrowbare', self.DEPTH_NEST.replace('return inner(y) + 7',
                                                                     'try:\n        return inner(y) + 7\n    except BaseException:\n        return 0'))):
+            # outer is fed (old inner's value) before it calls inner, so nothing this input recorded can be trusted:
+            # it gets one marker per old event, in old order, and the capture goes on (spec v3 D5).
             proc, cps = self._depth_capture(tag, self.DEPTH_NAMES, new_grow, 2, old_src=old_grow)
-            self.assertEqual((proc.returncode, cps), (2, None), tag)
+            self.assertEqual(proc.returncode, 0, f'{tag}: {proc.stderr}')
+            self.assertEqual(cps, [[n, None, None, False, self.FEED] for n in ('parse', 'inner', 'outer')], tag)
             self.assertIn("stage 'inner' was called inside 'outer'", proc.stderr, tag)
+
+    FEED = 'feeding changed control flow'
 
     def test_isolated_abort_stops_later_stages_and_says_where_the_nesting_comes_from(self) -> None:
         old = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
                'def total(z):\n    return z\ndef run(x):\n    return total(outer(inner(parse(x))))\n')
         marker = self.root / 'total_ran.txt'
-        # The new entry swallows even BaseException, then calls total: total's body must not run after the abort.
+        # The new entry swallows even BaseException, then calls total: total's body must not run after the stop.
         new = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', (
             f'def total(z):\n    open({str(marker)!r}, "w").write("ran")\n    return z\n'
             'def run(x):\n    try:\n        outer(parse(x))\n    except BaseException:\n        pass\n    return total(x)'))
         names = [*self.DEPTH_NAMES, ('total', 'total')]
         proc, cps = self._depth_capture('abortlater', names, new, 2, old_src=old)
-        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps, [[n, None, None, False, self.FEED] for n in ('parse', 'inner', 'outer', 'total')])
         self.assertFalse(marker.exists())
-        # outer was fed before inner was called inside it, so the nesting may come from feeding: the message says
-        # how to tell from run/new.jsonl, the normal capture of the new code.
-        self.assertIn("stage 'inner' was called inside 'outer'", proc.stderr)
+        # outer was fed before inner was called inside it, so the input is marked and the warning says how to tell
+        # from run/new.jsonl, the normal capture of the new code, whether the code nests by itself.
+        self.assertIn("warning: input 'i1': stage 'inner' was called inside 'outer'", proc.stderr)
         self.assertIn('after these stages were fed: outer', proc.stderr)
         self.assertIn('run/new.jsonl', proc.stderr)
-        self.assertIn('the nesting came from feeding', proc.stderr)
+        self.assertIn('compare them in run/ or directed/', proc.stderr)
         # Nothing fed yet when the nested call starts: the new code nests on its own, and the message says so.
         first = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', 'def run(x):\n    return outer(x)')
         proc, cps = self._depth_capture('abortown', [('outer', 'outer'), ('inner', 'inner')], first, 2,
                                         old_src='def outer(y):\n    return y + 5\ndef inner(y):\n    return y * 2\n'
                                                 'def run(x):\n    return inner(outer(x))\n')
         self.assertEqual((proc.returncode, cps), (2, None))
-        self.assertIn('nothing had been fed yet in this input, so the new code itself nests', proc.stderr)
-        self.assertNotIn('came from feeding', proc.stderr)
+        self.assertIn('before any stage had been fed in this input, so the new code itself nests', proc.stderr)
+        self.assertNotIn('markers', proc.stderr)
 
     NESTED_AFTER_ERROR = textwrap.dedent("""
         def parse(x):
@@ -4837,7 +4843,50 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn("input 'i0'", iso.stderr)
         self.assertIn('"nested": true', iso.stderr)
 
-    def test_contract_names_ending_in_a_number(self) -> None:
+    # Both normal runs are flat: old outer never calls inner, and new outer only calls inner for y >= 150, which
+    # the new parse never reaches. Feeding outer the old parse value (x + 100) does reach it for x >= 50.
+    FED_FLOW_OLD = ('def parse(x):\n    return x + 100\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
+                    'def run(x):\n    return outer(parse(x)) + inner(x)\n')
+    FED_FLOW_NEW = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 3\n'
+                    'def outer(y):\n    return (inner(y) if y >= 150 else y) + 7\n'
+                    'def run(x):\n    return outer(parse(x)) + inner(x)\n')
+
+    def test_isolated_from_marks_an_input_whose_control_flow_feeding_changed(self) -> None:
+        contract = self.root / 'fedflow.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'pipe.{n}', 'why': n} for n in ('parse', 'outer', 'inner')]}), encoding='utf-8')
+        inputs = self.write_jsonl('fedflow_in.jsonl', [{'id': 'small', 'x': 10}, {'id': 'big', 'x': 60}])
+        old_dir = self.write_pkg('fedflow_old', {'pipe/__init__.py': self.FED_FLOW_OLD})
+        new_dir = self.write_pkg('fedflow_new', {'pipe/__init__.py': self.FED_FLOW_NEW})
+        old_cap, norm, iso = self.root / 'ff_old.jsonl', self.root / 'ff_new.jsonl', self.root / 'ff_iso.jsonl'
+        for d, out in ((old_dir, old_cap), (new_dir, norm)):
+            proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(d), '--unverified', '-o', str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        for path in (old_cap, norm):  # both normal captures are flat
+            self.assertEqual({c['depth'] for l in path.read_text(encoding='utf-8').splitlines()
+                              for c in json.loads(l)['checkpoints']}, {0})
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '--unverified',
+                             '--isolated-from', str(old_cap), '-o', str(iso))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = {json.loads(l)['id']: json.loads(l)['checkpoints'] for l in iso.read_text(encoding='utf-8').splitlines()}
+        # x = 10: outer is fed 110 and stays flat, so this input is fed as usual (inner gets old outer's 115).
+        self.assertEqual([(c['name'], c.get('value'), c['isolated']) for c in recs['small']],
+                         [('parse', 11, False), ('outer', 117, True), ('inner', 345, True)])
+        # x = 60: outer is fed 160 and calls inner: every old event becomes a marker with no value and no depth.
+        self.assertEqual(recs['big'], [{'name': n, 'isolated': False, 'isolated_reason': self.FEED}
+                                       for n in ('parse', 'outer', 'inner')])
+        self.assertIn("warning: input 'big'", proc.stderr)
+        meta = json.loads(Path(f'{iso}.meta.json').read_text(encoding='utf-8'))
+        self.assertEqual({e['name']: e['reason'] for e in meta['not_isolated']},
+                         {'parse': 'no earlier checkpoint', 'outer': self.FEED, 'inner': self.FEED})
+        # join --split-stages leaves the markers uncompared instead of comparing them as missing values.
+        sweep = self.root / 'ff_sweep.jsonl'
+        j = self.run_tool('join.py', str(old_cap), str(iso), '--contract', str(contract), '--split-stages', '-o', str(sweep))
+        self.assertEqual(j.returncode, 0, j.stderr)
+        self.assertEqual(sorted(json.loads(l)['id'] for l in sweep.read_text(encoding='utf-8').splitlines()),
+                         ['small@inner', 'small@outer', 'small@parse'])
+
+
         src = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
         new = src.replace('x + 1', 'x + 10').replace('y * 2', 'y * 3')
         literal = [('parse#1', 'parse'), ('total', 'total')]
@@ -5142,7 +5191,69 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual([(c['name'], c['status']) for c in data['checks']],
                          [('run', 'PASS'), ('isolated', 'NA'), ('directed', 'PASS')])
 
-    def test_handback_tracks_each_occurrence_of_a_repeated_stage(self) -> None:
+    def test_handback_isolation_none_compares_values_the_way_fingerprint_does(self) -> None:
+        # The new parse returns 1.0 where the old one returns 1. fingerprint.py counts that as equal (no group), so
+        # the directed input must count inner and outer as compared too.
+        new = self.NEST_MK_OLD.replace('return x + 1', 'return float(x + 1)')
+        work = self._nested_work('hb_float', new, extra={'isolation': 'none'}, directed_rows=[{'id': 'd0', 'x': 0}])
+        self.assertEqual(json.loads((work / 'directed' / 'fingerprint.json').read_text(encoding='utf-8'))['groups'], [])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 0, json.dumps(data['checks'], indent=1))
+
+    def _rechain_isolated(self, folder: Path, contract: Path) -> None:
+        """Rebuild an edited isolated/new.jsonl's sidecar hash, join, fingerprint and groups."""
+        new = folder / 'new.jsonl'
+        meta_p = Path(f'{new}.meta.json')
+        meta = json.loads(meta_p.read_text(encoding='utf-8'))
+        meta['output_sha'] = hashlib.sha256(new.read_bytes()).hexdigest()
+        meta_p.write_text(json.dumps(meta), encoding='utf-8')
+        self.assertEqual(self.run_tool('join.py', str(folder / 'old.jsonl'), str(new), '--contract', str(contract),
+                                       '--inputs', str(folder / 'inputs.jsonl'), '--split-stages',
+                                       '-o', str(folder / 'sweep.jsonl')).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                             str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+        (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        data = json.loads(fp.stdout)
+        (folder / 'groups.json').write_text(json.dumps({
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(data['groups'])],
+            'warnings': [{'warning_type': w['type'], 'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                          'decision': 'accept', 'reason': 'Checked', 'checked_inputs': 0, 'unexplained_ids': []}
+                         for w in data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}],
+        }), encoding='utf-8')
+
+    def test_handback_requires_marked_stages_to_be_compared_elsewhere(self) -> None:
+        # Feeding changes control flow for x >= 50, so isolated/ marks those inputs. The marked stages count as
+        # unisolated: they must be compared on the same input in run/ or directed/. "isolation": "none" stays wrong,
+        # since run/ is flat.
+        old_dir = self.write_pkg('mark_old', {'mk/__init__.py': self.FED_FLOW_OLD})
+        new_dir = self.write_pkg('mark_new', {'mk/__init__.py': self.FED_FLOW_NEW})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'outer', 'inner')]
+        work = self.root / 'mark_work'
+        rows = [{'id': f'm{i}', 'x': x} for i, x in enumerate((10, 60, 70))]
+        self._build_mask_sweep(work / 'run', rows, old_dir, new_dir, checkpoints=cps)
+        self._build_mask_sweep(work / 'isolated', rows, old_dir, new_dir, isolated_from=work / 'run' / 'old.jsonl', checkpoints=cps)
+        self._build_mask_sweep(work / 'directed', [{'id': 'd1', 'x': 1}], old_dir, new_dir, checkpoints=cps)
+        iso_recs = [json.loads(l) for l in (work / 'isolated' / 'new.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([c.get('isolated_reason') for c in iso_recs[1]['checkpoints']], [self.FEED] * 3)
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        chk = next(c for c in data['checks'] if c['name'] == 'not_isolated')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('inner, outer', chk['detail'])
+        self.assertNotIn('isolation', [c['name'] for c in data['checks']])
+
+        # A marker that carries a value is not a marker: the hand-back rejects it.
+        iso_recs[1]['checkpoints'][1]['value'] = 1
+        (work / 'isolated' / 'new.jsonl').write_text(''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n'
+                                                     for r in iso_recs), encoding='utf-8')
+        self._rechain_isolated(work / 'isolated', work / 'isolated' / 'checkpoints.json')
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        mchk = next(c for c in data['checks'] if c['name'] == 'isolated')
+        self.assertEqual(mchk['status'], 'FAIL')
+        self.assertIn("input 'm1' stage 'outer' is marked \"feeding changed control flow\" but carries a value", mchk['detail'])
+
+
         # s2 runs twice per input. s2#1 (on a constant) agrees on every input, so it is compared; s2#2 runs
         # unisolated (s1 is recorded through an ignore) and is masked by the s1 bug for every x > 0. Comparing
         # s2#1 must not count for s2#2.

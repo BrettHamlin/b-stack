@@ -29,6 +29,7 @@ from typing import Any, Callable
 from common import (
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
+    FEEDING_CHANGED_REASON,
     add_sys_paths,
     apply_ignore,
     apply_view,
@@ -76,6 +77,10 @@ class _RunState:
         # so a record can show nesting that none of its recorded events shows.
         self.nested = False
         self.fed: list[str] = []
+        # Set when a checkpointed call starts inside another after a stage was fed in this input: feeding may have
+        # changed control flow, so the input's events are replaced with markers (spec D5).
+        self.feeding_changed: str | None = None
+        self.not_isolated: dict[str, str] = {}
 
 
 class _NestedCallAbort(BaseException):
@@ -361,15 +366,18 @@ def capture_records(
                 state = active_state[0]
                 if state is None:
                     return fn(*args, **kwargs)
-                if state.abort is not None:
-                    # An earlier nested call already stopped this isolated run; the code caught that, so stop again
+                if state.abort is not None or state.feeding_changed is not None:
+                    # An earlier nested call already stopped this input; the code caught that, so stop again
                     # before this stage's body or any perturbation runs.
                     raise _NestedCallAbort()
                 depth = len(state.stack)
                 if depth > 0:
                     state.nested = True
                 if state.old_checkpoints is not None and depth > 0:
-                    state.abort = _nested_abort_message(state.input_id, name, state.stack[-1], state.fed)
+                    if state.fed:
+                        state.feeding_changed = _feeding_changed_message(state.input_id, name, state.stack[-1], state.fed)
+                    else:
+                        state.abort = _nested_abort_message(state.input_id, name, state.stack[-1])
                     raise _NestedCallAbort()
                 iso_flag: bool | None = None
                 iso_reason: str | None = None
@@ -404,8 +412,8 @@ def capture_records(
                                 iso_flag = True
                                 if name not in state.fed:
                                     state.fed.append(name)
-                    if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
-                        not_isolated_out.setdefault(name, iso_reason)
+                    if iso_flag is False and iso_reason is not None:
+                        state.not_isolated.setdefault(name, iso_reason)
                 state.stack.append(name)
                 try:
                     result = fn(*args, **kwargs)
@@ -558,6 +566,19 @@ def capture_records(
             # Checked after the run too, in case the code caught the abort with a bare except.
             if state.abort is not None:
                 raise CheckpointsError(state.abort)
+            if state.feeding_changed is not None:
+                # Nothing this input recorded can be trusted: one marker per old event, in old order, same names.
+                print(f'capture_py.py: warning: {state.feeding_changed}', file=sys.stderr)
+                results.append({'id': rec['id'], 'checkpoints': [
+                    {'name': cp['name'], 'isolated': False, 'isolated_reason': FEEDING_CHANGED_REASON}
+                    for cp in old_cps or []]})
+                if not_isolated_out is not None:
+                    for cp in old_cps or []:
+                        not_isolated_out.setdefault(stage_base(str(cp['name']), spec_by_name), FEEDING_CHANGED_REASON)
+                continue
+            if not_isolated_out is not None:
+                for nm, reason in state.not_isolated.items():
+                    not_isolated_out.setdefault(nm, reason)
 
             result = {'id': rec['id'], 'checkpoints': number_checkpoints(state.events)}
             if state.nested:
@@ -575,18 +596,22 @@ def capture_records(
                 pass
 
 
-def _nested_abort_message(input_id: Any, name: str, outer: str, fed: list[str]) -> str:
-    head = (f'input {input_id!r}: stage {name!r} was called inside {outer!r}, so an isolated sweep cannot feed these '
-            'stages. Nothing was written')
-    fix = ('add "isolation": "none" to checkpoints.json, skip isolated/, and make sure directed/ reaches every stage '
-           'instead')
-    if not fed:
-        return f'{head}, and nothing had been fed yet in this input, so the new code itself nests stages: {fix}'
-    return (f'{head}. It happened after these stages were fed: {", ".join(fed)}. Look at this input in run/new.jsonl, '
-            f'the normal capture of the new code. If {name!r} has a depth above 0 there, the new code nests stages: '
-            f'{fix}. If run/new.jsonl is flat, the nesting came from feeding: a fed stage got the previous stage\'s '
-            'old value, which is not its real input, so the code took another path. Make each stage\'s first '
-            "argument the previous stage's output, unchanged (FORMAT.md section 7)")
+_NESTS_FIX = ('add "isolation": "none" to checkpoints.json, skip isolated/, and make sure directed/ reaches every '
+              'stage instead')
+
+
+def _nested_abort_message(input_id: Any, name: str, outer: str) -> str:
+    return (f'input {input_id!r}: stage {name!r} was called inside {outer!r} before any stage had been fed in this '
+            'input, so the new code itself nests stages and an isolated sweep cannot feed them. Nothing was written: '
+            + _NESTS_FIX)
+
+
+def _feeding_changed_message(input_id: Any, name: str, outer: str, fed: list[str]) -> str:
+    return (f'input {input_id!r}: stage {name!r} was called inside {outer!r} after these stages were fed: '
+            f'{", ".join(fed)}. Feeding may have changed which stages the code calls, so this input\'s events are '
+            'replaced with markers ("feeding changed control flow") that have no values; compare them in run/ or '
+            f'directed/ instead. If run/new.jsonl, the normal capture of the new code, shows a depth above 0 or '
+            f'"nested": true for this input, the new code nests by itself: {_NESTS_FIX}')
 
 
 def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> None:

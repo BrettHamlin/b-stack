@@ -18,6 +18,13 @@ MEM_ADDR_RE = re.compile(r'0x[0-9a-fA-F]{6,16}\b')
 TIMESTAMP_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
 ARG_CAPTURE_RE = re.compile(r'^arg:(\d+|[A-Za-z_][A-Za-z0-9_]*)$')
 CALL_SUFFIX_RE = re.compile(r'^(.*)#(\d+)$')
+# isolated_reason of a marker event: an isolated run discarded an input because feeding changed which stages it
+# called. A marker names one of the old capture's events and has no value and no depth.
+FEEDING_CHANGED_REASON = 'feeding changed control flow'
+
+
+def is_marker(cp: dict[str, Any]) -> bool:
+    return cp.get('isolated_reason') == FEEDING_CHANGED_REASON
 
 
 def stage_base(event_name: str, contract_names: Any = ()) -> str:

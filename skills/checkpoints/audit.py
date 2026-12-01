@@ -25,6 +25,7 @@ import sys
 from typing import Any
 
 from common import (
+    is_marker,
     CheckpointsError,
     canonical_json,
     contract_sha,
@@ -533,7 +534,10 @@ def audit_run(
     # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
     # only passes next to a normal sweep that does: --main points at that run, which must pass in full,
     # without being isolated itself, on the same contract and inputs.
-    if saw_isolated:
+    marker_problem = _marker_problem(new_path) if saw_isolated else None
+    if marker_problem:
+        add('isolated', 'FAIL', marker_problem)
+    elif saw_isolated:
         if main_paths is None:
             add('isolated', 'FAIL', 'isolated-stage sweep: pass --main DIR, the normal sweep of the same inputs, so its entry check is audited')
         else:
@@ -826,6 +830,23 @@ def _first_nested_event(run_dir: Path) -> tuple[str, Any, str] | None:
     return None
 
 
+def _marker_problem(new_path: Path) -> str | None:
+    """A marker ("feeding changed control flow") stands for an old event whose input the isolated run could not
+    trust, so it must not carry a value or a depth."""
+    if not new_path.is_file():
+        return None
+    for line in new_path.read_text(encoding='utf-8').split('\n'):
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        for cp in rec.get('checkpoints') or []:
+            if is_marker(cp) and ('value' in cp or 'depth' in cp or cp.get('isolated') is not False):
+                return (f'input {rec.get("id")!r} stage {str(cp.get("name"))!r} is marked "feeding changed control flow" '
+                        'but carries a value, a depth, or isolated: true. A marker only names a stage whose input the '
+                        'isolated run could not trust, so it has no value and no depth')
+    return None
+
+
 def _same_contract_problem(run_dir: Path, dir_dir: Path) -> str | None:
     """None when run/ and directed/ use the same contract (same contract hash); otherwise why not. Fails closed."""
     try:
@@ -841,26 +862,22 @@ def _same_contract_problem(run_dir: Path, dir_dir: Path) -> str | None:
 
 
 def _same_input_stages(run_dir: Path) -> set[str]:
-    """Stages compared on the same input in a normal sweep: some input where every earlier stage agrees."""
+    """Stages compared on the same input in a normal sweep: on each input of sweep.jsonl, every stage up to and
+    including the first one fingerprint.py counts as failing (a later stage can hide its own bug behind it). The
+    pass/fail decision is fingerprint.py's own, so 1 and 1.0 agree here exactly when they do there."""
     out: set[str] = set()
-    old_p, new_p = run_dir / 'old.jsonl', run_dir / 'new.jsonl'
-    if not (old_p.is_file() and new_p.is_file()):
+    sweep = run_dir / 'sweep.jsonl'
+    if not sweep.is_file():
         return out
-    new_by_id = {}
-    for line in new_p.read_text(encoding='utf-8').split('\n'):
-        if line.strip():
-            rec = json.loads(line)
-            new_by_id[rec.get('id')] = rec.get('checkpoints') or []
-    for line in old_p.read_text(encoding='utf-8').split('\n'):
+    fp_mod = _load_fingerprint_module()
+    for line in sweep.read_text(encoding='utf-8').split('\n'):
         if not line.strip():
             continue
         rec = json.loads(line)
-        old_cps, new_cps = rec.get('checkpoints') or [], new_by_id.get(rec.get('id'), [])
-        for i, (o, n) in enumerate(zip(old_cps, new_cps)):
-            if o.get('name') != n.get('name'):
-                break
-            out.add(str(o.get('name')))
-            if canonical_json([o.get('value'), o.get('error')]) != canonical_json([n.get('value'), n.get('error')]):
+        first_bad = fp_mod.first_failing_stage(rec)
+        for stage in rec.get('stages') or []:
+            out.add(str(stage.get('name')))
+            if stage.get('name') == first_bad:
                 break
     return out
 
@@ -921,9 +938,9 @@ def audit_handback(
             '"isolation": "none" is only for contracts whose stages call each other, but no stage in run/ ran inside '
             'another (every depth in run/old.jsonl and run/new.jsonl is 0), so this contract is flat. Remove '
             '"isolation" from checkpoints.json and run the isolated sweep in isolated/. If capture_py.py --isolated-from '
-            'stopped because a stage ran inside another, that nesting came from feeding: a fed stage got the previous '
-            "stage's old value, which is not its real input, so the code took another path. Make each stage's first "
-            "argument the previous stage's output, unchanged (FORMAT.md section 7)")
+            'marked inputs "feeding changed control flow", that nesting came from feeding, not from the code: a fed '
+            "stage got the previous stage's old value, which is not its real input, so the code took another path. "
+            'Those stages must then be compared in run/ or directed/ instead')
     if isolation_none:
         if iso_dir.exists():
             add('isolated', 'FAIL',
