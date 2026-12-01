@@ -14,6 +14,11 @@ import xml.etree.ElementTree as ET
 
 TOOL_VERSION = '1'
 DEFAULT_MAX_DEPTH = 6
+# isolated_reason values for a stage an isolated sweep did not feed because of call order. Equal earlier
+# outputs say nothing about such a stage's input, so audit.py never credits it as compared on the same input.
+NESTED_CALL_REASON = "called inside another checkpoint's call"
+UNFINISHED_PREVIOUS_REASON = 'previous checkpoint had not finished when this stage was called'
+CALL_ORDER_REASONS = frozenset({NESTED_CALL_REASON, UNFINISHED_PREVIOUS_REASON})
 MEM_ADDR_RE = re.compile(r'0x[0-9a-fA-F]{6,16}\b')
 TIMESTAMP_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
 ARG_CAPTURE_RE = re.compile(r'^arg:(\d+|[A-Za-z_][A-Za-z0-9_]*)$')

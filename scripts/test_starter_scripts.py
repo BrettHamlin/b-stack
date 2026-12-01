@@ -4659,14 +4659,16 @@ class CheckpointsTests(unittest.TestCase):
     NESTED = "called inside another checkpoint's call"
     UNFINISHED = 'previous checkpoint had not finished when this stage was called'
 
-    def _isolated_pipeline(self, tag: str, old_src: str, new_src: str, names: list[str], x: int) -> tuple[list, list]:
+    def _isolated_pipeline(self, tag: str, old_src: str, new_src: str, names: list[str], x: int,
+                           targets: dict[str, str] | None = None) -> tuple[list, list]:
         """Capture old on x, then new with --isolated-from; return (checkpoints, not_isolated) of the new run."""
+        targets = targets or {}
         old_dir = self.write_pkg(f'{tag}_old', {'pipe/__init__.py': old_src})
         new_dir = self.write_pkg(f'{tag}_new', {'pipe/__init__.py': new_src})
         inputs = self.write_jsonl(f'{tag}_in.jsonl', [{'id': 'i1', 'x': x}])
         contract = self.root / f'{tag}.json'
         contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
-            {'name': n, 'target': f'pipe.{n}', 'why': f'Computes {n}'} for n in names]}), encoding='utf-8')
+            {'name': n, 'target': targets.get(n, f'pipe.{n}'), 'why': f'Computes {n}'} for n in names]}), encoding='utf-8')
         old_cap = self.root / f'{tag}_old.jsonl'
         iso_cap = self.root / f'{tag}_iso.jsonl'
         old = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_dir),
@@ -4717,6 +4719,16 @@ class CheckpointsTests(unittest.TestCase):
         cps, not_iso = self._isolated_pipeline('isoflat', old, new, ['parse', 'total'], 1)
         self.assertEqual(cps, [['parse', 11, False, 'no earlier checkpoint'], ['total', 6, True, None]])
         self.assertEqual(not_iso, [['parse', 'no earlier checkpoint']])
+
+    def test_isolated_from_reads_a_contract_name_with_a_hash_as_written(self) -> None:
+        # A stage literally named "parse#1" is called once, so its event is "parse#1": the predecessor is that
+        # stage (finished), not the first call of a stage "parse". total is fed old parse#1 (2) as in a flat pipeline.
+        old = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
+        new = 'def parse(x):\n    return x + 10\ndef total(y):\n    return y * 3\ndef run(x):\n    return total(parse(x))\n'
+        cps, not_iso = self._isolated_pipeline('isohash', old, new, ['parse#1', 'total'], 1,
+                                               targets={'parse#1': 'pipe.parse'})
+        self.assertEqual(cps, [['parse#1', 11, False, 'no earlier checkpoint'], ['total', 6, True, None]])
+        self.assertEqual(not_iso, [['parse#1', 'no earlier checkpoint']])
 
     def test_isolated_from_feeds_a_top_stage_after_a_nested_group(self) -> None:
         # R4: total runs after outer returned, so it gets old outer (3 * 2 + 5 = 11) and returns 11 - 2,
@@ -4779,6 +4791,14 @@ class CheckpointsTests(unittest.TestCase):
         fp = json.loads(subprocess.run([sys.executable, str(FINGERPRINT), '--json', str(sweep)],
                                        capture_output=True, text=True, check=True).stdout)
         self.assertEqual([g['key'] for g in fp['groups']], [])
+        # 0 groups must come from real comparisons: every old event is a compared record, covering all 6 stages.
+        old_events = [c['name'] for l in old_cap.read_text(encoding='utf-8').splitlines()
+                      for c in json.loads(l)['checkpoints']]
+        compared = [json.loads(l)['id'].rsplit('@', 1)[1] for l in sweep.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(compared), len(old_events))
+        self.assertGreater(len(compared), 200)
+        self.assertEqual({n.split('#', 1)[0] for n in compared},
+                         {c['name'] for c in json.loads(contract.read_text(encoding='utf-8'))['checkpoints']})
 
     def test_record_ts_matches_python_error_names_and_contract_max_depth(self) -> None:
         # A JS subclass keeps name "Error" unless set, so errorText uses the class name like Python's type name.
@@ -4822,13 +4842,13 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(out['map'], {'a': {'b': '<max_depth:dict>'}})
 
     def _build_mask_sweep(self, folder: Path, rows: list[dict], old_dir: Path, new_dir: Path,
-                          isolated_from: Path | None = None) -> None:
+                          isolated_from: Path | None = None, checkpoints: list[dict] | None = None) -> None:
         folder.mkdir(parents=True)
         inp = self.write_jsonl(str(folder / 'inputs.jsonl'), rows)
         contract = folder / 'checkpoints.json'
         contract.write_text(json.dumps({
             'entry': 'mk.run', 'input': 'x',
-            'checkpoints': [
+            'checkpoints': checkpoints or [
                 {'name': 's1', 'target': 'mk.s1', 'why': 'Adds one', 'ignore': ['dbg']},
                 {'name': 's2', 'target': 'mk.s2', 'why': 'Doubles'},
             ],
@@ -4899,6 +4919,40 @@ class CheckpointsTests(unittest.TestCase):
         notes = [(c['status'], c['detail']) for c in json.loads(ok.stdout)['checks'] if c['name'] == 'not_isolated']
         self.assertEqual(notes, [('NOTE', 's1 (no earlier checkpoint); s2 (previous checkpoint is recorded through a view or ignore, not its real value)')])
 
+
+    def test_handback_does_not_credit_nested_stages_from_equal_earlier_outputs(self) -> None:
+        # The new outer calls inner(y - 1) and the new inner adds the one back, so every recorded output agrees,
+        # yet inner never ran on the same input on both sides (its own change is hidden). Equal earlier outputs
+        # say nothing about the input of a stage called inside another checkpoint's call, or of the stage that
+        # calls it, so neither is credited as compared and the hand-back fails naming both.
+        old_src = '''
+            def parse(x):
+                return x + 1
+            def inner(y):
+                return y * 2
+            def outer(y):
+                return inner(y) + 5
+            def run(x):
+                return outer(parse(x))
+        '''
+        new_src = old_src.replace('return y * 2', 'return (y + 1) * 2').replace('inner(y) + 5', 'inner(y - 1) + 5')
+        old_dir = self.write_pkg('nest_old', {'mk/__init__.py': old_src})
+        new_dir = self.write_pkg('nest_new', {'mk/__init__.py': new_src})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'inner', 'outer')]
+        work = self.root / 'nest_work'
+        main_rows = [{'id': f'm{i}', 'x': i} for i in range(1, 5)]
+        self._build_mask_sweep(work / 'run', main_rows, old_dir, new_dir, checkpoints=cps)
+        self._build_mask_sweep(work / 'isolated', main_rows, old_dir, new_dir,
+                               isolated_from=work / 'run' / 'old.jsonl', checkpoints=cps)
+        self._build_mask_sweep(work / 'directed', [{'id': 'd0', 'x': 0}], old_dir, new_dir, checkpoints=cps)
+        self.assertEqual(json.loads((work / 'run' / 'fingerprint.json').read_text(encoding='utf-8'))['groups'], [])
+
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(res.returncode, 1, res.stdout)
+        chk = next(c for c in json.loads(res.stdout)['checks'] if c['name'] == 'not_isolated')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('inner, outer', chk['detail'])
+        self.assertNotIn('parse', chk['detail'])
 
     def test_handback_tracks_each_occurrence_of_a_repeated_stage(self) -> None:
         # s2 runs twice per input. s2#1 (on a constant) agrees on every input, so it is compared; s2#2 runs

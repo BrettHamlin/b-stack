@@ -29,6 +29,8 @@ from typing import Any, Callable
 from common import (
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
+    NESTED_CALL_REASON,
+    UNFINISHED_PREVIOUS_REASON,
     add_sys_paths,
     apply_ignore,
     apply_view,
@@ -88,7 +90,7 @@ def _is_plain_json_value(value: Any) -> bool:
 
 def _recorded_through_view_or_ignore(spec_by_name: dict[str, dict[str, Any]], cp: dict[str, Any]) -> bool:
     """True when a recorded checkpoint value is a view or has ignored paths, so it is not the real value."""
-    spec = spec_by_name.get(str(cp.get('name', '')).split('#')[0], {})
+    spec = spec_by_name.get(_split_numbered(str(cp.get('name', '')), spec_by_name)[0], {})
     return bool(spec.get('view') or spec.get('ignore'))
 
 
@@ -151,8 +153,11 @@ def _find_old_checkpoint_pos(old_cps: list[dict[str, Any]], name: str, call_num:
     return None
 
 
-def _split_numbered(event_name: str) -> tuple[str, int]:
-    """'name#k' -> ('name', k); a plain 'name' is its first call."""
+def _split_numbered(event_name: str, contract_names: Any) -> tuple[str, int]:
+    """'name#k' -> ('name', k); a plain 'name' is its first call. A contract name is read as written first,
+    so a stage named 'parse#1' is not the first call of 'parse'."""
+    if event_name in contract_names:
+        return event_name, 1
     base, sep, num = event_name.rpartition('#')
     if sep and num.isdigit():
         return base, int(num)
@@ -368,12 +373,12 @@ def capture_records(
                     elif pos == 0:
                         iso_flag, iso_reason = False, 'no earlier checkpoint'
                     elif state.depth > 0:
-                        iso_flag, iso_reason = False, "called inside another checkpoint's call"
+                        iso_flag, iso_reason = False, NESTED_CALL_REASON
                     else:
                         prev_cp = state.old_checkpoints[pos - 1]
-                        prev_name, prev_num = _split_numbered(prev_cp.get('name', ''))
+                        prev_name, prev_num = _split_numbered(prev_cp.get('name', ''), spec_by_name)
                         if state.finished_counts.get(prev_name, 0) < prev_num:
-                            iso_flag, iso_reason = False, 'previous checkpoint had not finished when this stage was called'
+                            iso_flag, iso_reason = False, UNFINISHED_PREVIOUS_REASON
                         elif prev_cp.get('error'):
                             iso_flag, iso_reason = False, 'previous checkpoint errored'
                         elif _recorded_through_view_or_ignore(spec_by_name, prev_cp):
