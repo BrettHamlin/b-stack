@@ -4481,12 +4481,17 @@ class CheckpointsTests(unittest.TestCase):
         return pkg, contract, inputs
 
     def _capture_env(self, contract: Path, inputs: Path, pkg: Path, out: Path, *, perturb: str | None = None,
-                     env_contract: str | None = None, extra: tuple[str, ...] = ()) -> tuple[int, list | None, dict]:
+                     env_contract: str | None = None, contract_only: bool = False,
+                     extra: tuple[str, ...] = ()) -> tuple[int, list | None, dict]:
+        # env_contract sets what verify.py --cmd exports: CHECKPOINTS_CONTRACT, _INPUTS and _OUT.
         env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
         if perturb is not None:
             env['CHECKPOINTS_PERTURB'] = perturb
         if env_contract is not None:
             env['CHECKPOINTS_CONTRACT'] = env_contract
+            if not contract_only:
+                env['CHECKPOINTS_INPUTS'] = str(inputs)
+                env['CHECKPOINTS_OUT'] = str(out)
         proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
                                '--path', str(pkg), '-o', str(out), *extra], env=env, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -4539,6 +4544,15 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual((code, meta.get('unverified')), (0, True))
         # R5: a manual run, or one naming another contract, still refuses without a stamp.
         self.assertEqual(self._capture_env(contract, inputs, pkg, out)[0], 2)
+        # A hand-set CHECKPOINTS_CONTRACT alone is not a verify.py --cmd run, nor are other inputs or output.
+        self.assertEqual(self._capture_env(contract, inputs, pkg, out, env_contract=str(contract), contract_only=True)[0], 2)
+        for other_inputs, other_out in ((self.root / 'x.jsonl', out), (inputs, self.root / 'x.jsonl')):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+            env.update(CHECKPOINTS_CONTRACT=str(contract), CHECKPOINTS_INPUTS=str(other_inputs),
+                       CHECKPOINTS_OUT=str(other_out))
+            proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                                   '--path', str(pkg), '-o', str(out)], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
         elsewhere = self.root / 'elsewhere.json'
         elsewhere.write_text(contract.read_text(encoding='utf-8'), encoding='utf-8')
         self.assertEqual(self._capture_env(contract, inputs, pkg, out, env_contract=str(elsewhere))[0], 2)
@@ -4552,6 +4566,68 @@ class CheckpointsTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIsNotNone(meta['verify_stamp_sha'])
             self.assertNotIn('unverified', meta)
+
+    def _verify_modes(self, contract: Path, inputs: Path, pkg: Path) -> dict[str, dict[str, tuple[str, str]]]:
+        """verify.py's (status, perturbation) per checkpoint under --path and under --cmd around capture_py.py."""
+        cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {pkg} -o {{out}}'
+        out = {}
+        for route, flags in (('path', ('--path', str(pkg))), ('cmd', ('--cmd', cmd))):
+            v = self.run_tool('verify.py', str(contract), str(inputs), *flags, '--json', '--no-write')
+            self.assertIn(v.returncode, (0, 1), v.stderr)
+            out[route] = {c['name']: (c['status'], c.get('perturbation')) for c in json.loads(v.stdout)['checkpoints']}
+        return out
+
+    def test_capture_py_tuple_stage_live_under_path_and_cmd(self) -> None:
+        # One Python perturber: a tuple return is live under --path and under --cmd alike.
+        pkg, contract, inputs = self._cmd_pipe('tup', 'def parse(x):\n    return (x, 1)\n',
+                                               'def total(t):\n    return sum(t) * 2\n')
+        modes = self._verify_modes(contract, inputs, pkg)
+        self.assertEqual(modes['path'], {'parse': ('OK', 'live'), 'total': ('OK', 'live')})
+        self.assertEqual(modes['cmd'], modes['path'])
+
+    def test_capture_py_non_finite_float_stage_is_recorded_and_visible(self) -> None:
+        # NaN + 1 is still NaN, so a non-finite float is perturbed in the recording, under both routes.
+        pkg, contract, inputs = self._cmd_pipe('nan', 'def parse(x):\n    return float("nan") if x == 2 else float("inf")\n',
+                                               'def total(y):\n    return y if y == y else -1.0\n')
+        modes = self._verify_modes(contract, inputs, pkg)
+        self.assertEqual(modes['cmd']['parse'], ('OK', 'recorded'))
+        self.assertEqual(modes['path']['parse'], ('OK', 'recorded'))
+        out = self.root / 'nan' / 'out.jsonl'
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+        proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                               '--path', str(pkg), '-o', str(out), '--unverified'],
+                              env=dict(env, CHECKPOINTS_PERTURB='parse'), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        second = json.loads(out.read_text(encoding='utf-8').splitlines()[1])
+        self.assertEqual([c['value'] for c in second['checkpoints']], ['nanx', -1.0])
+
+    def test_capture_py_isolated_sweep_keeps_perturbation_recorded(self) -> None:
+        # A live dict perturbation would give total an argument without "b", so isolation would refuse it.
+        pkg, contract, inputs = self._cmd_pipe('iso', 'def parse(x):\n    return {"a": x, "b": 1}\n',
+                                               'def total(d):\n    return d["a"] + d.get("b", 0)\n')
+        old = self.root / 'iso' / 'old.jsonl'
+        code, _, _ = self._capture_env(contract, inputs, pkg, old, extra=('--unverified',))
+        self.assertEqual(code, 0)
+        out = self.root / 'iso' / 'iso.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse',
+                                               extra=('--unverified', '--isolated-from', str(old)))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', {'a': 1}], ['total', 2]])
+        self.assertEqual(meta.get('perturb_mode'), 'recorded')
+        self.assertEqual([n['name'] for n in meta['not_isolated']], ['parse'])
+        first = json.loads(out.read_text(encoding='utf-8').splitlines()[0])
+        self.assertTrue(first['checkpoints'][1]['isolated'])
+
+    def test_capture_py_perturb_mode_only_when_something_was_perturbed(self) -> None:
+        pkg, contract, inputs = self._cmd_pipe('none', 'def parse(x):\n    return x + 1\n',
+                                               'def total(y):\n    return y * 2\n')
+        out = self.root / 'none' / 'out.jsonl'
+        for spec in ('parse#3', 'missing'):
+            code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb=spec, env_contract=str(contract))
+            self.assertEqual((code, values), (0, [['parse', 2], ['total', 4]]))
+            self.assertNotIn('perturb_mode', meta, spec)
+        code, _, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse#1', env_contract=str(contract))
+        self.assertEqual((code, meta.get('perturb_mode')), (0, 'live'))
 
     def test_verify_cmd_wrapping_capture_py_is_live_without_bootstrap_stamp(self) -> None:
         # verify.py --cmd around capture_py.py, with no earlier stamp, localizes both stages live,
