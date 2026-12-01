@@ -800,6 +800,30 @@ def _call_order_stages(new_path: Path) -> set[str]:
     return out
 
 
+def _same_recorded_input_stages(run_dir: Path) -> set[str]:
+    """Stages that some input in a normal sweep records with the same `input_sha` on both sides: compared on the
+    same input by its recorded digest, not by inference from earlier outputs."""
+    out: set[str] = set()
+    old_p, new_p = run_dir / 'old.jsonl', run_dir / 'new.jsonl'
+    if not (old_p.is_file() and new_p.is_file()):
+        return out
+
+    def digests(path: Path) -> dict[Any, dict[str, str]]:
+        by_id: dict[Any, dict[str, str]] = {}
+        for line in path.read_text(encoding='utf-8').split('\n'):
+            if line.strip():
+                rec = json.loads(line)
+                by_id[rec.get('id')] = {str(c.get('name')): c['input_sha'] for c in rec.get('checkpoints') or []
+                                        if isinstance(c.get('input_sha'), str)}
+        return by_id
+
+    new_by_id = digests(new_p)
+    for rec_id, old_d in digests(old_p).items():
+        new_d = new_by_id.get(rec_id, {})
+        out.update(name for name, sha in old_d.items() if new_d.get(name) == sha)
+    return out
+
+
 def _unisolated_summary_from_jsonl(new_path: Path) -> list[tuple[str, str]]:
     """Derive [(base_stage_name, reason)] for every checkpoint occurrence not marked `isolated: true` in the JSONL."""
     reasons: dict[str, str] = {}
@@ -902,7 +926,8 @@ def audit_handback(
         call_order = _call_order_stages(iso_dir / 'new.jsonl')
         compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
         missing = sorted(n for n in unisolated if n not in compared and n not in call_order)
-        nested = sorted(n for n in unisolated if n in call_order)
+        recorded = _same_recorded_input_stages(run_dir) | _same_recorded_input_stages(dir_dir)
+        nested = sorted(n for n in unisolated if n in call_order and n not in recorded)
         skipped = _unisolated_summary_from_jsonl(iso_dir / 'new.jsonl')
         if missing or nested:
             parts = []

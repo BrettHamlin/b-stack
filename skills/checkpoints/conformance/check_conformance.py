@@ -19,6 +19,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -138,6 +139,20 @@ def _run_recorder(
         raise RuntimeError(f'recorder failed ({proc.returncode}):\nstdout: {proc.stdout}\nstderr: {proc.stderr}')
 
 
+def _without_input_sha(text: str, label: str, errors: list[str]) -> str:
+    """Drop the optional per-event `input_sha` (FORMAT.md section 2) so captures compare with the shared fixtures;
+    a present `input_sha` must still be a 64-character lowercase hex digest."""
+    out = []
+    for line in text.splitlines():
+        rec = json.loads(line)
+        for cp in rec.get('checkpoints') or []:
+            sha = cp.pop('input_sha', None)
+            if sha is not None and not (isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha)):
+                errors.append(f'{label}: input_sha on {cp.get("name")!r} is not a sha256 hex digest: {sha!r}')
+        out.append(common.canonical_json(rec))
+    return ''.join(f'{line}\n' for line in out)
+
+
 def check_one_recorder(
     label: str,
     runner: Any,
@@ -171,15 +186,16 @@ def check_one_recorder(
         if not out_path.is_file():
             return [f'{label}: did not write {out_path}']
         actual_bytes = out_path.read_bytes()
-        if actual_bytes != expected_bytes:
+        compared_bytes = _without_input_sha(actual_bytes.decode('utf-8'), label, errors).encode('utf-8')
+        if compared_bytes != expected_bytes:
             exp_lines = expected_bytes.decode('utf-8').splitlines()
-            act_lines = actual_bytes.decode('utf-8').splitlines()
+            act_lines = compared_bytes.decode('utf-8').splitlines()
             for idx, (e, a) in enumerate(zip(exp_lines, act_lines)):
                 if e != a:
                     errors.append(f'{label}: normal capture line {idx + 1} mismatch:\n  expected: {e}\n  actual:   {a}')
                     break
             else:
-                errors.append(f'{label}: normal capture byte mismatch (len expected={len(expected_bytes)}, actual={len(actual_bytes)})')
+                errors.append(f'{label}: normal capture byte mismatch (len expected={len(expected_bytes)}, actual={len(compared_bytes)})')
 
         meta_file = common.meta_path(out_path)
         if not meta_file.is_file():
@@ -207,7 +223,7 @@ def check_one_recorder(
             spec = pcase['spec']
             p_out = tmp / f'perturb-{spec.replace("#", "_")}.jsonl'
             runner(contract_path, inputs_path, p_out, perturb=spec, isolated_from=None)
-            p_lines = p_out.read_text(encoding='utf-8').splitlines()
+            p_lines = _without_input_sha(p_out.read_text(encoding='utf-8'), label, errors).splitlines()
             exp_lines = fixtures['expected_jsonl']
             if len(p_lines) != len(exp_lines):
                 errors.append(f'{label}: perturb {spec!r} wrote {len(p_lines)} lines, expected {len(exp_lines)}')

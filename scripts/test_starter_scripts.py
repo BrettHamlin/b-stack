@@ -3806,7 +3806,9 @@ class CheckpointsTests(unittest.TestCase):
         cap = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
         self.assertEqual(cap.returncode, 0, cap.stderr)
         rows = [json.loads(line) for line in cap.stdout.splitlines()]
-        self.assertEqual(rows[0]['checkpoints'][0], {'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None})
+        first = rows[0]['checkpoints'][0]
+        self.assertRegex(first.pop('input_sha'), r'^[0-9a-f]{64}$')  # optional digest of the call's arguments
+        self.assertEqual(first, {'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None})
 
         written_contract['checkpoints'][0]['capture'] = 'arg:doc'
         contract_path.write_text(json.dumps(written_contract), encoding='utf-8')
@@ -4760,6 +4762,57 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(not_iso, [['inner', self.NESTED], ['outer', self.UNFINISHED],
                                    ['parse', 'no earlier checkpoint']])
 
+    RECURSIVE = 'calls itself, so its place in the old capture is unknown when it is called'
+
+    def test_isolated_from_reruns_an_input_unfed_when_a_fed_stage_calls_itself(self) -> None:
+        # Return order numbers walk's innermost call walk#1, so the outer call (entered first) was matched to
+        # walk#1 and fed setup's value. With glue between them (setup(x) * 2), that is not its input. A fed
+        # call that returns as a different occurrence than it entered as makes the input run again with walk
+        # never fed, so identical code records exactly the old values.
+        src_b = ('def setup(x):\n    return x + 1\n'
+                 'def walk(n):\n    return n if n < 3 else walk(n - 3) * 5\n'
+                 'def run(x):\n    return walk(setup(x) * 2)\n')
+        cps, not_iso = self._isolated_pipeline('isorecb', src_b, src_b, ['setup', 'walk'], 4)
+        self.assertEqual(cps, [['setup', 5, False, 'no earlier checkpoint'],
+                               ['walk#1', 1, False, self.NESTED],
+                               ['walk#2', 5, False, self.NESTED],
+                               ['walk#3', 25, False, self.NESTED],
+                               ['walk#4', 125, False, self.RECURSIVE]])
+        # The outer call is entered first, so its reason is the first one seen for walk.
+        self.assertEqual(not_iso, [['setup', 'no earlier checkpoint'], ['walk', self.RECURSIVE]])
+        # Without glue the old feed happened to be the right value; the values stay the old ones.
+        src_a = ('def setup(x):\n    return x + 1\n'
+                 'def walk(n):\n    return n if n < 3 else walk(n - 3) + 3\n'
+                 'def run(x):\n    return walk(setup(x))\n')
+        cps, _ = self._isolated_pipeline('isoreca', src_a, src_a, ['setup', 'walk'], 4)
+        self.assertEqual(cps, [['setup', 5, False, 'no earlier checkpoint'],
+                               ['walk#1', 2, False, self.NESTED],
+                               ['walk#2', 5, False, self.RECURSIVE]])
+
+    def test_capture_py_records_a_digest_of_each_stage_input(self) -> None:
+        src = textwrap.dedent('''
+            def s(d):
+                return 1
+            def run(x):
+                return [s({"a": x}), s({"a": x}), s({"a": x + 1}), s({"a": {"b": {"c": {"d": x}}}})]
+        ''')
+        pkg = self.write_pkg('insha', {'pipe/__init__.py': src})
+        inputs = self.write_jsonl('insha_in.jsonl', [{'id': 'i1', 'x': 1}])
+        contract = self.root / 'insha.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'serialize': {'max_depth': 3},
+                                        'checkpoints': [{'name': 's', 'target': 'pipe.s', 'why': 'Reads d'}]}),
+                            encoding='utf-8')
+        cap = self.root / 'insha.jsonl'
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified', '-o', str(cap))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cps = json.loads(cap.read_text(encoding='utf-8'))['checkpoints']
+        shas = [c.get('input_sha') for c in cps]
+        self.assertRegex(shas[0] or '', r'^[0-9a-f]{64}$')
+        self.assertEqual(shas[0], shas[1])  # same argument, same digest
+        self.assertNotEqual(shas[0], shas[2])  # different argument
+        self.assertIsNone(shas[3])  # cut off at max_depth: no digest rather than a partial one
+        self.assertNotIn('input_sha', cps[3])
+
     def test_isolated_sweep_of_identical_compare_versions_code_finds_no_groups(self) -> None:
         # fingerprint.summarize calls the other checkpointed stages. An isolated sweep of the same code on
         # both sides must find nothing; feeding nested stages their return-order predecessor made false groups.
@@ -4951,8 +5004,94 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stdout)
         chk = next(c for c in json.loads(res.stdout)['checks'] if c['name'] == 'not_isolated')
         self.assertEqual(chk['status'], 'FAIL')
-        self.assertIn('inner, outer', chk['detail'])
+        # outer got parse's value on both sides (equal input_sha in run/), so it is credited; inner was not.
+        self.assertIn('same input on both sides: inner;', chk['detail'])
+        self.assertNotIn('outer', chk['detail'])
         self.assertNotIn('parse', chk['detail'])
+
+    def test_handback_credits_nested_stages_with_equal_recorded_inputs(self) -> None:
+        # outer adds 7 instead of 5 after calling inner; inner itself is unchanged and gets the same input on
+        # both sides. run/ records equal input_sha for inner and outer, so both are compared on the same input.
+        old_src = '''
+            def parse(x):
+                return x + 1
+            def inner(y):
+                return y * 2
+            def outer(y):
+                return inner(y) + 5
+            def run(x):
+                return outer(parse(x))
+        '''
+        old_dir = self.write_pkg('eqnest_old', {'mk/__init__.py': old_src})
+        new_dir = self.write_pkg('eqnest_new', {'mk/__init__.py': old_src.replace('+ 5', '+ 7')})
+        cps = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'inner', 'outer')]
+        work = self.root / 'eqnest_work'
+        main_rows = [{'id': f'm{i}', 'x': i} for i in range(1, 5)]
+        self._build_mask_sweep(work / 'run', main_rows, old_dir, new_dir, checkpoints=cps)
+        self._build_mask_sweep(work / 'isolated', main_rows, old_dir, new_dir,
+                               isolated_from=work / 'run' / 'old.jsonl', checkpoints=cps)
+        self._build_mask_sweep(work / 'directed', [{'id': 'd0', 'x': 0}], old_dir, new_dir, checkpoints=cps)
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(res.returncode, 0, res.stdout)
+        notes = [(c['status'], c['detail']) for c in json.loads(res.stdout)['checks'] if c['name'] == 'not_isolated']
+        self.assertEqual(notes, [('NOTE', "inner (called inside another checkpoint's call); "
+                                          'outer (previous checkpoint had not finished when this stage was called); '
+                                          'parse (no earlier checkpoint)')])
+
+    def test_compare_versions_contract_passes_the_full_handback_on_identical_code(self) -> None:
+        # fingerprint.summarize calls every other stage, so the isolated sweep feeds none of them. With identical
+        # code, run/ and directed/ record equal input_sha for every stage, which is what credits them.
+        spec = importlib.util.spec_from_file_location('cv_run_hb', FINGERPRINT.parent / 'compare_versions' / 'run.py')
+        cv_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cv_run)
+        pkg = self.root / 'cvhb_pkg'
+        pkg.mkdir()
+        shutil.copy2(FINGERPRINT, pkg / 'fingerprint.py')
+        (pkg / 'fp_entry.py').write_text(
+            'import fingerprint\n\n'
+            'def run_batch(batch):\n'
+            '    return fingerprint.summarize(batch["records"], history=batch.get("history"))\n', encoding='utf-8')
+        work = self.root / 'cvhb'
+
+        def finish(folder: Path, split: bool) -> None:
+            join = ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'), '--contract',
+                    str(folder / 'checkpoints.json'), '--inputs', str(folder / 'inputs.jsonl'), '-o', str(folder / 'sweep.jsonl')]
+            proc = self.run_tool(*join, *(['--split-stages'] if split else []))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{folder}/sweep.jsonl.meta.json',
+                                 str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self.assertEqual(json.loads(fp.stdout)['groups'], [])
+            (folder / 'groups.json').write_text(json.dumps({'groups': [], 'warnings': []}), encoding='utf-8')
+
+        def normal(folder: Path, seed: int, n: int) -> None:
+            folder.mkdir(parents=True)
+            shutil.copy2(cv_run.CONTRACT_TEMPLATE, folder / 'checkpoints.json')
+            self.write_jsonl(str(folder / 'inputs.jsonl'), cv_run._make_batches(FINGERPRINT, n_batches=n, batch_size=10, seed=seed))
+            for args in (['verify.py', str(folder / 'checkpoints.json'), str(folder / 'inputs.jsonl'), '--path', str(pkg)],
+                         ['capture_py.py', str(folder / 'checkpoints.json'), str(folder / 'inputs.jsonl'), '--path', str(pkg),
+                          '-o', str(folder / 'old.jsonl')],
+                         ['capture_py.py', str(folder / 'checkpoints.json'), str(folder / 'inputs.jsonl'), '--path', str(pkg),
+                          '-o', str(folder / 'new.jsonl')]):
+                proc = self.run_tool(*args)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            finish(folder, split=False)
+
+        normal(work / 'run', 10, 2)
+        iso = work / 'isolated'
+        iso.mkdir()
+        for name in ('checkpoints.json', 'checkpoints.json.verified.json', 'inputs.jsonl', 'old.jsonl', 'old.jsonl.meta.json'):
+            shutil.copy2(work / 'run' / name, iso / name)
+        proc = self.run_tool('capture_py.py', str(iso / 'checkpoints.json'), str(iso / 'inputs.jsonl'), '--path', str(pkg),
+                             '--isolated-from', str(iso / 'old.jsonl'), '-o', str(iso / 'new.jsonl'))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        finish(iso, split=True)
+        normal(work / 'directed', 40, 1)
+
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(res.returncode, 0, res.stdout[-3000:])
+        reasons = {c['name']: c['status'] for c in json.loads(res.stdout)['checks']}
+        self.assertEqual(reasons, {'run': 'PASS', 'isolated': 'PASS', 'not_isolated': 'NOTE', 'directed': 'PASS'})
 
     def test_handback_tracks_each_occurrence_of_a_repeated_stage(self) -> None:
         # s2 runs twice per input. s2#1 (on a constant) agrees on every input, so it is compared; s2#2 runs
