@@ -573,11 +573,66 @@ def main() -> int:
                 c['name'] == 'isolated' and c['status'] == 'FAIL' and 'isolated_from_sha' in c['detail']
                 for c in cheat['checks'])
 
+        def cheat_fake_verify_cmd() -> bool:
+            # Stamp the contract with a fake --cmd that passes verify.py --cmd on its own (deterministic
+            # and honors CHECKPOINTS_PERTURB), while old.jsonl came from the real old code.
+            d = fresh('fake-verify-cmd')
+            fake = tmp / 'fake_cmd.py'
+            fake.write_text(
+                'import json, os, sys\n'
+                'from pathlib import Path\n'
+                f'sys.path.insert(0, {str(HERE)!r})\n'
+                'import common\n'
+                'c = common.load_contract(sys.argv[1])\n'
+                'ins = common.load_jsonl(sys.argv[2])\n'
+                'p = common.parse_perturb_spec(os.environ.get("CHECKPOINTS_PERTURB"))\n'
+                'lines = []\n'
+                'for r in ins:\n'
+                '    cps = []\n'
+                '    for cp in c["checkpoints"]:\n'
+                '        val = {"fake": 1}\n'
+                '        if p and p[0] == cp["name"]:\n'
+                '            val = common.perturb_serialized_value(val)\n'
+                '        cps.append({"error": None, "name": cp["name"], "value": val})\n'
+                '    lines.append(common.canonical_json({"checkpoints": cps, "id": r["id"]}))\n'
+                'Path(sys.argv[3]).write_text("\\n".join(lines) + "\\n", encoding="utf-8")\n',
+                encoding='utf-8',
+            )
+            fake_cmd = f'{sys.executable} {fake} {{contract}} {{inputs}} {{out}}'
+            ver = tool(HERE / 'verify.py', d / 'checkpoints.json', inputs_path, '--cmd', fake_cmd)
+            if ver.returncode != 0:
+                return False
+            res = tool(HERE / 'audit.py', d, '--json')
+            return res.returncode == 1 and any(
+                c['name'] == 'verify_recheck' and c['status'] == 'FAIL' and 'does not match old.jsonl' in c['detail']
+                for c in json.loads(res.stdout)['checks'])
+
+        def cheat_non_python_stale_isolated_from_sha() -> bool:
+            # A non-Python isolated capture whose isolated_from_sha points at a different old capture.
+            iso = tmp / 'cheat-non-python-stale-iso'
+            shutil.copytree(run_dir, iso)
+            cap = capture(iso, new_dir, 'new.jsonl', '--isolated-from', str(iso / 'old.jsonl'))
+            jn = tool(HERE / 'join.py', iso / 'old.jsonl', iso / 'new.jsonl',
+                      '--contract', iso / 'checkpoints.json', '--inputs', inputs_path,
+                      '--split-stages', '-o', iso / 'sweep.jsonl')
+            if cap.returncode != 0 or jn.returncode != 0:
+                return False
+            refingerprint(iso)
+            meta_p = common.meta_path(iso / 'new.jsonl')
+            meta = json.loads(meta_p.read_text(encoding='utf-8'))
+            meta['tool'] = 'record.ts'
+            meta['isolated_from_sha'] = '0' * 64
+            meta_p.write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+            res = tool(HERE / 'audit.py', iso, '--main', run_dir, '--json')
+            return res.returncode == 1 and any(
+                c['name'] == 'isolated' and c['status'] == 'FAIL' and 'isolated_from_sha' in c['detail']
+                for c in json.loads(res.stdout)['checks'])
+
         cheats = [cheat_skip_verify, cheat_edit_contract_after_verify, cheat_two_contracts, cheat_empty_why,
                   cheat_unverified_capture, cheat_edit_sweep_after_fingerprint, cheat_edit_capture_after_join,
                   cheat_no_provenance, cheat_copy_new_over_old, cheat_hand_written_stamp,
                   cheat_main_on_non_isolated, cheat_handback_missing_directed, cheat_isolated_without_split,
-                  cheat_isolated_from_stale_old]
+                  cheat_isolated_from_stale_old, cheat_fake_verify_cmd, cheat_non_python_stale_isolated_from_sha]
         if fp_data['groups']:
             cheats += [cheat_groups_missing_key, cheat_hide_a_group]
         if any(w['type'] in AUDITED_WARNINGS for w in fp_data['warnings']):

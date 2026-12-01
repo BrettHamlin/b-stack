@@ -1,0 +1,175 @@
+# Checkpoints Capture Format Specification
+
+This document defines the language-neutral contract for checkpoint recorders. Any recorder (in any language) that produces captures, sidecars, and perturbation behavior matching this specification interoperates with `verify.py`, `join.py`, `fingerprint.py`, and `audit.py`.
+
+Every recorder must pass the shared conformance fixtures in [`conformance/fixtures.json`](conformance/fixtures.json) via [`conformance/check_conformance.py`](conformance/check_conformance.py).
+
+## 1. Contract (`checkpoints.json`)
+
+A contract is a UTF-8 JSON object:
+
+```json
+{
+  "entry": "payroll.run_payroll",
+  "input": "record",
+  "ignore": ["debug_id"],
+  "serialize": {
+    "max_depth": 6
+  },
+  "checkpoints": [
+    {"name": "parse", "target": "payroll.parse_record", "why": "Turns raw input into typed fields"},
+    {"name": "totals", "target": "payroll.compute_totals", "ignore": ["meta.timestamp"], "why": "Computes pay and tax"}
+  ]
+}
+```
+
+Fields:
+- `entry` (string, required): identifier for the entry point (dotted Python path for `propose.py`/`capture_py.py`; human/runner identifier for other languages).
+- `input` (string, required): field name in each `inputs.jsonl` record holding the input payload.
+- `checkpoints` (array, required): ordered list of stage objects:
+  - `name` (string, required, unique): stage name emitted by both sides.
+  - `target` (string, required): function/method identifier on the old side (dotted Python path for `capture_py.py`; function or symbol name in other languages).
+  - `why` (string, required non-empty to pass `verify.py` and `audit.py`): one-line explanation of the stage.
+  - `capture` (string, optional, default `"return"`): Python-adapter setting (`"return"`, `"arg:N"`, or `"arg:NAME"`).
+  - `view` (string, optional): representation to compare instead of the raw value (applied automatically by `capture_py.py`; emitted directly by other recorders).
+  - `ignore` (array of non-empty strings, optional): field paths to drop after serialization.
+- `ignore` (array of non-empty strings, optional): top-level field paths dropped at every checkpoint before per-checkpoint `ignore`.
+- `serialize` (object, optional): `{"max_depth": <int >= 1>}` (default `6`).
+
+### Canonical contract hash (`contract_sha`)
+
+`contract_sha` is the lowercase hex SHA-256 of the contract's canonical JSON encoded as UTF-8:
+- compact separators `,` and `:` (no whitespace),
+- object keys sorted by **Unicode code point** (scalar value),
+- non-ASCII characters written as raw UTF-8 (not `\uXXXX`).
+
+## 2. Capture JSONL lines
+
+A capture file (`old.jsonl` or `new.jsonl`) is UTF-8 text with one compact canonical JSON object per input, each terminated by `\n` (LF):
+
+```json
+{"checkpoints":[{"error":null,"name":"parse","value":{"hours":45,"rate":20}}],"id":"t-001"}
+```
+
+Rules:
+- Top-level keys are `checkpoints` and `id` (sorted by code point).
+- Each checkpoint entry has keys `error`, `name`, `value` (sorted by code point; on isolated sweeps, isolated occurrences include `isolated: true`, and unisolated occurrences include `isolated: false` and `isolated_reason: <string>` in sorted code-point order):
+  - `name`: stage name string.
+  - `value`: serialized value (after `ignore` and optional perturbation), or `null` when `error` is non-null.
+  - `error`: error string or `null`.
+  - `isolated` / `isolated_reason` (isolated sweeps): every stage occurrence actually fed from `old.jsonl` must carry explicit `isolated: true` in the JSONL; both `isolated: false` (with `isolated_reason`) and absent markers count as unisolated in `audit.py`.
+  - `view` (optional): `true` when the checkpoint was recorded via a `view` callback (`opts.view` / `view:`), so `loadOldCapture` refuses to feed it as a real value even if `checkpoints.json` omitted `"view"`.
+- **Repeated checkpoint numbering (`name#n`)**: within one input record, if a checkpoint name is recorded once, keep `name`. If it is recorded more than once, number all occurrences in call order as `name#1`, `name#2`, ... (1-based).
+- **Errors**: if a checkpoint raises/throws, record `value: null` and `error: "<Type>: <message>"` with leading/trailing whitespace trimmed from `<message>`, or `"<Type>"` alone when the message is empty. On a normal sweep (`run/` and `directed/`), stop recording further checkpoints for that input; if the entry fails outside any checkpoint, record the error on `"__entry__"`. On an isolated sweep (`isolated/`), a harness may continue recording later stages fed from `old.jsonl` after an earlier new-side error, and `join.py --split-stages` evaluates every stage present on both sides independently (stages absent on one side are skipped and reported as uncompared on stderr, never compared as `null`). Errors match across sides only when the error strings are identical, so the new side must emit the **old side's** error type names (whatever language the old side is written in).
+- **Output file reset**: starting a capture to a file path truncates the file so reruns never append duplicate ids (`join.py` rejects duplicate ids).
+
+## 3. Serialization rules
+
+Values are converted deterministically to JSON-compatible data before `ignore` is applied:
+
+| Input type | Serialized form |
+|---|---|
+| `null` / `nil` / `undefined` | `null` |
+| boolean | `true` / `false` |
+| integer | JSON integer (for IEEE-754 doubles holding integers above `2^53` and below `1e21`, emit the exact integer digits the double holds when the runtime supports it; past `2^53`, TypeScript writes integral values as integer digits, so if the old side holds floats there, compare through a `view` that formats numbers identically on both sides, such as an integer string via `int(x)` / `BigInt(x)` for integral values, and for sets also a shared ordering) |
+| finite float | JSON number using Python's `repr(float)` spelling: shortest round-trip decimal, scientific notation when base-10 exponent `< -4` or `>= 16` with lowercase `e`, explicit `+`/`-`, and at least two exponent digits (e.g. `3.0`, `1e-05`, `0.0001`, `1e+16`, `5e-324`, `-0.0`); whole floats (`3.0`) and ints (`3`) compare equal across sides |
+| non-finite float (`NaN`, `+Inf`, `-Inf`) | `"nan"`, `"inf"`, `"-inf"` |
+| string | JSON string (UTF-8, unescaped non-ASCII; standard escapes for `"`, `\`, and control chars `< U+0020`) |
+| bytes (`bytes`/`bytearray`, `Uint8Array`, `Data`) | `{"__type__":"bytes","hex":"<lowercase hex>"}` |
+| date / time | `{"__type__":"<TypeName>","iso":"<ISO-8601>"}` |
+| dict / Map / plain object | JSON object with stringified keys sorted by **Unicode code point** (NOT UTF-16 code unit order; e.g. `U+FFFD` sorts before `U+1F600`) |
+| list / tuple / array | JSON array in element order |
+| set | JSON array of serialized elements sorted by each element's canonical JSON string in **Unicode code point** order |
+| custom object / class / struct | JSON object containing `"__type__":"<ClassName>"` and serialized fields, all keys sorted by **Unicode code point** |
+
+### Depth limit and cycles
+
+- Depth starts at `0` for the root value passed to `checkpoint()`. Primitives (`null`, bool, numbers, strings, bytes, dates) do not trigger `max_depth`.
+- **Cycle detection**: if a container or reference object is already on the current ancestor stack, serialize it as `"<cycle:<TypeName>>"`.
+- **Max depth**: if a container or custom object is reached at `depth >= max_depth`, serialize it as `"<max_depth:<TypeName>>"`.
+- **Built-in container names**: normalize built-in container type names in `<cycle:...>` and `<max_depth:...>` markers to `dict` (dict/Map/Object), `list` (list/tuple/Array), and `set` (set/Set), so cut-off markers match across languages. Custom classes/structs use their own `<ClassName>`.
+
+### Ignore paths
+
+After serialization, drop paths listed in top-level `ignore` followed by the checkpoint's own `ignore`:
+- Dot-separated segments descend into objects (`"a.b"` drops key `"b"` inside `"a"`).
+- `*` matches any single object key (`"*.secret"` drops `"secret"` in every child object; terminal `"*"` empties the object).
+- `[]` descends into every element of an array (`"items[].tmp"` drops `"tmp"` from each item; terminal `"[]"` empties the array).
+
+## 4. Planted-change perturbation hook (`CHECKPOINTS_PERTURB`)
+
+To allow `verify.py` to test localization on any old-side language without language-specific patching, every recorder must read the `CHECKPOINTS_PERTURB` environment variable:
+
+- Unset or empty: no perturbation.
+- `<name>`: perturb every occurrence of checkpoint `<name>` in each input.
+- `<name>#<n>` (`n >= 1`): perturb only the `n`-th occurrence (1-based) of checkpoint `<name>` in each input.
+
+`checkpoint(name, value)` returns the value so the harness forwards it to downstream stages (`const parsed = checkpoint("parse", parseRecord(x))`). When a checkpoint matches (and `error` is `null`), apply the deterministic, type-aware perturbation below:
+
+| Type | Perturbed value |
+|---|---|
+| `null` | `"__perturbed__"` |
+| `boolean` | `!value` |
+| `number` (finite) | `value + 1` |
+| `string` | `value + "x"` |
+| `array` | drop the last element if non-empty; `["__perturbed__"]` if empty |
+| `object` / string-keyed dict | drop the last key in Unicode code-point order if non-empty; `{"__perturbed__":1}` if empty |
+
+### Live vs recorded-value perturbation
+
+- **Live perturbation** (preferred): for JSON-like values that can be perturbed in place without breaking the host language's type system (`boolean`, finite `number`, `string`, `array`, plain object / non-empty string-keyed dict), perturb the live value, record its serialized (post-`ignore`) form, and return the perturbed live value so downstream stages see it. If an `ignore` path swallows the live change (the post-`ignore` serialized value is unchanged), fall back to recorded-value perturbation.
+- **Recorded-value perturbation** (fallback): for values that cannot be perturbed live (class/struct instances, `null`, `Date`, `bytes`, `Set`/`Map`, non-finite floats, empty statically-typed collections in Swift, or checkpoints recorded through a `view` callback), apply the table above to the serialized (post-`ignore`) JSON value and return the original live value unchanged.
+
+What `OK` from `verify.py` means in each mode:
+- **Live perturbation** (`perturbation: "live"`): `OK` proves the checkpoint is deterministic, visible, and **localized** (the planted change appeared first at this stage and downstream stages saw it without leaking back into an earlier stage). Note: if a harness ignores `checkpoint()`'s return value, the recorder still reports `perturb_mode: "live"` because it returned the perturbed value; always forward `checkpoint()`'s return value (and verify forwarding by checking that downstream values change when perturbed).
+- **Recorded-value perturbation** (`perturbation: "recorded"`): `OK` proves the checkpoint is **visible and deterministic only**, not that a change at that stage stays local downstream.
+
+## 5. Sidecar metadata (`<out>.meta.json`)
+
+Every capture written to a file path `<out>` must also write `<out>.meta.json` containing a JSON object:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `tool` | yes | Recorder identifier (e.g. `"capture_py"`, `"record.ts"`, `"record.swift"`, `"record.kt"`). |
+| `contract_sha` | yes | Canonical SHA-256 of `checkpoints.json`. |
+| `inputs_sha` | yes | SHA-256 of raw bytes of `inputs.jsonl`. |
+| `output_sha` | yes | SHA-256 of raw bytes of `<out>`. |
+| `verify_stamp_sha` | yes (`string` or `null`) | SHA-256 of `<contract>.verified.json` if present when the contract is loaded, else `null`. `audit.py` checks `verify_stamp_sha` when non-null and always checks `verify_stamp` and reruns `verify.py` independently; capturing after `verify.py` populates it automatically. |
+| `records` | yes | Integer count of input records written to `<out>`. |
+| `entry_check` | non-isolated runs | `{"checked": <int>, "disagreements": [<id>, ...]}`. `audit.py` requires `checked == records` and `disagreements == []`. |
+| `isolated` | isolated runs | `true` on isolated-stage sweeps (`entry_check` omitted unless checked). |
+| `isolated_from_sha` | isolated runs (required from **every** recorder) | SHA-256 of the `old.jsonl` file that fed the isolated stages. `audit.py` fails if missing or mismatched. |
+| `not_isolated` | isolated runs (informational) | List of `{"name": <str>, "reason": <str>}` for stages that ran unisolated. `audit.py` derives unisolated stages and its `NOTE not_isolated` summary strictly from explicit `isolated: true` markers in the hash-checked JSONL, never from the sidecar. |
+| `perturb_mode` | when `CHECKPOINTS_PERTURB` matched | `"live"` if every matched occurrence was perturbed live and returned to the caller, else `"recorded"`. Read by `verify.py --cmd` to report and stamp `perturbation` per checkpoint. |
+| `coverage` | required for Python old sides (`capture_py`, `--path` or `--cmd`, verified against a fresh rerun); optional for other `--cmd` old sides (checked for shape and rerun reproducibility if present, and disclosed on `AUDIT PASS` and in `coverage_unaudited`) | `{"lines_hit": int, "lines_total": int, "branches_hit": int, "branches_total": int, "uncovered": [str]}`. |
+
+## 6. Conformance driver contract (`conformance/check_conformance.py --cmd`)
+
+To verify a new recorder against [`conformance/fixtures.json`](conformance/fixtures.json):
+
+```sh
+python3 skills/checkpoints/conformance/check_conformance.py --cmd '<your driver> {contract} {inputs} {out}'
+```
+
+Your driver receives:
+- `{contract}`, `{inputs}`, `{out}` (and env vars `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS`, `CHECKPOINTS_OUT`),
+- `CHECKPOINTS_PERTURB` when testing perturbation cases,
+- `--isolated-from <path>` appended to the command when testing isolated mode (in isolated mode, call `setIsolatedFrom(path)`, omit `confirmEntry`, mark `primitives` with `isolated: false` and `isolated_reason: "no earlier checkpoint"`, and mark `mid` with explicit `isolated: true` in the JSONL).
+
+For each line in `{inputs}`, read `id` and `case`:
+- `"all"`: emit checkpoints `primitives` (zero `0`, int `-42`, float `3.5`, bools `true`/`false`, `null`, string `'café "😀"\n\t\\'`, non-finite floats `NaN`/`+Inf`/`-Inf`, bytes `[0x00, 0x0f, 0xde, 0xad, 0xbe, 0xef]`), `ordering` (dict `uni` with keys `"\U0001F600": 1` and `"\uFFFD": 2`, set `str_set` of those two strings, set `int_set` of `{3, 1, 2}`, typed `Point` with fields `y: 2, x: 1`), `limits` (depth-3 nested `dict`, `arr`, `set`, and cyclic class `Node` with `label: "root"` and `next` pointing to itself), `ignored` (`trace: 99`, `keep: 1`, `items: [{tmp: 1, v: 2}]`, `nested: {secret: "x", ok: 2}`), `step` (`10`), `mid` (`{k: "v"}`), `step` (`20`), `flag` (`true`), `label` (`"hi"`), `items_list` (`[1, 2, 3]`), `empty_list` (`[]`), `empty_dict` (`{}`), `nil_val` (`null`).
+- `"err_msg"`: emit `err` with `OrderError` message `"  bad input  "`.
+- `"err_empty"`: emit `err` with `OrderError` message `""`.
+
+Call `confirmEntry(true)` on non-isolated runs and `end()` after every input, then `finish()`. See `conformance/driver_ts.ts`, `conformance/driver_swift.swift`, and `conformance/driver_kotlin.kt` for reference drivers.
+
+## 7. Feeding a stage from `old.jsonl`
+
+In an isolated-stage sweep (`isolated/`), a new-side stage may be fed the old capture's previous-stage value (`isolated: true`) only if **all** of the following hold:
+
+- The previous stage's contract entry has no `view` or `ignore`.
+- The contract has no top-level `ignore`.
+- The old occurrence has `error: null` and does not have `view: true`.
+- Its serialized value contains no `"__type__"`, `"<cycle:"`, or `"<max_depth:"` markers (it is plain JSON data).
+
+Otherwise, pass the new side's own previous value and mark the checkpoint `isolated: false` with a non-empty `isolated_reason`.

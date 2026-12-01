@@ -21,6 +21,7 @@ import copy
 import functools
 import inspect
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Callable
@@ -37,6 +38,8 @@ from common import (
     load_jsonl,
     meta_path,
     number_checkpoints,
+    parse_perturb_spec,
+    perturb_serialized_value,
     resolve_dotted,
     serialize,
     sha256_bytes,
@@ -51,13 +54,16 @@ class _RunState:
         max_depth: int,
         perturb: dict[str, Callable[[Any], Any]] | None = None,
         perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
+        perturb_spec: tuple[str, int | None] | None = None,
         old_checkpoints: list[dict[str, Any]] | None = None,
     ) -> None:
         self.max_depth = max_depth
         self.perturb = perturb or {}
         self.perturb_serialized = perturb_serialized or {}
+        self.perturb_spec = perturb_spec
         self.old_checkpoints = old_checkpoints
         self.call_counts: dict[str, int] = {}
+        self.perturb_counts: dict[str, int] = {}
         self.events: list[dict[str, Any]] = []
         self.error_recorded = False
 
@@ -230,17 +236,20 @@ def _analyze_source(path: Path) -> tuple[set[int], dict[int, int]]:
     return exec_lines, cond_outcomes
 
 
-def _format_cov_path(path: Path) -> str:
+def _format_cov_path(path: Path, base_dir: Path | None = None) -> str:
+    resolved = path.resolve()
+    root = (base_dir or Path.cwd()).resolve()
     try:
-        return str(path.resolve().relative_to(Path.cwd().resolve()))
-    except Exception:
-        return path.name
+        return resolved.relative_to(root).as_posix()
+    except ValueError:
+        return resolved.as_posix()
 
 
 def _summarize_coverage(
     prefixes: set[str],
     hit_lines: dict[str, set[int]],
     branch_arcs: dict[str, set[tuple[int, int]]],
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     pkg_files: dict[str, Path] = {}
     for mod_name, mod in list(sys.modules.items()):
@@ -267,7 +276,7 @@ def _summarize_coverage(
         lines_total += len(exec_lines)
         lines_hit += len(exec_lines & file_hits)
 
-        label = _format_cov_path(fpath)
+        label = _format_cov_path(fpath, base_dir)
         uncov_set: set[int] = set(exec_lines - file_hits)
 
         for cond_line, expected in sorted(cond_outcomes.items()):
@@ -296,7 +305,9 @@ def capture_records(
     *,
     perturb: dict[str, Callable[[Any], Any]] | None = None,
     perturb_serialized: dict[str, Callable[[Any], Any]] | None = None,
+    perturb_spec: tuple[str, int | None] | None = None,
     coverage_out: dict[str, Any] | None = None,
+    coverage_base_dir: Path | None = None,
     isolated_from_map: dict[str, list[dict[str, Any]]] | None = None,
     not_isolated_out: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -373,7 +384,9 @@ def capture_records(
                 except Exception as exc:
                     if not state.error_recorded:
                         ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc)}
-                        if iso_flag is False:
+                        if iso_flag is True:
+                            ev['isolated'] = True
+                        elif iso_flag is False:
                             ev['isolated'] = False
                             ev['isolated_reason'] = iso_reason
                         state.events.append(ev)
@@ -386,14 +399,21 @@ def capture_records(
                     viewed = apply_view(captured, view_spec)
                     serialized = serialize(viewed, max_depth=state.max_depth)
                     serialized = apply_ignore(serialized, ignore_paths)
+                    state.perturb_counts[name] = state.perturb_counts.get(name, 0) + 1
                     if name in state.perturb_serialized:
                         serialized = state.perturb_serialized[name](serialized)
+                    elif state.perturb_spec is not None:
+                        p_name, p_occ = state.perturb_spec
+                        if p_name == name and (p_occ is None or p_occ == state.perturb_counts[name]):
+                            serialized = perturb_serialized_value(serialized)
                     ev = {
                         'name': name,
                         'value': serialized,
                         'error': None,
                     }
-                    if iso_flag is False:
+                    if iso_flag is True:
+                        ev['isolated'] = True
+                    elif iso_flag is False:
                         ev['isolated'] = False
                         ev['isolated_reason'] = iso_reason
                     state.events.append(ev)
@@ -484,6 +504,7 @@ def capture_records(
                 max_depth=max_depth,
                 perturb=perturb,
                 perturb_serialized=perturb_serialized,
+                perturb_spec=perturb_spec,
                 old_checkpoints=old_cps,
             )
             active_state[0] = state
@@ -507,7 +528,7 @@ def capture_records(
             })
 
         if coverage_out is not None:
-            coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs))
+            coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs, base_dir=coverage_base_dir))
         return results
     finally:
         for parent, attr_name, original in reversed(patches):
@@ -579,10 +600,24 @@ def main(argv: list[str] | None = None) -> int:
             old_records = load_jsonl(args.isolated_from)
             isolated_from_map = {r['id']: r.get('checkpoints', []) for r in old_records}
         cov_data: dict[str, Any] | None = None if args.no_coverage else {}
+        env_perturb = parse_perturb_spec(os.environ.get('CHECKPOINTS_PERTURB'))
+        cov_base: Path | None = Path(args.path[0]).resolve() if args.path else None
+        if cov_base is None:
+            stamp_file = verify_stamp_path(args.contract)
+            if stamp_file.is_file():
+                try:
+                    stamp_obj = json.loads(stamp_file.read_text(encoding='utf-8'))
+                    stamp_cwd = stamp_obj.get('cmd_cwd') if isinstance(stamp_obj, dict) else None
+                    if isinstance(stamp_cwd, str) and stamp_cwd:
+                        cov_base = Path(stamp_cwd).resolve()
+                except (OSError, json.JSONDecodeError):
+                    pass
         records = capture_records(
             contract,
             inputs,
+            perturb_spec=env_perturb,
             coverage_out=cov_data,
+            coverage_base_dir=cov_base,
             isolated_from_map=isolated_from_map,
             not_isolated_out=not_isolated if isolated_from_map is not None else None,
         )

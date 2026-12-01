@@ -97,16 +97,132 @@ def _check_entry_check(m_data: dict[str, Any], side: str) -> str | None:
     return None
 
 
-def _check_coverage(m_data: dict[str, Any]) -> tuple[str | None, str]:
-    cov = m_data.get('coverage')
+def _norm_uncovered(items: list[Any], base_dir: Path | None = None) -> list[str]:
+    resolved_base = base_dir.resolve() if base_dir is not None else None
+    out: list[str] = []
+    for raw in items:
+        s = str(raw)
+        if ':' in s:
+            p_str, ln = s.rsplit(':', 1)
+            p = Path(p_str)
+            if resolved_base is not None:
+                full = (p if p.is_absolute() else (resolved_base / p)).resolve()
+                try:
+                    norm = full.relative_to(resolved_base).as_posix()
+                except ValueError:
+                    norm = full.as_posix()
+            else:
+                norm = p.as_posix()
+            out.append(f'{norm}:{ln}')
+        else:
+            out.append(s)
+    return sorted(out)
+
+
+def _validate_coverage_shape(cov: Any) -> str | None:
     if not isinstance(cov, dict):
-        return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', ''
+        return 'old capture "coverage" must be an object'
     for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
-        if not _is_int(cov.get(field)):
-            return f'old capture coverage.{field} must be an integer', ''
-    if not isinstance(cov.get('uncovered'), list):
-        return 'old capture coverage.uncovered must be a list', ''
-    return None, f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
+        val = cov.get(field)
+        if not _is_int(val):
+            return f'old capture coverage.{field} must be an integer'
+        if val < 0:
+            return f'old capture coverage.{field} must be >= 0'
+    if cov['lines_hit'] > cov['lines_total']:
+        return f'old capture coverage.lines_hit ({cov["lines_hit"]}) > lines_total ({cov["lines_total"]})'
+    if cov['branches_hit'] > cov['branches_total']:
+        return f'old capture coverage.branches_hit ({cov["branches_hit"]}) > branches_total ({cov["branches_total"]})'
+    unc = cov.get('uncovered')
+    if not isinstance(unc, list) or not all(isinstance(u, str) for u in unc):
+        return 'old capture coverage.uncovered must be a list of strings'
+    return None
+
+
+def _is_valid_coverage(cov: Any) -> bool:
+    return _validate_coverage_shape(cov) is None
+
+
+def _merge_unaudited(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_key: dict[tuple[str, str], list[str]] = {}
+    for entry in entries:
+        key = (str(entry['tool']), str(entry['reason']))
+        sweeps = by_key.setdefault(key, [])
+        for s in entry.get('sweeps', []):
+            if s not in sweeps:
+                sweeps.append(s)
+    return [{'tool': tool, 'sweeps': sweeps, 'reason': reason} for (tool, reason), sweeps in by_key.items()]
+
+
+def _check_coverage(
+    m_data: dict[str, Any],
+    *,
+    is_cmd_verify: bool = False,
+    cov_base_dir: Path | None = None,
+    rerun_tool: Any = None,
+    rerun_coverage: dict[str, Any] | None = None,
+    no_recheck: bool = False,
+) -> tuple[str | None, str, dict[str, str] | None]:
+    """Return (error_or_None, note_suffix, unaudited_info_or_None).
+
+    Only `verify.py --path` runs (where audit's own rerun invokes capture_py directly) count as
+    independently measured. Every `--cmd` old side is disclosed: if `coverage` is omitted from
+    the sidecar it is disclosed as `not_recorded`; if present, its shape and reproducibility
+    against the rerun are checked and it is disclosed as `reported_by_cmd`.
+    """
+    has_cov_key = 'coverage' in m_data
+    cov = m_data.get('coverage')
+    submitted_tool = m_data.get('tool')
+    if is_cmd_verify:
+        if rerun_tool is not None and submitted_tool != rerun_tool:
+            return (
+                f'old capture sidecar tool ({submitted_tool!r}) does not match verify.py --cmd rerun tool ({rerun_tool!r})',
+                '',
+                None,
+            )
+        if not has_cov_key:
+            tool_name = str(submitted_tool or rerun_tool or 'unknown')
+            return None, '', {'tool': tool_name, 'reason': 'not_recorded'}
+
+    if not has_cov_key:
+        return 'old capture sidecar missing "coverage" (do not pass --no-coverage)', '', None
+    if cov is None:
+        return 'old capture "coverage" must be an object, not null', '', None
+    shape_err = _validate_coverage_shape(cov)
+    if shape_err is not None:
+        return shape_err, '', None
+
+    if not no_recheck:
+        if not _is_valid_coverage(rerun_coverage):
+            if is_cmd_verify:
+                return (
+                    'old capture coverage cannot be verified: verify.py rerun produced no valid fresh coverage '
+                    '(see SKILL.md, Coverage on non-Python old sides)',
+                    '',
+                    None,
+                )
+            return (
+                'old capture coverage cannot be verified: verify.py rerun produced no valid fresh coverage '
+                '(do not pass --no-coverage)',
+                '',
+                None,
+            )
+        assert isinstance(rerun_coverage, dict)
+        for field in ('lines_hit', 'lines_total', 'branches_hit', 'branches_total'):
+            if cov.get(field) != rerun_coverage.get(field):
+                return (
+                    f'old capture coverage.{field} ({cov.get(field)}) does not match fresh measurement '
+                    f'({rerun_coverage.get(field)})',
+                    '',
+                    None,
+                )
+        if _norm_uncovered(cov.get('uncovered', []), cov_base_dir) != _norm_uncovered(rerun_coverage.get('uncovered', []), cov_base_dir):
+            return 'old capture coverage.uncovered does not match fresh measurement', '', None
+
+    note = f' lines={cov["lines_hit"]}/{cov["lines_total"]} branches={cov["branches_hit"]}/{cov["branches_total"]}'
+    if is_cmd_verify:
+        tool_name = str(submitted_tool or rerun_tool or 'unknown')
+        return None, note, {'tool': tool_name, 'reason': 'reported_by_cmd'}
+    return None, note, None
 
 
 def _recheck_verify(
@@ -115,65 +231,111 @@ def _recheck_verify(
     stamp_sha: str | None,
     *,
     no_recheck: bool,
-    cache: dict[tuple[str, str], tuple[str, str]],
-) -> tuple[str, str]:
+    cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]],
+    old_sha: str | None = None,
+) -> tuple[str, str, dict[str, Any]]:
     if no_recheck:
-        return 'FAIL', 'SKIPPED (--no-recheck passed; a full PASS requires rerunning verify.py)'
+        return 'FAIL', 'SKIPPED (--no-recheck passed; a full PASS requires rerunning verify.py)', {}
     if stamp_data is None or stamp_sha is None:
-        return 'FAIL', 'cannot rerun verify.py without a valid verify stamp'
-    cache_key = (str(contract_path.resolve()), stamp_sha)
+        return 'FAIL', 'cannot rerun verify.py without a valid verify stamp', {}
+    cache_key = (str(contract_path.resolve()), f'{stamp_sha}:{old_sha or ""}')
     if cache_key in cache:
         return cache[cache_key]
 
     inputs_raw = stamp_data.get('inputs_path')
     paths_raw = stamp_data.get('paths')
+    cmd_raw = stamp_data.get('cmd')
     if not isinstance(inputs_raw, str) or not inputs_raw.strip():
-        res = ('FAIL', 'verify stamp missing "inputs_path"; rerun verify.py')
+        res: tuple[str, str, dict[str, Any]] = ('FAIL', 'verify stamp missing "inputs_path"; rerun verify.py', {})
         cache[cache_key] = res
         return res
     inputs_p = Path(inputs_raw)
     if not inputs_p.is_file():
-        res = ('FAIL', f'cannot rerun verify.py: inputs file missing ({inputs_p})')
+        res = ('FAIL', f'cannot rerun verify.py: inputs file missing ({inputs_p})', {})
         cache[cache_key] = res
         return res
     if sha256_file(inputs_p) != stamp_data.get('inputs_sha'):
-        res = ('FAIL', f'cannot rerun verify.py: inputs file {inputs_p} changed since stamp was written')
+        res = ('FAIL', f'cannot rerun verify.py: inputs file {inputs_p} changed since stamp was written', {})
         cache[cache_key] = res
         return res
-    if not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
-        res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py')
-        cache[cache_key] = res
-        return res
-    for p in paths_raw:
-        if not Path(p).exists():
-            res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})')
+
+    run_cwd: str | None = None
+    if cmd_raw is not None:
+        if not isinstance(cmd_raw, str) or not cmd_raw.strip():
+            res = ('FAIL', 'verify stamp has invalid "cmd"; rerun verify.py', {})
             cache[cache_key] = res
             return res
+        cwd_raw = stamp_data.get('cmd_cwd')
+        if cwd_raw is not None:
+            if not isinstance(cwd_raw, str) or not Path(cwd_raw).is_dir():
+                res = ('FAIL', f'cannot rerun verify.py: cmd_cwd missing ({cwd_raw})', {})
+                cache[cache_key] = res
+                return res
+            run_cwd = cwd_raw
+        cmd = [
+            sys.executable, str(VERIFY_SCRIPT),
+            str(contract_path.resolve()), str(inputs_p.resolve()),
+            '--cmd', cmd_raw, '--json', '--no-write',
+        ]
+    else:
+        if not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
+            res = ('FAIL', 'verify stamp missing valid "paths" list; rerun verify.py', {})
+            cache[cache_key] = res
+            return res
+        for p in paths_raw:
+            if not Path(p).exists():
+                res = ('FAIL', f'cannot rerun verify.py: --path entry missing ({p})', {})
+                cache[cache_key] = res
+                return res
+        cwd_raw = stamp_data.get('cmd_cwd')
+        if isinstance(cwd_raw, str) and Path(cwd_raw).is_dir():
+            run_cwd = cwd_raw
+        cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path.resolve()), str(inputs_p.resolve()), '--json', '--no-write']
+        for p in paths_raw:
+            cmd.extend(['--path', p])
 
-    cmd = [sys.executable, str(VERIFY_SCRIPT), str(contract_path), str(inputs_p), '--json', '--no-write']
-    for p in paths_raw:
-        cmd.extend(['--path', p])
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=run_cwd, capture_output=True, text=True)
     if proc.returncode == 2:
         err = proc.stderr.strip() or proc.stdout.strip() or 'exit 2'
-        res = ('FAIL', f'verify.py rerun failed: {err}')
+        res = ('FAIL', f'verify.py rerun failed: {err}', {})
         cache[cache_key] = res
         return res
     try:
         rerun = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        res = ('FAIL', f'verify.py rerun returned invalid JSON: {exc}')
+        res = ('FAIL', f'verify.py rerun returned invalid JSON: {exc}', {})
         cache[cache_key] = res
         return res
 
+    rerun_info: dict[str, Any] = {
+        'clean_tool': rerun.get('clean_tool'),
+        'clean_coverage': rerun.get('clean_coverage'),
+    }
     rerun_result = 'pass' if rerun.get('ok') else 'fail'
-    rerun_cps = [{'name': c['name'], 'status': c['status']} for c in rerun.get('checkpoints', [])]
-    if rerun_result != stamp_data.get('result') or rerun_cps != stamp_data.get('checkpoints'):
-        res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})')
+    stamp_cps = stamp_data.get('checkpoints', [])
+    rerun_cps = [
+        {'name': c['name'], 'status': c['status'], 'perturbation': c.get('perturbation')}
+        for c in rerun.get('checkpoints', [])
+    ]
+    if rerun_result != stamp_data.get('result') or rerun_cps != stamp_cps:
+        res = ('FAIL', f'verify.py rerun disagreed with stamp (rerun={rerun_result}, stamp={stamp_data.get("result")!r})', rerun_info)
     elif rerun_result != 'pass':
-        res = ('FAIL', 'verify.py rerun did not pass')
+        res = ('FAIL', 'verify.py rerun did not pass', rerun_info)
+    elif cmd_raw is not None and rerun.get('clean_tool') != stamp_data.get('cmd_tool'):
+        res = (
+            'FAIL',
+            f'verify.py --cmd recorder tool ({rerun.get("clean_tool")!r}) disagreed with stamp ({stamp_data.get("cmd_tool")!r})',
+            rerun_info,
+        )
+    elif cmd_raw is not None and old_sha is not None and rerun.get('clean_sha') != old_sha:
+        res = (
+            'FAIL',
+            f'verify.py --cmd clean capture ({str(rerun.get("clean_sha"))[:12]}) does not match '
+            f'old.jsonl ({old_sha[:12]}); verify command does not match the captured old side',
+            rerun_info,
+        )
     else:
-        res = ('PASS', f'verify.py rerun matched stamp ({len(rerun_cps)} checkpoint(s) OK)')
+        res = ('PASS', f'verify.py rerun matched stamp ({len(rerun_cps)} checkpoint(s) OK)', rerun_info)
     cache[cache_key] = res
     return res
 
@@ -232,9 +394,12 @@ def audit_run(
     groups_path: Path,
     main_paths: dict[str, Path] | None = None,
     no_recheck: bool = False,
-    _verify_cache: dict[tuple[str, str], tuple[str, str]] | None = None,
+    sweep_label: str | None = None,
+    _verify_cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
+    unaudited: list[dict[str, Any]] = []
+    label = sweep_label or old_path.parent.name or 'run'
     saw_isolated = False
     verify_cache = _verify_cache if _verify_cache is not None else {}
 
@@ -280,8 +445,9 @@ def audit_run(
             add('verify_stamp', 'PASS', f'pass for contract {c_sha[:12] if c_sha else "?"} ({stamp_data.get("inputs_count", "?")} inputs)')
 
     # 2b. Rerun verify.py to prove the stamp was not hand-written
-    recheck_status, recheck_detail = _recheck_verify(
-        contract_path, stamp_data, stamp_sha, no_recheck=no_recheck, cache=verify_cache,
+    old_file_sha = sha256_file(old_path) if old_path.is_file() else None
+    recheck_status, recheck_detail, rerun_info = _recheck_verify(
+        contract_path, stamp_data, stamp_sha, no_recheck=no_recheck, cache=verify_cache, old_sha=old_file_sha,
     )
     add('verify_recheck', recheck_status, recheck_detail)
 
@@ -305,7 +471,26 @@ def audit_run(
         is_isolated = side == 'new' and m_data.get('isolated') is True
         saw_isolated = saw_isolated or is_isolated
         entry_err = None if is_isolated else _check_entry_check(m_data, side)
-        cov_err, cov_note = _check_coverage(m_data) if side == 'old' else (None, '')
+        is_cmd_verify = isinstance((stamp_data or {}).get('cmd'), str) and bool((stamp_data or {}).get('cmd', '').strip())
+        if side == 'old':
+            stamp_cwd = (stamp_data or {}).get('cmd_cwd')
+            stamp_paths = (stamp_data or {}).get('paths') or []
+            if not is_cmd_verify and stamp_paths and isinstance(stamp_paths[0], str):
+                cov_base_dir: Path | None = Path(stamp_paths[0])
+            elif isinstance(stamp_cwd, str) and stamp_cwd:
+                cov_base_dir = Path(stamp_cwd)
+            else:
+                cov_base_dir = None
+            cov_err, cov_note, cov_unaudited = _check_coverage(
+                m_data,
+                is_cmd_verify=is_cmd_verify,
+                cov_base_dir=cov_base_dir,
+                rerun_tool=rerun_info.get('clean_tool'),
+                rerun_coverage=rerun_info.get('clean_coverage'),
+                no_recheck=no_recheck,
+            )
+        else:
+            cov_err, cov_note, cov_unaudited = None, '', None
         if m_data.get('unverified') is True:
             add(check_name, 'FAIL', f'{side} capture ran with --unverified')
         elif c_sha is not None and m_data.get('contract_sha') != c_sha:
@@ -325,6 +510,24 @@ def audit_run(
                 'PASS',
                 f'tool={m_data.get("tool")} records={m_data.get("records")} contract={str(m_data.get("contract_sha"))[:12]}{cov_note}{iso_note}',
             )
+            if side == 'old' and cov_unaudited is not None:
+                unaudited.append({
+                    'tool': cov_unaudited['tool'],
+                    'sweeps': [label],
+                    'reason': cov_unaudited['reason'],
+                })
+                if cov_unaudited['reason'] == 'reported_by_cmd':
+                    add(
+                        'old_coverage',
+                        'NOTE',
+                        f'old-side coverage reported by the command, not independently measured ({cov_unaudited["tool"]} on {label}); read cmd/cmd_cwd in checkpoints.json.verified.json',
+                    )
+                else:
+                    add(
+                        'old_coverage',
+                        'NOTE',
+                        f'old-side coverage not recorded ({cov_unaudited["tool"]} on {label}); measure and report it in the hand-back',
+                    )
 
     # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
     # only passes next to a normal sweep that does: --main points at that run, which must pass in full,
@@ -333,7 +536,13 @@ def audit_run(
         if main_paths is None:
             add('isolated', 'FAIL', 'isolated-stage sweep: pass --main DIR, the normal sweep of the same inputs, so its entry check is audited')
         else:
-            main_result = audit_run(**main_paths, no_recheck=no_recheck, _verify_cache=verify_cache)
+            main_result = audit_run(
+                **main_paths,
+                no_recheck=no_recheck,
+                sweep_label=main_paths['old_path'].parent.name or 'run',
+                _verify_cache=verify_cache,
+            )
+            unaudited.extend(main_result.get('coverage_unaudited', []))
             main_new, _ = _read_json(meta_path(main_paths['new_path']))
             new_meta = cap_metas.get('new') or {}
             if not main_result['ok']:
@@ -342,7 +551,7 @@ def audit_run(
                 add('isolated', 'FAIL', '--main run is itself an isolated sweep')
             elif main_new.get('contract_sha') != new_meta.get('contract_sha') or main_new.get('inputs_sha') != new_meta.get('inputs_sha'):
                 add('isolated', 'FAIL', '--main run used a different contract or inputs')
-            elif new_meta.get('tool') == 'capture_py' and new_meta.get('isolated_from_sha') != cap_shas['old']:
+            elif new_meta.get('isolated_from_sha') != cap_shas['old']:  # every recorder can record it, so every one must
                 add('isolated', 'FAIL', f'isolated_from_sha is missing or does not match {old_path.name}: the stages were fed from a different old capture')
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
@@ -536,7 +745,7 @@ def audit_run(
                 add('warnings', 'PASS', f'{len(fp_warnings)} warning(s) accounted for')
 
     ok = all(c['status'] != 'FAIL' for c in checks)
-    return {'ok': ok, 'checks': checks}
+    return {'ok': ok, 'checks': checks, 'coverage_unaudited': _merge_unaudited(unaudited)}
 
 
 def _dir_paths(run_dir: Path) -> dict[str, Path]:
@@ -559,9 +768,10 @@ def _first_failure(res: dict[str, Any]) -> str:
     return 'audit failed'
 
 
-def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
-    """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed: marked isolated: false by capture_py.py,
-    or every later stage for record.ts, which does not record it."""
+def _unisolated_later_stages(new_path: Path) -> set[str]:
+    """Stages after the first (by recorded name, so s2#2 is its own stage) that an isolated capture did not feed:
+    derived strictly from the hash-checked JSONL. Every isolated occurrence must carry explicit `isolated: true`;
+    both `isolated: false` and absent markers count as unisolated."""
     out: set[str] = set()
     if not new_path.is_file():
         return out
@@ -570,9 +780,27 @@ def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
             continue
         cps = json.loads(line).get('checkpoints') or []
         for cp in cps[1:]:
-            if tool != 'capture_py' or cp.get('isolated') is False:
+            if cp.get('isolated') is not True:
                 out.add(str(cp.get('name')))
     return out
+
+
+def _unisolated_summary_from_jsonl(new_path: Path) -> list[tuple[str, str]]:
+    """Derive [(base_stage_name, reason)] for every checkpoint occurrence not marked `isolated: true` in the JSONL."""
+    reasons: dict[str, str] = {}
+    if not new_path.is_file():
+        return []
+    for line in new_path.read_text(encoding='utf-8').split('\n'):
+        if not line.strip():
+            continue
+        cps = json.loads(line).get('checkpoints') or []
+        for cp in cps:
+            if cp.get('isolated') is not True:
+                base = str(cp.get('name', '')).split('#', 1)[0]
+                if base and base not in reasons:
+                    reason = cp.get('isolated_reason')
+                    reasons[base] = str(reason) if isinstance(reason, str) and reason.strip() else 'not marked isolated'
+    return sorted(reasons.items())
 
 
 def _same_input_stages(run_dir: Path) -> set[str]:
@@ -600,11 +828,15 @@ def _same_input_stages(run_dir: Path) -> set[str]:
     return out
 
 
-def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
+def audit_handback(
+    root: Path,
+    *,
+    no_recheck: bool = False,
+) -> dict[str, Any]:
     """Audit a complete hand-back work folder containing run/, isolated/, and directed/."""
     checks: list[dict[str, str]] = []
     sub_results: dict[str, Any] = {}
-    verify_cache: dict[tuple[str, str], tuple[str, str]] = {}
+    verify_cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] = {}
 
     def add(name: str, status: str, detail: str) -> None:
         checks.append({'name': name, 'status': status, 'detail': detail})
@@ -618,7 +850,12 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
     if not run_dir.is_dir():
         add('run', 'FAIL', f'missing required run folder {run_dir}')
     else:
-        run_res = audit_run(**_dir_paths(run_dir), no_recheck=no_recheck, _verify_cache=verify_cache)
+        run_res = audit_run(
+            **_dir_paths(run_dir),
+            no_recheck=no_recheck,
+            sweep_label='run',
+            _verify_cache=verify_cache,
+        )
         sub_results['run'] = run_res
         run_old_meta, _ = _read_json(meta_path(run_dir / 'old.jsonl'))
         run_in_sha = run_old_meta.get('inputs_sha') if run_old_meta else None
@@ -635,6 +872,7 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
             **_dir_paths(iso_dir),
             main_paths=_dir_paths(run_dir),
             no_recheck=no_recheck,
+            sweep_label='isolated',
             _verify_cache=verify_cache,
         )
         sub_results['isolated'] = iso_res
@@ -645,24 +883,26 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
         # A stage the isolated sweep could not feed keeps only the comparisons where every earlier stage
         # already agreed, so its own bug can hide behind an earlier one. Which stages ran unisolated comes
         # from the capture itself (hash-chained), and each must be compared on the same input somewhere audited.
-        iso_meta, _ = _read_json(meta_path(iso_dir / 'new.jsonl'))
-        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl', (iso_meta or {}).get('tool'))
+        unisolated = _unisolated_later_stages(iso_dir / 'new.jsonl')
         compared = _same_input_stages(run_dir) | _same_input_stages(dir_dir)
         missing = sorted(n for n in unisolated if n not in compared)
-        skipped = (iso_meta or {}).get('not_isolated')
+        skipped = _unisolated_summary_from_jsonl(iso_dir / 'new.jsonl')
         if missing:
             add('not_isolated', 'FAIL', f'later stages ran unisolated and were never compared on the same input in run/ or directed/: '
                 f'{", ".join(missing)}; fix the earlier stage that differs, or add a directed probe where the earlier stages agree')
-        elif isinstance(skipped, list) and skipped:
-            add('not_isolated', 'NOTE', '; '.join(f'{e.get("name")} ({e.get("reason")})' for e in skipped))
-        elif iso_meta is not None and iso_meta.get('tool') != 'capture_py':
-            add('not_isolated', 'NOTE', 'the new side did not list unisolated stages (record.ts); list them in the hand-back')
+        elif skipped:
+            add('not_isolated', 'NOTE', '; '.join(f'{name} ({reason})' for name, reason in skipped))
 
     # 3. Directed probes: ROOT/directed (normal audit + distinct inputs from run/)
     if not dir_dir.is_dir():
         add('directed', 'FAIL', f'missing required directed folder {dir_dir}')
     else:
-        dir_res = audit_run(**_dir_paths(dir_dir), no_recheck=no_recheck, _verify_cache=verify_cache)
+        dir_res = audit_run(
+            **_dir_paths(dir_dir),
+            no_recheck=no_recheck,
+            sweep_label='directed',
+            _verify_cache=verify_cache,
+        )
         sub_results['directed'] = dir_res
         dir_old_meta, _ = _read_json(meta_path(dir_dir / 'old.jsonl'))
         dir_in_sha = dir_old_meta.get('inputs_sha') if dir_old_meta else None
@@ -673,13 +913,40 @@ def audit_handback(root: Path, *, no_recheck: bool = False) -> dict[str, Any]:
         else:
             add('directed', 'PASS', f'directed sweep at {dir_dir} passed with distinct inputs')
 
+    raw_unaudited: list[dict[str, Any]] = []
+    for sweep_name in ('run', 'isolated', 'directed'):
+        sub = sub_results.get(sweep_name)
+        if isinstance(sub, dict):
+            raw_unaudited.extend(sub.get('coverage_unaudited', []))
+    agg_unaudited = _merge_unaudited(raw_unaudited)
+    if agg_unaudited:
+        parts = []
+        for entry in agg_unaudited:
+            sweeps_s = ', '.join(entry['sweeps'])
+            if entry['reason'] == 'reported_by_cmd':
+                parts.append(f'old-side coverage reported by the command, not independently measured: {entry["tool"]} on {sweeps_s}')
+            else:
+                parts.append(f'old-side coverage not recorded: {entry["tool"]} on {sweeps_s}; see the hand-back')
+        add('old_coverage', 'NOTE', '; '.join(parts))
+
     ok = all(c['status'] != 'FAIL' for c in checks)
-    return {'ok': ok, 'checks': checks, 'runs': sub_results}
+    return {'ok': ok, 'checks': checks, 'runs': sub_results, 'coverage_unaudited': agg_unaudited}
 
 
 def format_report(result: dict[str, Any]) -> str:
     lines = [f'{c["status"]} {c["name"]}: {c["detail"]}' for c in result['checks']]
-    lines.append(f'AUDIT {"PASS" if result["ok"] else "FAIL"}')
+    unaudited = result.get('coverage_unaudited') or []
+    if result['ok'] and unaudited:
+        parts = []
+        for entry in unaudited:
+            sweeps_s = ', '.join(entry['sweeps'])
+            if entry['reason'] == 'reported_by_cmd':
+                parts.append(f'old-side coverage reported by the command, not independently measured: {entry["tool"]} on {sweeps_s}')
+            else:
+                parts.append(f'old-side coverage not recorded: {entry["tool"]} on {sweeps_s}; see the hand-back')
+        lines.append(f'AUDIT PASS ({"; ".join(parts)})')
+    else:
+        lines.append(f'AUDIT {"PASS" if result["ok"] else "FAIL"}')
     return '\n'.join(lines) + '\n'
 
 
