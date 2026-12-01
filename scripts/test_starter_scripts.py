@@ -5831,9 +5831,16 @@ class TestCheckpointGenerator(unittest.TestCase):
                 )
                 imod = importlib.import_module('inline_match_mod')
                 itracer = OldTracer(imod.classify_inline, {'inline_match_mod'})
+                inline_traces = []
                 for v in ('a', 'b', 'z'):
-                    tags_v = {t for t in itracer.run_one(v).tags if t.startswith('br:classify_inline:')}
+                    tr_v = itracer.run_one(v)
+                    inline_traces.append(tr_v)
+                    tags_v = {t for t in tr_v.tags if t.startswith('br:classify_inline:')}
                     self.assertEqual(tags_v, {'br:classify_inline:L2->inline'}, (v, tags_v))
+                # An all-inline match has one tagged outcome, so full exercise is 1/1, not 1/2.
+                icov = itracer.summarize_coverage(inline_traces)
+                self.assertEqual((icov['branches_hit'], icov['branches_total']), (1, 1), icov)
+                self.assertEqual(icov['uncovered'], [], icov)
 
                 # N2: one input calling the same matcher twice with multi-line arms a and b gets both tags.
                 (Path(td) / 'multi_call_match.py').write_text(
