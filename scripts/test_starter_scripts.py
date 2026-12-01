@@ -7925,6 +7925,8 @@ class CheckpointsTests(unittest.TestCase):
                 if perturb == 's1':
                     val += 1
                 cp = {'error': None, 'name': 's1', 'value': val}
+                if Path(c_path).with_name('writes_depth').is_file():  # a recorder that writes depth, like capture_py
+                    cp['depth'] = 0
                 if isolated:
                     cp['isolated'] = False
                     cp['isolated_reason'] = 'no earlier checkpoint'
@@ -7950,8 +7952,11 @@ class CheckpointsTests(unittest.TestCase):
             Path(o_path + '.meta.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\\n', encoding='utf-8')
         '''), encoding='utf-8')
 
-        def build_sweep(sweep_dir: Path, tool_name: str, rows: list[dict], *, isolated: bool = False) -> None:
+        def build_sweep(sweep_dir: Path, tool_name: str, rows: list[dict], *, isolated: bool = False,
+                        depth: bool = False) -> None:
             sweep_dir.mkdir(parents=True, exist_ok=True)
+            if depth:
+                (sweep_dir / 'writes_depth').write_text('', encoding='utf-8')
             c_p = sweep_dir / 'checkpoints.json'
             c_p.write_text(json.dumps(contract_obj), encoding='utf-8')
             i_p = self.write_jsonl(str(sweep_dir.relative_to(self.root) / 'inputs.jsonl'), rows)
@@ -8010,6 +8015,21 @@ class CheckpointsTests(unittest.TestCase):
         hb_data = json.loads(hb_js.stdout)
         self.assertEqual(hb_data.get('isolated'), 'NA')
         self.assertEqual(hb_data.get('coverage_unaudited'), [{'tool': 'record.custom', 'sweeps': ['run', 'directed'], 'reason': 'not_recorded'}])
+
+        # The same recorder writing depth (a flat contract): the hand-back keeps all three sweeps, and the
+        # disclosure names every one of them.
+        d_root = self.root / 'custom_hb_depth'
+        build_sweep(d_root / 'run', 'record.custom', [{'id': 'r1', 'x': 1}], depth=True)
+        build_sweep(d_root / 'isolated', 'record.custom', [{'id': 'r1', 'x': 1}], isolated=True, depth=True)
+        build_sweep(d_root / 'directed', 'record.custom', [{'id': 'd1', 'x': 2}], depth=True)
+        d_txt = self.run_tool('audit.py', '--handback', str(d_root))
+        self.assertEqual(d_txt.returncode, 0, d_txt.stdout + d_txt.stderr)
+        self.assertIn('AUDIT PASS (old-side coverage not recorded: record.custom on run, isolated, directed; see the hand-back)',
+                      d_txt.stdout.strip().splitlines()[-1])
+        d_data = json.loads(self.run_tool('audit.py', '--handback', str(d_root), '--json').stdout)
+        self.assertNotEqual(d_data.get('isolated'), 'NA')
+        self.assertEqual(d_data.get('coverage_unaudited'),
+                         [{'tool': 'record.custom', 'sweeps': ['run', 'isolated', 'directed'], 'reason': 'not_recorded'}])
 
     def test_record_ts_symlink_parent_dir_does_not_collide(self) -> None:
         # Round 6 Item 4: outer/link/../capture.jsonl (when outer/link -> dirA/real_dir) resolves to
