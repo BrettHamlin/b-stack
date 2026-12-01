@@ -12,7 +12,7 @@ the briefs by stage and field.
 
 Exit 0: no groups anywhere. Exit 1: groups to explain or fix (see <work>/briefs/). Exit 2: refused before creating
 anything (dirty tree, base not fetched, no sweep_samples, --work exists, ...) or a step failed, after removing the
-old-side worktree. The last line of standard output is the `gate record sweep` command that records the sweep.
+old-side worktree. Exit 130: interrupted, after the same cleanup. The last line of standard output is the `gate record sweep` command that records the sweep.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -53,27 +54,62 @@ AUDITED_WARNINGS = ('PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'M
 PY = [sys.executable, '-E', '-B']
 PY_CMD = f'{shlex.quote(sys.executable)} -E -B'
 
-# Which file each dotted target imports from, with capture_py.py's path: its own folder first, then --path.
+# For each dotted target, with capture_py.py's path (its own folder first, then --path): the file of the module it
+# imports from and the file its object is DEFINED in (a re-export can define it elsewhere). The result goes to a file,
+# so whatever the imported code prints cannot garble it.
 RESOLVE = r'''
-import importlib, json, sys
-sys.path[0] = sys.argv[1]
-sys.path.insert(0, sys.argv[2])
-out = {}
-for target in sys.argv[3:]:
+import importlib, inspect, json, sys
+out_path, here, python_path = sys.argv[1:4]
+sys.path[0] = here
+sys.path.insert(0, python_path)
+
+
+def defined_in(obj):
+    try:
+        obj = inspect.unwrap(obj)
+    except Exception:
+        pass
+    try:
+        found = inspect.getsourcefile(obj)
+        if found:
+            return found
+    except TypeError:
+        pass
+    code = getattr(obj, '__code__', None) or getattr(getattr(obj, '__func__', None), '__code__', None)
+    if code is not None:
+        return code.co_filename
+    if inspect.isclass(obj):
+        try:
+            return inspect.getfile(obj)
+        except TypeError:
+            return None
+    return None
+
+
+result = {}
+for target in sys.argv[4:]:
     parts = [p for p in target.split('.') if p]
-    found = None
+    entry = {'module_file': None, 'defined': None, 'error': 'no such module'}
     for i in range(len(parts), 0, -1):
         try:
-            mod = importlib.import_module('.'.join(parts[:i]))
+            obj = importlib.import_module('.'.join(parts[:i]))
         except ImportError:
             continue
         except Exception as e:
-            found = f'import error: {type(e).__name__}: {e}'
+            entry['error'] = f'import error: {type(e).__name__}: {e}'
             break
-        found = getattr(mod, '__file__', None) or f'{mod!r} (no file)'
+        entry['module_file'] = getattr(obj, '__file__', None)
+        try:
+            for attr in parts[i:]:
+                obj = getattr(obj, attr)
+        except AttributeError as e:
+            entry['error'] = f'AttributeError: {e}'
+            break
+        entry['defined'], entry['error'] = defined_in(obj), None
         break
-    out[target] = found
-print(json.dumps(out))
+    result[target] = entry
+with open(out_path, 'w', encoding='utf-8') as f:
+    json.dump(result, f)
 '''
 
 
@@ -254,19 +290,37 @@ def new_cmd_template(plan: Plan) -> str:
 
 
 def check_targets(plan: Plan, checkout: Path, python_path: Path, side: str) -> None:
-    """Fail unless the contract's entry and every checkpoint target import from a file inside checkout."""
+    """Fail unless the contract's entry and every checkpoint target import from, and are defined in, files inside
+    checkout. A target whose defining file cannot be told is refused too."""
     targets = [plan.contract_data.get('entry')] + [cp.get('target') for cp in plan.contract_data.get('checkpoints', [])
                                                     if isinstance(cp, dict)]
     targets = list(dict.fromkeys(t for t in targets if isinstance(t, str) and t))
-    found = json.loads(run_step(f'resolving the {side} side\'s targets',
-                                [*PY, '-c', RESOLVE, HERE, python_path, *targets], cwd=checkout))
+    with tempfile.TemporaryDirectory(prefix='sweep-resolve-') as td:
+        out = Path(td) / 'targets.json'
+        run_step(f'resolving the {side} side\'s targets', [*PY, '-c', RESOLVE, out, HERE, python_path, *targets],
+                 cwd=checkout)
+        found = json.loads(out.read_text(encoding='utf-8'))
+    home = checkout.resolve()
+
+    def inside(raw: str) -> bool:
+        return rel_to((checkout / raw).resolve(), home) is not None
+
     for target in targets:
-        where = found.get(target)
-        if not where or not Path(where).is_absolute():
-            raise Failed(f'the {side} side cannot import {target} from {python_path}: {where or "no such module"}')
-        if rel_to(Path(where).resolve(), checkout.resolve()) is None:
-            raise Failed(f'{target} resolves outside the {side} checkout ({where}), so the {side} side would not run '
-                         f'the code in {checkout}; check --python-path and the contract\'s targets')
+        info = found.get(target) or {}
+        module_file = info.get('module_file')
+        if module_file and not inside(module_file):
+            raise Failed(f'{target} resolves outside the {side} checkout ({module_file}), so the {side} side would '
+                         f'not run the code in {checkout}; check --python-path and the contract\'s targets')
+        if info.get('error'):
+            raise Failed(f'the {side} side cannot import {target} from {python_path}: {info["error"]}')
+        defined = info.get('defined')
+        if not defined:
+            raise Failed(f'cannot tell which file defines {target} on the {side} side, so the sweep cannot show it '
+                         f'runs the code in {checkout}; point the contract at a plain function, method or class')
+        if not inside(defined):
+            raise Failed(f'{target} is defined outside the {side} checkout ({defined}), though it is imported from '
+                         f'{module_file}, so the {side} side would not run the code in {checkout}; check for a '
+                         're-export from an installed package')
 
 
 def generate(plan: Plan, old_root: Path, folder: Path, count: int, seed: int, id_prefix: str | None) -> None:
@@ -300,15 +354,16 @@ def join_and_fingerprint(folder: Path, split_stages: bool) -> dict[str, Any]:
 
 def brief_name(key: str, used: set[str]) -> str:
     """A bounded, file-safe name for a group key: ' | ' becomes '__', '+' becomes 'plus', anything else outside
-    [A-Za-z0-9._-] a '-'. Past NAME_MAX characters (or on a clash) it keeps NAME_KEEP plus 10 hex digits of the
-    key's SHA-256, so `total | - | changed | +20` is `total__-__changed__plus20`."""
+    [A-Za-z0-9._-] a '-'. Past NAME_MAX characters, or when it matches an earlier name ignoring case (`Rate` and
+    `rate` are one file on a case-insensitive drive), it keeps NAME_KEEP plus 10 hex digits of the key's SHA-256.
+    So `total | - | changed | +20` is `total__-__changed__plus20`. used holds the case-folded names so far."""
     name = re.sub(r'[^A-Za-z0-9._-]+', '-', key.replace(' | ', '__').replace('+', 'plus')).strip('-.') or 'group'
-    if len(name) > NAME_MAX or name in used:
+    if len(name) > NAME_MAX or name.casefold() in used:
         name = name[:NAME_KEEP].rstrip('-.') + '-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:10]
     base, n = name, 2
-    while name in used:
+    while name.casefold() in used:
         name, n = f'{base}-{n}', n + 1
-    used.add(name)
+    used.add(name.casefold())
     return name
 
 
@@ -406,8 +461,10 @@ def write_groups(plan: Plan, folder: Path, fp: dict[str, Any], briefs: Path | No
     return written
 
 
-def write_workers(path: Path, groups: list[dict[str, Any]], warnings: list[dict[str, Any]]) -> int:
-    """WORKERS.md: run/'s briefs batched by stage and field, one worker per likely bug. Returns the worker count."""
+def write_workers(path: Path, groups: list[dict[str, Any]], warnings: list[dict[str, Any]],
+                  elsewhere: dict[str, int]) -> int:
+    """WORKERS.md: run/'s briefs batched by stage and field, one worker per likely bug, plus a pointer to groups
+    only other folders found (elsewhere: folder -> group count). Returns the worker count."""
     batches: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for g in groups:
         batches.setdefault(key_parts(g['key'])[:2], []).append(g)
@@ -419,6 +476,10 @@ def write_workers(path: Path, groups: list[dict[str, Any]], warnings: list[dict[
         lines += ['Decide these fingerprint warnings in run/groups.json first (they can merge or split batches):', '']
         lines += [f'- {w["warning_type"]}: {w.get("message") or ", ".join(w["keys"])}' for w in warnings]
         lines.append('')
+    if not groups:
+        lines += ['run/ has no groups, so there are no briefs. The changes show only in '
+                  + ', '.join(f'{name}/ ({count} group(s))' for name, count in elsewhere.items() if count)
+                  + ': read each group\'s "brief" in that folder\'s groups.json and give each likely bug a worker.', '']
     for n, ((stage, field), members) in enumerate(order, 1):
         lines += [f'## Worker {n}: stage `{stage}`, field `{field}`', '',
                   f'{sum(g["count"] for g in members)} inputs over {len(members)} key(s):', '']
@@ -467,14 +528,18 @@ def sweep(plan: Plan, old_root: Path) -> tuple[dict[str, int], int, list[str]]:
     briefs = work / 'briefs'
     counts: dict[str, int] = {}
     workers = 0
+    run_written: list[dict[str, Any]] = []
     for name in plan.folders:
         written = write_groups(plan, work / name, fps[name], briefs if any_groups and name == 'run' else None)
         counts[name] = len(written)
-        if name == 'run' and written:
-            run_warnings = json.loads((work / 'run' / 'groups.json').read_text(encoding='utf-8'))['warnings']
-            workers = write_workers(work / 'WORKERS.md', written, run_warnings)
+        if name == 'run':
+            run_written = written
     if any_groups:
+        # Whenever anything changed, so the path printed at the end always exists.
         briefs.mkdir(exist_ok=True)
+        run_warnings = json.loads((work / 'run' / 'groups.json').read_text(encoding='utf-8'))['warnings']
+        workers = write_workers(work / 'WORKERS.md', run_written, run_warnings,
+                                {name: counts[name] for name in plan.folders if name != 'run'})
     notes = [f'{name}/: {w.get("message")}' for name in plan.folders for w in fps[name].get('warnings', [])
              if isinstance(w, dict) and w.get('type') not in AUDITED_WARNINGS]
     return counts, workers, notes
@@ -514,14 +579,21 @@ def main(argv: list[str] | None = None) -> int:
         if added.returncode != 0:
             raise Failed(f'cannot create the old-side worktree: {added.stderr.strip()}')
         counts, workers, notes = sweep(plan, old_root)
-    except Exception as e:  # every failure removes the old-side worktree before exiting 2
+    except BaseException as e:  # every failure, Ctrl-C and exit included, removes the old-side worktree first
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl-C must not stop the cleanup halfway
         left = cleanup(plan, old_root)
-        print(f'sweep.py: {e}' if isinstance(e, Failed) else f'sweep.py: {type(e).__name__}: {e}', file=sys.stderr)
+        if isinstance(e, KeyboardInterrupt):
+            print('sweep.py: interrupted', file=sys.stderr)
+        else:
+            print(f'sweep.py: {e}' if isinstance(e, Failed) else f'sweep.py: {type(e).__name__}: {e}',
+                  file=sys.stderr)
         state = f'{plan.work} holds what was done so far' if plan.work.exists() else f'{plan.work} was not created'
         print(f'sweep.py: stopped; {state}; ' + (f'could not remove {left}; remove it with git worktree remove '
                                                  f'--force and git worktree prune' if left else
                                                  'the old-side worktree was removed'), file=sys.stderr)
-        return 2
+        if isinstance(e, SystemExit):
+            raise
+        return 130 if isinstance(e, KeyboardInterrupt) else 2
 
     for name in plan.folders:
         print(f'{name}/: {counts[name]} group(s)')

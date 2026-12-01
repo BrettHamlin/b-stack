@@ -11169,6 +11169,15 @@ class SweepTests(unittest.TestCase):
         # A field name long enough that a key holding it cannot be a file name as it is.
         'wide': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n    return {{"' + 'k' * 260
                  + '": y * {k}}}\n\n\ndef run(x):\n    return total(parse(x))\n', ['parse', 'total'], '2', '3'),
+        # Two fields whose names differ only in case, changed on different inputs: two keys, Rate and rate.
+        'cased': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n'
+                  '    return {{"Rate": y * 2 + {k} * (y % 2), "rate": y * 2 + {k} * (1 - y % 2)}}\n\n\n'
+                  'def run(x):\n    return total(parse(x))\n', ['parse', 'total'], '0', '1'),
+        # Changes only for x = 1424241, a value only a directed probe holds (no number in the code names it, so
+        # the generator's constant dictionary cannot find it).
+        'probe_only': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n'
+                       '    return y * 2 + {k} * str(y).endswith("424242")\n\n\n'
+                       'def run(x):\n    return total(parse(x))\n', ['parse', 'total'], '0', '1'),
     }
 
     def setUp(self) -> None:
@@ -11182,9 +11191,11 @@ class SweepTests(unittest.TestCase):
                               check=True).stdout.strip()
 
     def make_repo(self, kind: str = 'flat', *, regress: bool = False, contract_extra: dict | None = None,
-                  gitignore: bool = True) -> Path:
+                  gitignore: bool = True, files: dict[str, str] | None = None,
+                  feature_files: dict[str, str] | None = None) -> Path:
         """A clone of a bare origin with main pushed and branch feature checked out: a README edit, or, with
-        regress, the last stage returning one more."""
+        regress, the last stage returning one more. files are written into the base commit (over the stages),
+        feature_files into the feature commit."""
         src, names, base_k, new_k = self.STAGES[kind]
         origin, repo = self.root / 'origin.git', self.root / 'repo'
         subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(origin)], env=self.env, check=True)
@@ -11201,6 +11212,9 @@ class SweepTests(unittest.TestCase):
         (repo / 'samples.jsonl').write_text(''.join(json.dumps({'id': f's{n}', 'x': n}) + '\n'
                                                     for n in range(1, 11)), encoding='utf-8')
         (repo / 'README').write_text('base\n', encoding='utf-8')
+        for rel, text in (files or {}).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding='utf-8')
         if gitignore:
             (repo / '.gitignore').write_text('__pycache__/\n', encoding='utf-8')
         self.git(repo, 'add', '-A')
@@ -11211,7 +11225,11 @@ class SweepTests(unittest.TestCase):
             (repo / 'src/calc/__init__.py').write_text(src.format(k=new_k), encoding='utf-8')
         else:
             (repo / 'README').write_text('feature\n', encoding='utf-8')
-        self.git(repo, 'commit', '-qam', 'feature')
+        for rel, text in (feature_files or {}).items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'feature')
         return repo
 
     def sweep(self, repo: Path, work: Path, *extra: str, contract: str = 'checkpoints.json',
@@ -11221,12 +11239,15 @@ class SweepTests(unittest.TestCase):
                               cwd=repo, env=env or self.env, capture_output=True, text=True, timeout=900)
 
     @staticmethod
-    def brief_name(key: str) -> str:
+    def brief_name(key: str, used: set[str] | None = None) -> str:
         """The brief file name a group key gets: ' | ' becomes '__', '+' becomes 'plus', anything else outside
-        [A-Za-z0-9._-] a '-'; past 80 characters, the first 69 plus '-' and 10 hex digits of the key's SHA-256."""
+        [A-Za-z0-9._-] a '-'; past 80 characters, or when an earlier key's name matches it ignoring case, the
+        first 69 plus '-' and 10 hex digits of the key's SHA-256."""
+        used = set() if used is None else used
         name = re.sub(r'[^A-Za-z0-9._-]+', '-', key.replace(' | ', '__').replace('+', 'plus')).strip('-.') or 'group'
-        if len(name) > 80:
+        if len(name) > 80 or name.casefold() in used:
             name = name[:69].rstrip('-.') + '-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:10]
+        used.add(name.casefold())
         return name
 
     def assert_briefs_match_groups(self, work: Path) -> None:
@@ -11234,7 +11255,9 @@ class SweepTests(unittest.TestCase):
         fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
         entries = {tuple(g['keys']): g for g in self.groups(work, 'run')}
         joined = {r['id']: r for r in map(json.loads, (work / 'run/sweep.jsonl').read_text().splitlines())}
-        expected = {self.brief_name(g['key']): g for g in fp['groups']}
+        used: set[str] = set()
+        expected = {self.brief_name(g['key'], used): g for g in fp['groups']}
+        self.assertEqual(len({n.casefold() for n in expected}), len(fp['groups']))
         self.assertEqual(len(expected), len(fp['groups']))
         self.assertEqual(sorted(b.stem for b in (work / 'briefs').glob('*.md')), sorted(expected))
         for name, group in expected.items():
@@ -11586,8 +11609,9 @@ class SweepTests(unittest.TestCase):
         fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
         pairs = {tuple(g['key'].split(' | ')[:2]) for g in fp['groups']}
         self.assertEqual(workers.count('\n## Worker '), len(pairs))
+        used: set[str] = set()
         for g in fp['groups']:
-            self.assertEqual(workers.count(f'briefs/{self.brief_name(g["key"])}.md'), 1)
+            self.assertEqual(workers.count(f'briefs/{self.brief_name(g["key"], used)}.md'), 1)
         self.assertNotIn('\u2014', workers)
 
 
@@ -11610,6 +11634,76 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
         again = json.loads((fresh / 'checkpoints.json.verified.json').read_text(encoding='utf-8'))
         self.assertEqual((again['result'], again['cmd']), ('pass', stamp['cmd']))
+
+
+    # Review round 2: where targets are defined, noisy imports, interrupts, case-folded names, WORKERS.md.
+
+    def test_fails_when_a_target_is_defined_outside_the_old_checkout(self) -> None:
+        # The base's calc re-exports total from a folder in the head checkout (as an editable install would), so
+        # the module calc is inside the old worktree but total is defined in the PR's code.
+        impl = self.root / 'repo' / 'impl'
+        src, _, base_k, new_k = self.STAGES['flat']
+        repo = self.make_repo('flat', files={
+            'src/calc/__init__.py': (f'import sys\nsys.path.insert(0, {str(impl)!r})\n'
+                                     'from calc_impl import total  # noqa: E402\n\n\n'
+                                     'def parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n'),
+            'impl/calc_impl.py': src.format(k=base_k)}, feature_files={'impl/calc_impl.py': src.format(k=new_k)})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('calc.total is defined outside the old checkout', proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+
+    def test_a_module_that_prints_at_import_does_not_break_target_checks(self) -> None:
+        src, _, base_k, _ = self.STAGES['flat']
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': "print('calc banner')\n" + src.format(k=base_k)})
+        proc = self.sweep(repo, self.root / 'work')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_an_interrupt_removes_the_old_worktree(self) -> None:
+        flag, started = self.root / 'slow-import', self.root / 'import-started'
+        src, _, base_k, _ = self.STAGES['flat']
+        slow = (f'import os, time\nif os.path.exists({str(flag)!r}):\n    open({str(started)!r}, "w").close()\n'
+                '    time.sleep(120)\n')
+        repo = self.make_repo('flat', files={'src/calc/__init__.py': slow + src.format(k=base_k)})
+        flag.write_text('', encoding='utf-8')
+        proc = subprocess.Popen([sys.executable, str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
+                                 '--work', str(self.root / 'work'), '--python-path', 'src'],
+                                cwd=repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 120
+        while not started.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(started.exists(), 'the slow import never started')
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 130, out + err)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         ['import-started', 'origin.git', 'repo', 'slow-import'])
+
+    def test_keys_that_differ_only_in_case_get_one_brief_each(self) -> None:
+        repo = self.make_repo('cased', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        fields = {g['key'].split(' | ')[1] for g in json.loads((work / 'run/fingerprint.json').read_text())['groups']}
+        self.assertEqual(fields, {'Rate', 'rate'})
+        self.assertEqual(len(list((work / 'briefs').glob('*.md'))), len(self.groups(work, 'run')))
+        self.assert_briefs_match_groups(work)
+
+    def test_a_change_only_directed_probes_see_still_gets_a_workers_file(self) -> None:
+        probes = ''.join(json.dumps({'id': f'p-{n}', 'x': n}) + '\n' for n in (1, 5, 1424241))
+        repo = self.make_repo('probe_only', regress=True, contract_extra={'sweep_probes': 'probes.jsonl'},
+                              files={'probes.jsonl': probes})
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(self.groups(work, 'run'), [])
+        self.assertTrue(self.groups(work, 'directed'))
+        self.assertEqual(list((work / 'briefs').glob('*.md')), [])
+        workers = (work / 'WORKERS.md').read_text(encoding='utf-8')
+        self.assertIn('directed/', workers)
+        self.assertIn(str(work / 'WORKERS.md'), proc.stdout)
 
 
 if __name__ == '__main__':
