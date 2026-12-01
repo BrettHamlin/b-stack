@@ -107,8 +107,9 @@ def _analyze_module_ast(
                         continue
                     pat_ln = getattr(case.pattern, 'lineno', case.body[0].lineno)
                     body_ln = case.body[0].lineno
+                    body_col = getattr(case.body[0], 'col_offset', 0)
                     is_terminal = isinstance(case.body[-1], (ast.Return, ast.Raise))
-                    arms.append((pat_ln, body_ln, pat_ln == body_ln, is_terminal))
+                    arms.append((pat_ln, body_ln, body_col, pat_ln == body_ln, is_terminal))
                 end_ln = getattr(stmt, 'end_lineno', stmt.lineno) or stmt.lineno
                 match_cases[stmt.lineno] = (end_ln, arms)
                 for case in stmt.cases:
@@ -221,7 +222,9 @@ class OldTracer:
         file_cache = self._file_cache
         hit_lines: set[tuple[str, int]] = set()
         hit_arcs: set[tuple[str, int, int]] = set()
+        match_outcomes: set[tuple[str, int, int]] = set()
         last_loc: list[tuple[str, int] | None] = [None]
+        pos_cache: dict[Any, list[Any]] = {}
 
         def trace_call(frame: Any, event: str, _arg: Any) -> Any:
             if event != 'call':
@@ -235,6 +238,41 @@ class OldTracer:
                 fkey = str(Path(raw_file).resolve())
                 file_cache[raw_file] = fkey
             prev: list[int | None] = [None]
+            file_matches = self._match_cases.get(fkey, {})
+            # Track each match execution in this frame so multiple calls/iterations union all taken arms.
+            # Multi-line arms are detected by entering their body line; inline arms (pattern and body on
+            # the same line) are detected via CPython 3.11+ co_positions() column >= body_col on opcode
+            # or return events, distinguishing a taken last inline arm from implicit fallthrough return.
+            has_inline = any(
+                is_inline for _, arms in file_matches.values() for _, _, _, is_inline, _ in arms
+            )
+            code_pos: list[Any] | None = None
+            if has_inline and hasattr(frame.f_code, 'co_positions'):
+                frame.f_trace_opcodes = True
+                code_pos = pos_cache.get(frame.f_code)
+                if code_pos is None:
+                    code_pos = list(frame.f_code.co_positions())
+                    pos_cache[frame.f_code] = code_pos
+            active_match: list[list[Any] | None] = [None]
+
+            def _check_inline_pos(f: Any, am: list[Any]) -> None:
+                if code_pos is None or am[3] is not None:
+                    return
+                idx = f.f_lasti // 2
+                if 0 <= idx < len(code_pos):
+                    pos_ln, _eln, col, _ecol = code_pos[idx]
+                    if col is None:
+                        return
+                    for _pat_ln, body_ln, body_col, is_inline, _is_term in am[2]:
+                        if is_inline and pos_ln == body_ln and col >= body_col:
+                            am[3] = body_ln
+                            return
+
+            def _finish_match() -> None:
+                am = active_match[0]
+                if am is not None:
+                    match_outcomes.add((fkey, am[0], am[3] if am[3] is not None else -2))
+                    active_match[0] = None
 
             def trace_local(f: Any, ev: str, _arg_ev: Any) -> Any:
                 if ev == 'line':
@@ -243,8 +281,28 @@ class OldTracer:
                     last_loc[0] = (fkey, ln)
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], ln))
+                    am = active_match[0]
+                    if am is not None:
+                        if ln == am[0] or ln < am[0] or ln > am[1]:
+                            _finish_match()
+                        elif am[3] is None:
+                            for _pat_ln, body_ln, _bcol, is_inline, _is_term in am[2]:
+                                if not is_inline and ln == body_ln:
+                                    am[3] = body_ln
+                                    break
+                    if ln in file_matches:
+                        end_ln, arms = file_matches[ln]
+                        active_match[0] = [ln, end_ln, arms, None]
                     prev[0] = ln
+                elif ev == 'opcode':
+                    am = active_match[0]
+                    if am is not None:
+                        _check_inline_pos(f, am)
                 elif ev == 'return':
+                    am = active_match[0]
+                    if am is not None:
+                        _check_inline_pos(f, am)
+                        _finish_match()
                     if prev[0] is not None:
                         hit_arcs.add((fkey, prev[0], -1))
                 return trace_local
@@ -275,41 +333,13 @@ class OldTracer:
         finally:
             sys.settrace(None)
 
-        # Normalize match-statement arcs:
-        # - For multi-line arms (pattern line != body line), an arm is taken iff its body line ran.
-        # - For inline arms (pattern line == body line), an arm is taken iff an arc leaves the match
-        #   from that line (for the last arm with a terminal body like return/raise, only via return -1).
-        # - If the match header ran and no arm was taken, emit synthetic dst -2 (->fallthrough).
+        # Replace raw match-header arcs with the per-execution recorded outcomes (unioned across calls).
         norm_arcs: set[tuple[str, int, int]] = set()
         for fkey, src, dst in hit_arcs:
             if src in self._match_cases.get(fkey, {}):
                 continue
             norm_arcs.add((fkey, src, dst))
-        for fkey, m_map in self._match_cases.items():
-            for match_ln, (end_ln, arms) in m_map.items():
-                if (fkey, match_ln) not in hit_lines:
-                    continue
-                taken_arm: int | None = None
-                last_idx = len(arms) - 1
-                for idx, (pat_ln, body_ln, is_inline, is_terminal) in enumerate(arms):
-                    if not is_inline:
-                        if (fkey, body_ln) in hit_lines:
-                            taken_arm = body_ln
-                            break
-                    else:
-                        exits = [
-                            dst for fk, s, dst in hit_arcs
-                            if fk == fkey and s == pat_ln and (dst == -1 or dst > end_ln or dst < match_ln)
-                        ]
-                        if exits:
-                            if idx == last_idx and is_terminal:
-                                if -1 in exits:
-                                    taken_arm = body_ln
-                                    break
-                            else:
-                                taken_arm = body_ln
-                                break
-                norm_arcs.add((fkey, match_ln, taken_arm if taken_arm is not None else -2))
+        norm_arcs.update(match_outcomes)
         hit_arcs = norm_arcs
 
         cond_arcs: set[tuple[str, int, int]] = set()
@@ -424,7 +454,7 @@ class CommandCoverageAdapter:
                         raw = json.loads(out_path.read_text(encoding='utf-8'))
                         if isinstance(raw, list) and all(isinstance(b, str) for b in raw):
                             branches = sorted({b for b in raw if b})
-                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    except (OSError, UnicodeDecodeError, ValueError):
                         pass
                 err = f'Exit{proc.returncode}'
                 branches = sorted(set(branches) | {f'err:{err}'})
@@ -436,7 +466,7 @@ class CommandCoverageAdapter:
                     raise CoverageCommandError('coverage-cmd exited 0 with empty output file')
                 try:
                     raw = json.loads(text)
-                except json.JSONDecodeError as exc:
+                except ValueError as exc:
                     raise CoverageCommandError(f'coverage-cmd wrote invalid JSON: {exc}') from exc
                 if not isinstance(raw, list) or not all(isinstance(b, str) for b in raw):
                     raise CoverageCommandError('coverage-cmd output must be a JSON list of strings')

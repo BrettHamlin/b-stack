@@ -5647,6 +5647,40 @@ class TestCheckpointGenerator(unittest.TestCase):
             rows_e7 = [json.loads(l) for l in out_e7.read_text(encoding='utf-8').split('\n') if l.strip()]
             self.assertTrue(rows_e7 and all('err:Exit7' in r['tags'] for r in rows_e7), rows_e7)
 
+            # 5,000-digit integer (hits Python int-digit ValueError): nonzero exit -> err:Exit9; exit 0 -> exit 2.
+            big_int_nz = tdp / 'cov_bigint_nz.py'
+            big_int_nz.write_text(
+                'import sys\nopen(sys.argv[2], "w").write("[" + "9" * 5000 + "]")\nsys.exit(9)\n',
+                encoding='utf-8',
+            )
+            out_e9 = tdp / 'e9.jsonl'
+            proc_e9 = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {big_int_nz} {{input}} {{out}}',
+                 '-n', '5', '--max-cov-evals', '5', '--max-stale', '5', '-o', str(out_e9)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_e9.returncode, 0, proc_e9.stdout + proc_e9.stderr)
+            rows_e9 = [json.loads(l) for l in out_e9.read_text(encoding='utf-8').split('\n') if l.strip()]
+            self.assertTrue(rows_e9 and all('err:Exit9' in r['tags'] for r in rows_e9), rows_e9)
+
+            big_int_ok = tdp / 'cov_bigint_ok.py'
+            big_int_ok.write_text(
+                'import sys\nopen(sys.argv[2], "w").write("[" + "9" * 5000 + "]")\n',
+                encoding='utf-8',
+            )
+            proc_big0 = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--tier', 'valid',
+                 '--coverage-cmd', f'{sys.executable} {big_int_ok} {{input}} {{out}}',
+                 '-n', '5'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_big0.returncode, 2, proc_big0.stdout + proc_big0.stderr)
+            self.assertNotIn('Traceback', proc_big0.stderr)
+            self.assertEqual(len(proc_big0.stderr.strip().splitlines()), 1, proc_big0.stderr)
+
     def test_s4_audit_handback_survives_u2028_echo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
@@ -5783,10 +5817,48 @@ class TestCheckpointGenerator(unittest.TestCase):
                 self.assertTrue(all(len(s) == 1 for s in itags), itags)
                 self.assertEqual(len(set(itags)), 4, itags)
                 self.assertTrue(any('->fallthrough' in t for t in itags[3]), itags[3])
+
+                # N2: one input calling the same matcher twice with arms a and b must get both tags.
+                (Path(td) / 'multi_call_match.py').write_text(
+                    'def classify(x):\n'
+                    '    match x:\n'
+                    '        case "a":\n'
+                    '            return 1\n'
+                    '        case "b":\n'
+                    '            return 2\n'
+                    '        case _:\n'
+                    '            return 3\n'
+                    'def run_pair(pair):\n'
+                    '    return classify(pair[0]) + classify(pair[1])\n',
+                    encoding='utf-8',
+                )
+                mc_mod = importlib.import_module('multi_call_match')
+                mc_tracer = OldTracer(mc_mod.run_pair, {'multi_call_match'})
+                mc_tags = {t for t in mc_tracer.run_one(['a', 'b']).tags if t.startswith('br:classify:')}
+                self.assertEqual(len(mc_tags), 2, mc_tags)
+
+                # S5: function-ending inline match with no default distinguishes last arm 'b' from fallthrough 'z'.
+                (Path(td) / 'end_inline_match.py').write_text(
+                    'def end_inline(x):\n'
+                    '    match x:\n'
+                    '        case "a": return 1\n'
+                    '        case "b": return 2\n',
+                    encoding='utf-8',
+                )
+                ei_mod = importlib.import_module('end_inline_match')
+                ei_tracer = OldTracer(ei_mod.end_inline, {'end_inline_match'})
+                tags_b = {t for t in ei_tracer.run_one('b').tags if t.startswith('br:end_inline:')}
+                tags_z = {t for t in ei_tracer.run_one('z').tags if t.startswith('br:end_inline:')}
+                self.assertEqual(len(tags_b), 1, tags_b)
+                self.assertEqual(len(tags_z), 1, tags_z)
+                self.assertNotEqual(tags_b, tags_z, (tags_b, tags_z))
+                self.assertTrue(any('->fallthrough' in t for t in tags_z), tags_z)
             finally:
                 sys.path.remove(td)
                 sys.modules.pop('match_mod', None)
                 sys.modules.pop('inline_match_mod', None)
+                sys.modules.pop('multi_call_match', None)
+                sys.modules.pop('end_inline_match', None)
 
     def test_s6_python_tracer_err_tag_uses_raise_site_through_finally(self) -> None:
         import importlib
@@ -5913,6 +5985,17 @@ class TestCheckpointGenerator(unittest.TestCase):
             shrink_mod._string_shrink_candidates = orig_gen
         self.assertEqual(oracle_calls, 1)
         self.assertLessEqual(pulled, 2)
+
+        # With max_evals=6, budget must stop before advancing the iterator past the 6th eval.
+        pulled = 0
+        oracle_calls = 0
+        shrink_mod._string_shrink_candidates = counting_gen
+        try:
+            shrink_mod.shrink_input('a' * 8000 + 'b', 'k', oracle, max_evals=6)
+        finally:
+            shrink_mod._string_shrink_candidates = orig_gen
+        self.assertEqual(oracle_calls, 6)
+        self.assertLessEqual(pulled, 6)
 
     def test_generate_cli_direct_invocation_and_package_import(self) -> None:
         # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.

@@ -155,8 +155,10 @@ def _string_shrink_candidates(val: str) -> Iterator[str]:
             for c in (val[:n - q], val[q:]):
                 if _fresh(c):
                     yield c
-        # Yield single-character interior/edge deletions lazily so max_evals bounds work and memory.
+        # Yield one deletion per run of identical characters so repeated chars never duplicate work.
         for i in range(n):
+            if i > 0 and val[i] == val[i - 1]:
+                continue
             c = val[:i] + val[i + 1:]
             if _fresh(c):
                 yield c
@@ -312,11 +314,13 @@ def shrink_input(
             return improved
 
         if isinstance(cur, str):
+            if evals >= max_evals:
+                return False
             for cand_str in _string_shrink_candidates(cur):
-                if evals >= max_evals:
-                    break
                 if try_candidate(_set_path(best, path, cand_str)):
                     return True
+                if evals >= max_evals:
+                    break
             return improved
 
         return False
