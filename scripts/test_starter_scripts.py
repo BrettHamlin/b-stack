@@ -11162,6 +11162,13 @@ class SweepTests(unittest.TestCase):
         'nested': ('def parse(x):\n    return x + 1\n\n\ndef inner(y):\n    return y * 2\n\n\n'
                    'def outer(y):\n    return inner(y) + {k}\n\n\ndef run(x):\n    return outer(parse(x))\n',
                    ['parse', 'inner', 'outer'], '5', '6'),
+        # A stage whose value differs run to run, so verify.py fails partway through the sweep.
+        'flaky': ('import time\n\n\ndef parse(x):\n    return x + time.perf_counter_ns() % 1000\n\n\n'
+                  'def total(y):\n    return y * {k}\n\n\ndef run(x):\n    return total(parse(x))\n',
+                  ['parse', 'total'], '2', '3'),
+        # A field name long enough that a key holding it cannot be a file name as it is.
+        'wide': ('def parse(x):\n    return x + 1\n\n\ndef total(y):\n    return {{"' + 'k' * 260
+                 + '": y * {k}}}\n\n\ndef run(x):\n    return total(parse(x))\n', ['parse', 'total'], '2', '3'),
     }
 
     def setUp(self) -> None:
@@ -11174,7 +11181,8 @@ class SweepTests(unittest.TestCase):
         return subprocess.run(['git', *args], cwd=repo, env=self.env, capture_output=True, text=True,
                               check=True).stdout.strip()
 
-    def make_repo(self, kind: str = 'flat', *, regress: bool = False, contract_extra: dict | None = None) -> Path:
+    def make_repo(self, kind: str = 'flat', *, regress: bool = False, contract_extra: dict | None = None,
+                  gitignore: bool = True) -> Path:
         """A clone of a bare origin with main pushed and branch feature checked out: a README edit, or, with
         regress, the last stage returning one more."""
         src, names, base_k, new_k = self.STAGES[kind]
@@ -11193,7 +11201,8 @@ class SweepTests(unittest.TestCase):
         (repo / 'samples.jsonl').write_text(''.join(json.dumps({'id': f's{n}', 'x': n}) + '\n'
                                                     for n in range(1, 11)), encoding='utf-8')
         (repo / 'README').write_text('base\n', encoding='utf-8')
-        (repo / '.gitignore').write_text('__pycache__/\n', encoding='utf-8')
+        if gitignore:
+            (repo / '.gitignore').write_text('__pycache__/\n', encoding='utf-8')
         self.git(repo, 'add', '-A')
         self.git(repo, 'commit', '-qm', 'base')
         self.git(repo, 'push', '-q', 'origin', 'main')
@@ -11205,10 +11214,55 @@ class SweepTests(unittest.TestCase):
         self.git(repo, 'commit', '-qam', 'feature')
         return repo
 
-    def sweep(self, repo: Path, work: Path, *extra: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
-                               '--work', str(work), '--python-path', 'src', *extra],
-                              cwd=repo, env=self.env, capture_output=True, text=True, timeout=900)
+    def sweep(self, repo: Path, work: Path, *extra: str, contract: str = 'checkpoints.json',
+              python_path: str = 'src', env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SWEEP), '--contract', contract, '--base', 'main',
+                               '--work', str(work), '--python-path', python_path, *extra],
+                              cwd=repo, env=env or self.env, capture_output=True, text=True, timeout=900)
+
+    @staticmethod
+    def brief_name(key: str) -> str:
+        """The brief file name a group key gets: ' | ' becomes '__', '+' becomes 'plus', anything else outside
+        [A-Za-z0-9._-] a '-'; past 80 characters, the first 69 plus '-' and 10 hex digits of the key's SHA-256."""
+        name = re.sub(r'[^A-Za-z0-9._-]+', '-', key.replace(' | ', '__').replace('+', 'plus')).strip('-.') or 'group'
+        if len(name) > 80:
+            name = name[:69].rstrip('-.') + '-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:10]
+        return name
+
+    def assert_briefs_match_groups(self, work: Path) -> None:
+        """One brief per run/ fingerprint key, named from that key, holding that group's own key, example and ids."""
+        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
+        entries = {tuple(g['keys']): g for g in self.groups(work, 'run')}
+        joined = {r['id']: r for r in map(json.loads, (work / 'run/sweep.jsonl').read_text().splitlines())}
+        expected = {self.brief_name(g['key']): g for g in fp['groups']}
+        self.assertEqual(len(expected), len(fp['groups']))
+        self.assertEqual(sorted(b.stem for b in (work / 'briefs').glob('*.md')), sorted(expected))
+        for name, group in expected.items():
+            self.assertLessEqual(len(name), 80)
+            text = (work / 'briefs' / f'{name}.md').read_text(encoding='utf-8')
+            self.assertEqual(text.splitlines()[0], f'# {group["key"]}')
+            shortest = group['shortest_id']
+            stage = next(s for s in joined[shortest]['stages'] if s['name'] == group['first_stage'][shortest])
+            self.assertIn(f'- Shortest example: `{shortest}`', text)
+            self.assertIn(f'  - Old: `{json.dumps(stage["expected"], ensure_ascii=False, sort_keys=True)}`', text)
+            self.assertIn(f'  - New: `{json.dumps(stage["actual"], ensure_ascii=False, sort_keys=True)}`', text)
+            self.assertEqual(text.split('## Member ids\n\n', 1)[1].strip(), ', '.join(group['ids']))
+            self.assertTrue(entries[(group['key'],)]['brief'].endswith(f'briefs/{name}.md'))
+        self.assertNotIn('\u2014', ''.join(b.read_text(encoding='utf-8') for b in (work / 'briefs').glob('*.md')))
+
+    def replay_new_cmd(self, repo: Path, work: Path, new_cmd: str, folder: str, env: dict) -> bytes:
+        """Run --new-cmd for one folder from the repo root the way the gate does, with the caller's env."""
+        out = self.root / f'{folder}-replay.jsonl'
+        cmd = (new_cmd.replace('{contract}', shlex.quote(str(work / folder / 'checkpoints.json')))
+               .replace('{inputs}', shlex.quote(str(work / folder / 'inputs.jsonl')))
+               .replace('{out}', shlex.quote(str(out))).replace('{folder}', folder))
+        subprocess.run(['sh', '-c', cmd], cwd=repo, env=env, check=True, capture_output=True)
+        return out.read_bytes()
+
+    @staticmethod
+    def gate_opts(proc: subprocess.CompletedProcess) -> dict[str, str]:
+        argv = shlex.split([l for l in proc.stdout.splitlines() if l.strip()][-1])
+        return dict(zip(argv[3::2], argv[4::2]))
 
     def groups(self, work: Path, folder: str) -> list[dict]:
         return json.loads((work / folder / 'groups.json').read_text(encoding='utf-8'))['groups']
@@ -11316,25 +11370,14 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         run_groups = self.groups(work, 'run')
         self.assertTrue(run_groups)
-        briefs = sorted((work / 'briefs').glob('*.md'))
-        self.assertEqual(len(briefs), len(run_groups))
+        self.assertEqual(len(list((work / 'briefs').glob('*.md'))), len(run_groups))
         for folder in ('run', 'isolated', 'directed'):
             for g in self.groups(work, folder):
                 self.assertNotIn('intended', g)
                 self.assertTrue(g['name'] and g['keys'] and g['brief'])
         fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
         self.assertEqual(sorted(k for g in run_groups for k in g['keys']), sorted(g['key'] for g in fp['groups']))
-        text = '\n'.join(b.read_text(encoding='utf-8') for b in briefs)
-        group = fp['groups'][0]
-        shortest = group['shortest_id']
-        joined = next(r for r in map(json.loads, (work / 'run/sweep.jsonl').read_text().splitlines())
-                      if r['id'] == shortest)
-        stage = next(s for s in joined['stages'] if s['name'] == 'total')
-        for needle in ('Stage: `total`', 'Kind: `changed`', 'calc.total', shortest,
-                       json.dumps(stage['expected']), json.dumps(stage['actual'])):
-            self.assertIn(needle, text)
-        self.assertTrue(all(i in text for i in group['ids']))
-        self.assertNotIn('—', text)
+        self.assert_briefs_match_groups(work)
 
     def test_inputs_are_deterministic_for_a_seed(self) -> None:
         repo = self.make_repo('flat')
@@ -11381,6 +11424,171 @@ class SweepTests(unittest.TestCase):
                          self.git(repo, 'merge-base', 'HEAD', 'origin/main'))
         self.assertEqual(self.git(old_root, 'status', '--porcelain', '--untracked-files=no'), '')
         self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+
+
+    # Review round 1: the old side must run the base's code, and the printed command must replay the same.
+
+    def test_refuses_a_python_path_the_base_does_not_have(self) -> None:
+        # The feature moves src/ to lib/ and changes a stage; with the feature's lib/ on PYTHONPATH, an old side
+        # that fell through to PYTHONPATH would run the new code and see no change.
+        repo = self.make_repo('flat')
+        self.git(repo, 'mv', 'src', 'lib')
+        init = repo / 'lib/calc/__init__.py'
+        init.write_text(init.read_text(encoding='utf-8').replace('y * 2', 'y * 3'), encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'move and change')
+        env = {**self.env, 'PYTHONPATH': str(repo / 'lib')}
+        proc = self.sweep(repo, self.root / 'work', python_path='lib', env=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('--python-path lib does not exist at the merge-base', proc.stderr)
+        self.assertFalse((self.root / 'work').exists())
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+
+    def test_fails_when_a_target_resolves_outside_the_old_checkout(self) -> None:
+        # The feature adds src/common.py and points the contract at it. The base has src/ but no common module,
+        # so on the old side `common` would import some other common.py on the path, outside the old checkout.
+        repo = self.make_repo('flat')
+        (repo / 'src/common.py').write_text((repo / 'src/calc/__init__.py').read_text(encoding='utf-8'),
+                                            encoding='utf-8')
+        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
+        contract['entry'] = 'common.run'
+        for cp in contract['checkpoints']:
+            cp['target'] = cp['target'].replace('calc.', 'common.')
+        (repo / 'checkpoints.json').write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'common')
+        proc = self.sweep(repo, self.root / 'work')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('resolves outside the old checkout', proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.name != 'work'), ['origin.git', 'repo'])
+
+    def test_the_new_cmd_replays_the_same_with_a_perturb_setting_in_the_callers_env(self) -> None:
+        repo = self.make_repo('flat')
+        work = self.root / 'work'
+        env = {**self.env, 'CHECKPOINTS_PERTURB': 'total'}
+        proc = self.sweep(repo, work, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        new_cmd = self.gate_opts(proc)['--new-cmd']
+        for folder in ('run', 'isolated', 'directed'):
+            self.assertEqual(self.replay_new_cmd(repo, work, new_cmd, folder, env),
+                             (work / folder / 'new.jsonl').read_bytes(), folder)
+
+    def test_replays_write_no_bytecode_into_either_checkout(self) -> None:
+        # No .gitignore: any __pycache__ the gate's replay writes would make the tree dirty.
+        repo = self.make_repo('flat', gitignore=False)
+        work = self.root / 'work'
+        env = {k: v for k, v in self.env.items() if k != 'PYTHONDONTWRITEBYTECODE'}
+        proc = self.sweep(repo, work, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        new_cmd = self.gate_opts(proc)['--new-cmd']
+        for folder in ('run', 'isolated', 'directed'):
+            self.replay_new_cmd(repo, work, new_cmd, folder, env)
+        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work)],
+                               env=env, capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
+        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+        self.assertEqual(self.git(old_root, 'status', '--porcelain'), '')
+
+    def test_refuses_a_work_folder_inside_the_checkout_that_git_does_not_ignore(self) -> None:
+        repo = self.make_repo()
+        work = repo / 'sweep-work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('inside the checkout and not ignored', proc.stderr)
+        self.assertFalse(work.exists())
+        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+
+    def test_refuses_when_head_is_the_merge_base(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'checkout', '-q', '-b', 'nothing-new', 'origin/main')
+        self.assert_refused(repo, self.root / 'work', 'HEAD is the merge-base')
+
+    def test_refuses_a_detached_head(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'checkout', '-q', '--detach')
+        self.assert_refused(repo, self.root / 'work', 'HEAD is detached')
+
+    def test_refuses_sweep_samples_that_are_not_tracked(self) -> None:
+        repo = self.make_repo()
+        self.git(repo, 'rm', '-q', '--cached', 'samples.jsonl')
+        with (repo / '.gitignore').open('a', encoding='utf-8') as f:
+            f.write('samples.jsonl\n')
+        self.git(repo, 'commit', '-qam', 'samples ignored')
+        self.assertTrue((repo / 'samples.jsonl').is_file())
+        self.assert_refused(repo, self.root / 'work', 'sweep_samples file samples.jsonl is not tracked at HEAD')
+
+    def test_refuses_sweep_probes_that_are_not_tracked(self) -> None:
+        repo = self.make_repo(contract_extra={'sweep_probes': 'probes.jsonl'})
+        (repo / 'probes.jsonl').write_text(json.dumps({'id': 'p-1', 'x': 1}) + '\n', encoding='utf-8')
+        with (repo / '.gitignore').open('a', encoding='utf-8') as f:
+            f.write('probes.jsonl\n')
+        self.git(repo, 'commit', '-qam', 'probes ignored')
+        self.assert_refused(repo, self.root / 'work', 'sweep_probes file probes.jsonl is not tracked at HEAD')
+
+    def test_refuses_a_contract_that_is_not_tracked(self) -> None:
+        repo = self.make_repo()
+        shutil.copyfile(repo / 'checkpoints.json', repo / 'alt.json')
+        with (repo / '.gitignore').open('a', encoding='utf-8') as f:
+            f.write('alt.json\n')
+        self.git(repo, 'commit', '-qam', 'alt ignored')
+        proc = self.sweep(repo, self.root / 'work', contract='alt.json')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('contract alt.json is not tracked at HEAD', proc.stderr)
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_a_failing_post_checkout_hook_leaves_no_worktree(self) -> None:
+        repo = self.make_repo()
+        hook = repo / '.git/hooks/post-checkout'
+        hook.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        hook.chmod(0o755)
+        self.assert_refused(repo, self.root / 'work', 'old-side worktree')
+        self.assertEqual(self.git(repo, 'worktree', 'list', '--porcelain').count('worktree '), 1)
+
+    def test_a_step_that_fails_cleans_up_the_old_worktree(self) -> None:
+        repo = self.make_repo('flaky')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('verify.py', proc.stderr)
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo', 'work'])
+
+    def test_long_keys_get_bounded_brief_names(self) -> None:
+        repo = self.make_repo('wide', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        keys = [g['key'] for g in json.loads((work / 'run/fingerprint.json').read_text())['groups']]
+        self.assertTrue(keys and all(len(k) > 260 for k in keys))
+        self.assert_briefs_match_groups(work)
+
+    def test_groups_json_carries_every_warning_undecided_and_workers_batch_the_briefs(self) -> None:
+        repo = self.make_repo('flat', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        audited = {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+        for folder in ('run', 'isolated', 'directed'):
+            fp = json.loads((work / folder / 'fingerprint.json').read_text(encoding='utf-8'))
+            want = [(w['type'], sorted(w['keys']) if 'keys' in w else [w['key']])
+                    for w in fp['warnings'] if w['type'] in audited]
+            decisions = json.loads((work / folder / 'groups.json').read_text(encoding='utf-8'))['warnings']
+            self.assertEqual([(d['warning_type'], d['keys']) for d in decisions], want, folder)
+            for d in decisions:
+                self.assertIsNone(d['decision'])
+                self.assertIsNone(d['reason'])
+            if folder == 'run':
+                self.assertIn('PROPORTIONAL', [t for t, _ in want])
+        # One worker per stage and field: every brief is assigned exactly once.
+        workers = (work / 'WORKERS.md').read_text(encoding='utf-8')
+        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
+        pairs = {tuple(g['key'].split(' | ')[:2]) for g in fp['groups']}
+        self.assertEqual(workers.count('\n## Worker '), len(pairs))
+        for g in fp['groups']:
+            self.assertEqual(workers.count(f'briefs/{self.brief_name(g["key"])}.md'), 1)
+        self.assertNotIn('\u2014', workers)
 
 
 if __name__ == '__main__':

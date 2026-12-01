@@ -4,17 +4,20 @@
 The old side is a clean detached worktree at the merge-base of HEAD and origin/<base>; the new side is this
 checkout. For run/, directed/ and (unless the contract sets "isolation": "none") isolated/ it generates inputs,
 stamps and captures the old side with verify.py --cmd, captures the new side, joins, fingerprints, and writes a
-groups.json skeleton (no "intended" key: a person or agent decides intent) plus one brief per run/ group.
+groups.json skeleton: one entry per key with no "intended" key, and every audited fingerprint warning with an empty
+decision, so a person or agent decides both. It also writes one brief per run/ group and WORKERS.md, which batches
+the briefs by stage and field.
 
     python3 sweep.py --contract checkpoints.json --base main --work ../sweep-work --python-path src [--seed N]
 
 Exit 0: no groups anywhere. Exit 1: groups to explain or fix (see <work>/briefs/). Exit 2: refused before creating
-anything (dirty tree, base not fetched, no sweep_samples, --work exists, ...) or a step failed. The last line of
-standard output is the `gate record sweep` command that records the sweep.
+anything (dirty tree, base not fetched, no sweep_samples, --work exists, ...) or a step failed, after removing the
+old-side worktree. The last line of standard output is the `gate record sweep` command that records the sweep.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -38,9 +41,40 @@ RUN_COUNT = 200
 PROBE_COUNT = 12
 # Generated probes use a second seed derived from --seed, so they differ from run/'s inputs but repeat run to run.
 PROBE_SEED_OFFSET = 7919
-FOLDER_FILES = ('checkpoints.json', 'inputs.jsonl', 'old.jsonl', 'new.jsonl', 'sweep.jsonl', 'fingerprint.json',
-                'groups.json')
 MAX_VALUE_CHARS = 2000
+# Brief file names: a key slug up to NAME_MAX characters; a longer one keeps NAME_KEEP characters plus a hash.
+NAME_MAX = 80
+NAME_KEEP = 69
+# Warning types audit.py requires a decision for (fingerprint's SKILL.md, groups.json format).
+AUDITED_WARNINGS = ('PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE')
+# Every Python run ignores the caller's PYTHON* variables (-E: no PYTHONPATH can supply the code under test) and
+# writes no bytecode into either checkout (-B). The capture templates carry the same flags, so the audit's and the
+# gate's replays run the same way.
+PY = [sys.executable, '-E', '-B']
+PY_CMD = f'{shlex.quote(sys.executable)} -E -B'
+
+# Which file each dotted target imports from, with capture_py.py's path: its own folder first, then --path.
+RESOLVE = r'''
+import importlib, json, sys
+sys.path[0] = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
+out = {}
+for target in sys.argv[3:]:
+    parts = [p for p in target.split('.') if p]
+    found = None
+    for i in range(len(parts), 0, -1):
+        try:
+            mod = importlib.import_module('.'.join(parts[:i]))
+        except ImportError:
+            continue
+        except Exception as e:
+            found = f'import error: {type(e).__name__}: {e}'
+            break
+        found = getattr(mod, '__file__', None) or f'{mod!r} (no file)'
+        break
+    out[target] = found
+print(json.dumps(out))
+'''
 
 
 class Refused(Exception):
@@ -48,7 +82,7 @@ class Refused(Exception):
 
 
 class Failed(Exception):
-    """A step of the sweep failed after the work folder was created."""
+    """A step of the sweep failed after the old-side worktree was created."""
 
 
 @dataclass
@@ -72,11 +106,14 @@ class Plan:
     def folders(self) -> tuple[str, ...]:
         return ('run', 'isolated', 'directed') if self.isolated else ('run', 'directed')
 
+    def old_python_path(self, old_root: Path) -> Path:
+        return old_root / self.python_path.relative_to(self.root)
+
 
 def tool_env() -> dict[str, str]:
     """The environment for every tool run: no stray CHECKPOINTS_* settings (a leftover CHECKPOINTS_PERTURB would
-    plant a change), and no __pycache__ written into either checkout."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+    plant a change) and no PYTHONPATH."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_') and k != 'PYTHONPATH'}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     return env
 
@@ -90,8 +127,26 @@ def in_repo(root: Path, raw: str) -> Path:
     return (p if p.is_absolute() else root / p).resolve()
 
 
+def rel_to(path: Path, root: Path) -> str | None:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def tracked_at_head(root: Path, path: Path) -> bool:
+    rel = rel_to(path, root)
+    return rel is not None and git('cat-file', '-t', f'HEAD:{rel}', cwd=root).stdout.strip() == 'blob'
+
+
+def ignored(root: Path, path: Path) -> bool:
+    """Whether git ignores a (possibly not yet existing) folder at path inside the checkout."""
+    rel = rel_to(path, root)
+    return rel is not None and any(git('check-ignore', '-q', p, cwd=root).returncode == 0 for p in (rel, rel + '/'))
+
+
 def preflight(args: argparse.Namespace) -> Plan:
-    """Check everything the sweep needs before creating anything."""
+    """Check everything the sweep and the gate need before creating anything."""
     top = git('rev-parse', '--show-toplevel', cwd=Path.cwd())
     if top.returncode != 0:
         raise Refused('run sweep.py from inside a git checkout of the PR head')
@@ -101,14 +156,26 @@ def preflight(args: argparse.Namespace) -> Plan:
         raise Refused(f'--work {work} already exists; pick a folder that does not exist yet (it is left as it is)')
     if not work.parent.is_dir():
         raise Refused(f'the parent of --work ({work.parent}) does not exist')
+    if rel_to(work, root) is not None and not ignored(root, work):
+        raise Refused(f'--work {work} is inside the checkout and not ignored by git, so the sweep would leave the '
+                      'tree dirty and the gate would refuse it; put it outside the checkout or in an ignored folder')
+    old_probe = work.parent / f'{work.name}-old-x'
+    if rel_to(old_probe, root) is not None and not ignored(root, old_probe):
+        raise Refused(f'the old-side worktree goes next to --work ({work.parent}/{work.name}-old-*), which is inside '
+                      'the checkout and not ignored by git; put --work outside the checkout or in an ignored folder')
     if git('status', '--porcelain', cwd=root).stdout.strip():
         raise Refused('the working tree has uncommitted changes; commit first, so the sweep covers the head')
+    if git('symbolic-ref', '-q', 'HEAD', cwd=root).returncode != 0:
+        raise Refused('HEAD is detached; check out the PR branch, so the gate can record the sweep on it')
     ref = f'refs/remotes/origin/{args.base}'
     if git('rev-parse', '--verify', '--quiet', ref, cwd=root).returncode != 0:
         raise Refused(f'{ref} does not exist; fetch the base first (git fetch origin {args.base})')
     mb = git('merge-base', 'HEAD', ref, cwd=root)
     if mb.returncode != 0 or not mb.stdout.strip():
         raise Refused(f'cannot find a merge base of HEAD and {ref} (shallow clone or unrelated history)')
+    old_commit = mb.stdout.strip()
+    if old_commit == git('rev-parse', 'HEAD', cwd=root).stdout.strip():
+        raise Refused(f'HEAD is the merge-base with {ref}: this branch has no commits to sweep')
     contract = in_repo(root, args.contract)
     try:
         data = json.loads(contract.read_text(encoding='utf-8'))
@@ -116,6 +183,8 @@ def preflight(args: argparse.Namespace) -> Plan:
         raise Refused(f'cannot read the contract {args.contract}: {e}') from None
     if not isinstance(data, dict):
         raise Refused(f'the contract {args.contract} is not a JSON object')
+    if not tracked_at_head(root, contract):
+        raise Refused(f'the contract {args.contract} is not tracked at HEAD; commit it')
     samples_raw = data.get('sweep_samples')
     if not isinstance(samples_raw, str) or not samples_raw.strip():
         raise Refused(f'the contract {args.contract} names no "sweep_samples" (a tracked JSONL file of sample '
@@ -123,6 +192,8 @@ def preflight(args: argparse.Namespace) -> Plan:
     samples = in_repo(root, samples_raw)
     if not samples.is_file():
         raise Refused(f'the contract\'s sweep_samples file {samples_raw} does not exist')
+    if not tracked_at_head(root, samples):
+        raise Refused(f'the contract\'s sweep_samples file {samples_raw} is not tracked at HEAD; commit it')
     probes: Path | None = None
     if 'sweep_probes' in data:
         probes_raw = data['sweep_probes']
@@ -131,28 +202,31 @@ def preflight(args: argparse.Namespace) -> Plan:
         probes = in_repo(root, probes_raw)
         if not probes.is_file():
             raise Refused(f'the contract\'s sweep_probes file {probes_raw} does not exist')
+        if not tracked_at_head(root, probes):
+            raise Refused(f'the contract\'s sweep_probes file {probes_raw} is not tracked at HEAD; commit it')
     python_path = in_repo(root, args.python_path)
+    pp_rel = rel_to(python_path, root)
+    if pp_rel is None:
+        raise Refused(f'--python-path {args.python_path} must be inside the checkout')
     if not python_path.is_dir():
         raise Refused(f'--python-path {args.python_path} is not a folder in the checkout')
-    try:
-        python_path.relative_to(root)
-    except ValueError:
-        raise Refused(f'--python-path {args.python_path} must be inside the checkout') from None
+    if pp_rel != '.' and git('cat-file', '-t', f'{old_commit}:{pp_rel}', cwd=root).stdout.strip() != 'tree':
+        raise Refused(f'--python-path {args.python_path} does not exist at the merge-base ({old_commit[:12]}), so the '
+                      'old side has no code to import there; sweep with a path both commits have')
     return Plan(root=root, contract=contract, contract_data=data, samples=samples, probes=probes,
-                python_path=python_path, work=work, base=args.base, old_commit=mb.stdout.strip(), seed=args.seed)
+                python_path=python_path, work=work, base=args.base, old_commit=old_commit, seed=args.seed)
 
 
-def run_step(what: str, cmd: list[str] | str, *, cwd: Path, ok_codes: tuple[int, ...] = (0,),
-             stdout_to: Path | None = None) -> subprocess.CompletedProcess:
+def run_step(what: str, cmd: list[Any] | str, *, cwd: Path, stdout_to: Path | None = None) -> str:
     shell = isinstance(cmd, str)
     proc = subprocess.run(cmd if shell else [str(c) for c in cmd], cwd=cwd, shell=shell, capture_output=True,
                           text=True, env=tool_env())
-    if proc.returncode not in ok_codes:
+    if proc.returncode != 0:
         detail = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
         raise Failed(f'{what} exited {proc.returncode}:\n{detail[-4000:]}')
     if stdout_to is not None:
         stdout_to.write_text(proc.stdout, encoding='utf-8')
-    return proc
+    return proc.stdout
 
 
 def fill(template: str, folder: Path, out: Path, name: str) -> str:
@@ -165,59 +239,81 @@ def fill(template: str, folder: Path, out: Path, name: str) -> str:
 
 # The two capture commands. Both are templates with verify.py's placeholders ({contract} {inputs} {out}; the new
 # side also {folder}), so --old-cmd and --new-cmd options for other languages can replace these two functions.
+# Each carries its own run settings, so a replay from any shell runs the same way.
 def old_cmd_template(plan: Plan, old_root: Path) -> str:
-    old_pp = old_root / plan.python_path.relative_to(plan.root)
-    return (f'{shlex.quote(sys.executable)} {shlex.quote(str(CAPTURE_PY))} {{contract}} {{inputs}} '
-            f'--path {shlex.quote(str(old_pp))} -o {{out}}')
+    # No `env -u CHECKPOINTS_PERTURB` here: verify.py plants its changes through that variable.
+    return (f'{PY_CMD} {shlex.quote(str(CAPTURE_PY))} {{contract}} {{inputs}} '
+            f'--path {shlex.quote(str(plan.old_python_path(old_root)))} -o {{out}}')
 
 
 def new_cmd_template(plan: Plan) -> str:
     iso_old = shlex.quote(str(plan.work / 'isolated' / 'old.jsonl'))
     return (f'if test {{folder}} = isolated; then set -- --isolated-from {iso_old}; else set --; fi; '
-            f'{shlex.quote(sys.executable)} {shlex.quote(str(CAPTURE_PY))} {{contract}} {{inputs}} '
+            f'env -u CHECKPOINTS_PERTURB {PY_CMD} {shlex.quote(str(CAPTURE_PY))} {{contract}} {{inputs}} '
             f'--path {shlex.quote(str(plan.python_path))} -o {{out}} "$@"')
 
 
+def check_targets(plan: Plan, checkout: Path, python_path: Path, side: str) -> None:
+    """Fail unless the contract's entry and every checkpoint target import from a file inside checkout."""
+    targets = [plan.contract_data.get('entry')] + [cp.get('target') for cp in plan.contract_data.get('checkpoints', [])
+                                                    if isinstance(cp, dict)]
+    targets = list(dict.fromkeys(t for t in targets if isinstance(t, str) and t))
+    found = json.loads(run_step(f'resolving the {side} side\'s targets',
+                                [*PY, '-c', RESOLVE, HERE, python_path, *targets], cwd=checkout))
+    for target in targets:
+        where = found.get(target)
+        if not where or not Path(where).is_absolute():
+            raise Failed(f'the {side} side cannot import {target} from {python_path}: {where or "no such module"}')
+        if rel_to(Path(where).resolve(), checkout.resolve()) is None:
+            raise Failed(f'{target} resolves outside the {side} checkout ({where}), so the {side} side would not run '
+                         f'the code in {checkout}; check --python-path and the contract\'s targets')
+
+
 def generate(plan: Plan, old_root: Path, folder: Path, count: int, seed: int, id_prefix: str | None) -> None:
-    old_pp = old_root / plan.python_path.relative_to(plan.root)
-    cmd = [sys.executable, GENERATE, folder / 'checkpoints.json', '--samples', plan.samples, '--tier', 'valid',
-           '--path', old_pp, '-n', str(count), '--seed', str(seed), '-o', folder / 'inputs.jsonl']
+    cmd = [*PY, GENERATE, folder / 'checkpoints.json', '--samples', plan.samples, '--tier', 'valid',
+           '--path', plan.old_python_path(old_root), '-n', str(count), '--seed', str(seed), '-o', folder / 'inputs.jsonl']
     if id_prefix:
         cmd += ['--id-prefix', id_prefix]
     run_step(f'generate.py for {folder.name}/', cmd, cwd=old_root)
 
 
 def stamp_and_capture_old(plan: Plan, old_root: Path, folder: Path, template: str) -> None:
-    old_pp = old_root / plan.python_path.relative_to(plan.root)
     contract, inputs = folder / 'checkpoints.json', folder / 'inputs.jsonl'
     # Bootstrap: main's capture_py.py refuses to capture without a passing stamp, and verify.py --cmd runs it, so
     # stamp once with --path first. Once capture_py.py no longer needs a stamp under --cmd (PR #52), this step is
     # unnecessary but harmless: the --cmd stamp below replaces it.
     run_step(f'verify.py --path (bootstrap) for {folder.name}/',
-             [sys.executable, VERIFY, contract, inputs, '--path', old_pp], cwd=old_root)
-    run_step(f'verify.py --cmd for {folder.name}/', [sys.executable, VERIFY, contract, inputs, '--cmd', template],
-             cwd=old_root)
+             [*PY, VERIFY, contract, inputs, '--path', plan.old_python_path(old_root)], cwd=old_root)
+    run_step(f'verify.py --cmd for {folder.name}/', [*PY, VERIFY, contract, inputs, '--cmd', template], cwd=old_root)
     # Capture with the exact stamped command from cmd_cwd, as audit.py replays it.
     run_step(f'old-side capture for {folder.name}/', fill(template, folder, folder / 'old.jsonl', folder.name),
              cwd=old_root)
 
 
 def join_and_fingerprint(folder: Path, split_stages: bool) -> dict[str, Any]:
-    cmd = [sys.executable, JOIN, folder / 'old.jsonl', folder / 'new.jsonl', '--contract', folder / 'checkpoints.json',
+    cmd = [*PY, JOIN, folder / 'old.jsonl', folder / 'new.jsonl', '--contract', folder / 'checkpoints.json',
            '--inputs', folder / 'inputs.jsonl', '-o', folder / 'sweep.jsonl']
     if split_stages:
         cmd.append('--split-stages')
     run_step(f'join.py for {folder.name}/', cmd, cwd=folder)
     run_step(f'fingerprint.py for {folder.name}/',
-             [sys.executable, FINGERPRINT, '--json', '--provenance', folder / 'sweep.jsonl.meta.json',
-              folder / 'sweep.jsonl'], cwd=folder, stdout_to=folder / 'fingerprint.json')
+             [*PY, FINGERPRINT, '--json', '--provenance', folder / 'sweep.jsonl.meta.json', folder / 'sweep.jsonl'],
+             cwd=folder, stdout_to=folder / 'fingerprint.json')
     return json.loads((folder / 'fingerprint.json').read_text(encoding='utf-8'))
 
 
-def slug(text: str) -> str:
-    """A file-safe name for a group key: `total | - | changed | +20` becomes `total__-__changed__plus20`."""
-    text = text.replace(' | ', '__').replace('+', 'plus')
-    return re.sub(r'[^A-Za-z0-9._-]+', '-', text).strip('-.') or 'group'
+def brief_name(key: str, used: set[str]) -> str:
+    """A bounded, file-safe name for a group key: ' | ' becomes '__', '+' becomes 'plus', anything else outside
+    [A-Za-z0-9._-] a '-'. Past NAME_MAX characters (or on a clash) it keeps NAME_KEEP plus 10 hex digits of the
+    key's SHA-256, so `total | - | changed | +20` is `total__-__changed__plus20`."""
+    name = re.sub(r'[^A-Za-z0-9._-]+', '-', key.replace(' | ', '__').replace('+', 'plus')).strip('-.') or 'group'
+    if len(name) > NAME_MAX or name in used:
+        name = name[:NAME_KEEP].rstrip('-.') + '-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:10]
+    base, n = name, 2
+    while name in used:
+        name, n = f'{base}-{n}', n + 1
+    used.add(name)
+    return name
 
 
 def short_json(value: Any) -> str:
@@ -225,19 +321,18 @@ def short_json(value: Any) -> str:
     return text if len(text) <= MAX_VALUE_CHARS else text[:MAX_VALUE_CHARS] + f'... ({len(text)} chars)'
 
 
-def describe(group: dict[str, Any], folder: Path, targets: dict[str, str]) -> dict[str, Any]:
+def key_parts(key: str) -> tuple[str, str, str, str]:
+    parts = [p.strip() for p in key.split(' | ')]
+    stage, field, kind, detail = (parts + ['', '', '', ''])[:4]
+    return stage, field, kind, detail
+
+
+def describe(group: dict[str, Any], joined: dict[str, Any], targets: dict[str, str]) -> dict[str, Any]:
     """The facts a per-bug brief holds, taken from this run's files."""
-    parts = [p.strip() for p in group['key'].split(' | ')]
-    stage_base, field, kind, detail = (parts + ['', '', '', ''])[:4]
+    stage_base, field, kind, detail = key_parts(group['key'])
     shortest = group.get('shortest_id')
     stage_name = (group.get('first_stage') or {}).get(shortest) or stage_base
-    example: dict[str, Any] = {}
-    for line in (folder / 'sweep.jsonl').read_text(encoding='utf-8').split('\n'):
-        if line.strip():
-            rec = json.loads(line)
-            if rec.get('id') == shortest:
-                example = next((s for s in rec.get('stages', []) if s.get('name') == stage_name), {})
-                break
+    example = next((s for s in (joined.get(shortest) or {}).get('stages', []) if s.get('name') == stage_name), {})
     return {'stage': stage_base, 'stage_name': stage_name, 'field': field, 'kind': kind, 'detail': detail,
             'target': targets.get(stage_base) or targets.get(stage_name.split('#')[0]), 'shortest': shortest,
             'old': example.get('expected'), 'new': example.get('actual'), 'error': example.get('error'),
@@ -279,31 +374,67 @@ def brief_text(key: str, facts: dict[str, Any]) -> str:
     return '\n'.join(lines)
 
 
-def write_groups(plan: Plan, folder: Path, fp: dict[str, Any], briefs: Path | None) -> int:
-    """Write the groups.json skeleton (and, for run/, one brief per group). Returns the number of groups."""
+def warning_keys(w: dict[str, Any]) -> list[str]:
+    if isinstance(w.get('keys'), list):
+        return sorted(str(k) for k in w['keys'])
+    return [w['key']] if isinstance(w.get('key'), str) else []
+
+
+def write_groups(plan: Plan, folder: Path, fp: dict[str, Any], briefs: Path | None) -> list[dict[str, Any]]:
+    """Write the groups.json skeleton (and, for run/, one brief per key). Returns [{key, name, count}]."""
     targets = {cp.get('name'): cp.get('target') for cp in plan.contract_data.get('checkpoints', [])
                if isinstance(cp, dict)}
+    joined: dict[str, Any] = {}
+    for line in (folder / 'sweep.jsonl').read_text(encoding='utf-8').split('\n'):
+        if line.strip():
+            rec = json.loads(line)
+            joined[rec.get('id')] = rec
     used: set[str] = set()
-    entries = []
+    entries, written = [], []
     for group in fp.get('groups', []):
-        name = slug(group['key'])
-        n = 2
-        while name in used:
-            name, n = f'{slug(group["key"])}-{n}', n + 1
-        used.add(name)
-        facts = describe(group, folder, targets)
+        name = brief_name(group['key'], used)
+        facts = describe(group, joined, targets)
         brief = one_line(facts)
         if briefs is not None:
             briefs.mkdir(exist_ok=True)
             (briefs / f'{name}.md').write_text(brief_text(group['key'], facts), encoding='utf-8')
             brief += f'; see briefs/{name}.md'
         entries.append({'name': name, 'keys': [group['key']], 'brief': brief})
-    (folder / 'groups.json').write_text(json.dumps({'groups': entries, 'warnings': []}, indent=2) + '\n',
+        written.append({'key': group['key'], 'name': name, 'count': group.get('count', 0)})
+    # Each audited warning needs a decision ("accept" or "reject") and a reason before the audit passes.
+    warnings = [{'warning_type': w['type'], 'keys': warning_keys(w), 'message': w.get('message'), 'decision': None,
+                 'reason': None}
+                for w in fp.get('warnings', []) if isinstance(w, dict) and w.get('type') in AUDITED_WARNINGS]
+    (folder / 'groups.json').write_text(json.dumps({'groups': entries, 'warnings': warnings}, indent=2) + '\n',
                                         encoding='utf-8')
-    return len(entries)
+    return written
 
 
-def sweep(plan: Plan, old_root: Path) -> dict[str, int]:
+def write_workers(path: Path, groups: list[dict[str, Any]], warnings: list[dict[str, Any]]) -> int:
+    """WORKERS.md: run/'s briefs batched by stage and field, one worker per likely bug. Returns the worker count."""
+    batches: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for g in groups:
+        batches.setdefault(key_parts(g['key'])[:2], []).append(g)
+    order = sorted(batches.items(), key=lambda kv: (-sum(g['count'] for g in kv[1]), kv[0]))
+    lines = ['# Workers', '',
+             'run/ groups batched by stage and field: keys that share both are probably one bug, so send one worker',
+             'per batch with its briefs. Split a batch when a fix leaves some of its keys behind.', '']
+    if warnings:
+        lines += ['Decide these fingerprint warnings in run/groups.json first (they can merge or split batches):', '']
+        lines += [f'- {w["warning_type"]}: {w.get("message") or ", ".join(w["keys"])}' for w in warnings]
+        lines.append('')
+    for n, ((stage, field), members) in enumerate(order, 1):
+        lines += [f'## Worker {n}: stage `{stage}`, field `{field}`', '',
+                  f'{sum(g["count"] for g in members)} inputs over {len(members)} key(s):', '']
+        lines += [f'- `briefs/{g["name"]}.md`: `{g["key"]}` ({g["count"]} inputs)' for g in members]
+        lines.append('')
+    path.write_text('\n'.join(lines), encoding='utf-8')
+    return len(order)
+
+
+def sweep(plan: Plan, old_root: Path) -> tuple[dict[str, int], int, list[str]]:
+    check_targets(plan, old_root, plan.old_python_path(old_root), 'old')
+    check_targets(plan, plan.root, plan.python_path, 'new')
     work = plan.work
     work.mkdir()
     for name in ('run', 'directed'):
@@ -331,19 +462,37 @@ def sweep(plan: Plan, old_root: Path) -> dict[str, int]:
                 shutil.copyfile(run_dir / name, iso / name)
 
     new_tpl = new_cmd_template(plan)
-    counts: dict[str, int] = {}
-    briefs = work / 'briefs'
     fps: dict[str, dict[str, Any]] = {}
     for name in plan.folders:
         folder = work / name
         run_step(f'new-side capture for {name}/', fill(new_tpl, folder, folder / 'new.jsonl', name), cwd=plan.root)
         fps[name] = join_and_fingerprint(folder, split_stages=(name == 'isolated'))
     any_groups = any(fp.get('groups') for fp in fps.values())
+    briefs = work / 'briefs'
+    counts: dict[str, int] = {}
+    workers = 0
     for name in plan.folders:
-        counts[name] = write_groups(plan, work / name, fps[name], briefs if any_groups and name == 'run' else None)
+        written = write_groups(plan, work / name, fps[name], briefs if any_groups and name == 'run' else None)
+        counts[name] = len(written)
+        if name == 'run' and written:
+            run_warnings = json.loads((work / 'run' / 'groups.json').read_text(encoding='utf-8'))['warnings']
+            workers = write_workers(work / 'WORKERS.md', written, run_warnings)
     if any_groups:
         briefs.mkdir(exist_ok=True)
-    return counts
+    notes = [f'{name}/: {w.get("message")}' for name in plan.folders for w in fps[name].get('warnings', [])
+             if isinstance(w, dict) and w.get('type') not in AUDITED_WARNINGS]
+    return counts, workers, notes
+
+
+def cleanup(plan: Plan, old_root: Path) -> str | None:
+    """Remove the old-side worktree and its registration; say what is left, or None."""
+    git('worktree', 'remove', '--force', str(old_root), cwd=plan.root)
+    shutil.rmtree(old_root, ignore_errors=True)
+    git('worktree', 'prune', cwd=plan.root)
+    listed = git('worktree', 'list', '--porcelain', cwd=plan.root).stdout
+    left = [p for p, bad in ((str(old_root), old_root.exists()),
+                             (f'worktree entry {old_root}', f'worktree {old_root}' in listed)) if bad]
+    return ', '.join(left) if left else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -363,30 +512,33 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     # The old side: a clean detached worktree at the merge-base, next to --work (same drive) and outside it.
-    old_root = Path(tempfile.mkdtemp(prefix=f'{plan.work.name}-old-', dir=plan.work.parent))
-    added = git('worktree', 'add', '--detach', str(old_root), plan.old_commit, cwd=plan.root)
-    if added.returncode != 0:
-        shutil.rmtree(old_root, ignore_errors=True)
-        print(f'sweep.py: cannot create the old-side worktree: {added.stderr.strip()}', file=sys.stderr)
-        return 2
+    old_root = Path(tempfile.mkdtemp(prefix=f'{plan.work.name}-old-', dir=plan.work.parent)).resolve()
     try:
-        counts = sweep(plan, old_root)
-    except Failed as e:
-        git('worktree', 'remove', '--force', str(old_root), cwd=plan.root)
-        shutil.rmtree(old_root, ignore_errors=True)
-        print(f'sweep.py: {e}', file=sys.stderr)
-        print(f'sweep.py: stopped; {plan.work} holds what was done so far, and the old-side worktree was removed',
-              file=sys.stderr)
+        added = git('worktree', 'add', '--detach', str(old_root), plan.old_commit, cwd=plan.root)
+        if added.returncode != 0:
+            raise Failed(f'cannot create the old-side worktree: {added.stderr.strip()}')
+        counts, workers, notes = sweep(plan, old_root)
+    except Exception as e:  # every failure removes the old-side worktree before exiting 2
+        left = cleanup(plan, old_root)
+        print(f'sweep.py: {e}' if isinstance(e, Failed) else f'sweep.py: {type(e).__name__}: {e}', file=sys.stderr)
+        state = f'{plan.work} holds what was done so far' if plan.work.exists() else f'{plan.work} was not created'
+        print(f'sweep.py: stopped; {state}; ' + (f'could not remove {left}; remove it with git worktree remove '
+                                                 f'--force and git worktree prune' if left else
+                                                 'the old-side worktree was removed'), file=sys.stderr)
         return 2
 
     for name in plan.folders:
         print(f'{name}/: {counts[name]} group(s)')
     if not plan.isolated:
         print('isolated/: left out, the contract sets "isolation": "none"')
+    for note in notes:
+        print(f'note: {note}')
     total = sum(counts.values())
     if total:
-        print(f'{total} group(s) to explain or fix: one brief per run/ group in {plan.work / "briefs"}; mark each '
-              'intended group in groups.json with "intended": true and a "reason", or fix the regression')
+        print(f'{total} group(s) to explain or fix: one brief per run/ group in {plan.work / "briefs"}, batched into '
+              f'{workers} worker(s) in {plan.work / "WORKERS.md"}. In each groups.json, mark every group intended '
+              '("intended": true and a "reason") or fix the code and sweep again, and decide every warning '
+              '("decision" and "reason"; see the checkpoints skill)')
     else:
         print('no groups: the old and new sides agree on every input')
     print(f'old side: {old_root} (detached at {plan.old_commit[:12]}); keep it until the sweep is recorded, '
