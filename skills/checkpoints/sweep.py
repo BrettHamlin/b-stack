@@ -5,14 +5,10 @@ The old side is a clean detached worktree at the merge-base of HEAD and origin/<
 checkout. For run/, directed/ and (unless the contract sets "isolation": "none") isolated/ it generates inputs,
 stamps and captures the old side with verify.py --cmd, captures the new side, joins, fingerprints, and writes a
 groups.json skeleton: one entry per key with no "intended" key, and every audited fingerprint warning with an empty
-decision, so a person or agent decides both. It also writes one brief per run/ group and WORKERS.md, which batches
-the briefs by stage and field.
+decision, so a person or agent decides both. When run/ has groups it writes one brief per group in briefs/; when any
+folder has groups it writes WORKERS.md, which batches them by stage and field.
 
     python3 sweep.py --contract checkpoints.json --base main --work ../sweep-work --python-path src [--seed N]
-
-Exit 0: no groups anywhere. Exit 1: groups to explain or fix (see <work>/briefs/). Exit 2: refused before creating
-anything (dirty tree, base not fetched, no sweep_samples, --work exists, ...) or a step failed, after removing the
-old-side worktree. Exit 130: interrupted, after the same cleanup. The last line of standard output is the `gate record sweep` command that records the sweep.
 """
 from __future__ import annotations
 
@@ -30,6 +26,17 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+EPILOG = """exit codes:
+  0    no groups anywhere: the old and new sides agree on every input; record it.
+  1    the sweep worked and found changes; decide every group and warning, then record.
+  2    refused before creating anything (dirty tree, base not fetched, no sweep_samples, --work exists, ...), or a
+       step failed, after removing the old-side worktree.
+  130  interrupted, after the same cleanup.
+
+The last line of output on exit 0 or 1 is a `gate record sweep` command for full-send's merge gate from tstack
+(skills/full-send/scripts/gate). Check the hand-back by itself with: python3 <checkpoints>/audit.py --handback <work>
+"""
 
 HERE = Path(__file__).resolve().parent
 CAPTURE_PY = HERE / 'capture_py.py'
@@ -192,6 +199,10 @@ def preflight(args: argparse.Namespace) -> Plan:
         raise Refused(f'--work {work} is inside the checkout; put it outside. The old-side worktree goes next to it, '
                       'and the old side\'s capture refuses code from inside the checkout (--forbid-root), so neither '
                       'can live there')
+    prefix = Path(sys.prefix).resolve()
+    if rel_to(prefix, root) is not None:
+        raise Refused(f'the Python running sweep.py ({prefix}) is a virtualenv inside the checkout; the old side must '
+                      'not load it. Create the venv outside the checkout and rerun with its python.')
     if git('status', '--porcelain', cwd=root).stdout.strip():
         raise Refused('the working tree has uncommitted changes; commit first, so the sweep covers the head')
     if git('symbolic-ref', '-q', 'HEAD', cwd=root).returncode != 0:
@@ -213,7 +224,7 @@ def preflight(args: argparse.Namespace) -> Plan:
     if not isinstance(data, dict):
         raise Refused(f'the contract {args.contract} is not a JSON object')
     if not tracked_at_head(root, contract):
-        raise Refused(f'the contract {args.contract} is not tracked at HEAD; commit it')
+        raise Refused(f'the contract {args.contract} is not tracked at HEAD; commit it (git add -f if git ignores it)')
     samples_raw = data.get('sweep_samples')
     if not isinstance(samples_raw, str) or not samples_raw.strip():
         raise Refused(f'the contract {args.contract} names no "sweep_samples" (a tracked JSONL file of sample '
@@ -222,7 +233,7 @@ def preflight(args: argparse.Namespace) -> Plan:
     if not samples.is_file():
         raise Refused(f'the contract\'s sweep_samples file {samples_raw} does not exist')
     if not tracked_at_head(root, samples):
-        raise Refused(f'the contract\'s sweep_samples file {samples_raw} is not tracked at HEAD; commit it')
+        raise Refused(f'the contract\'s sweep_samples file {samples_raw} is not tracked at HEAD; commit it (git add -f if git ignores it)')
     probes: Path | None = None
     if 'sweep_probes' in data:
         probes_raw = data['sweep_probes']
@@ -232,7 +243,7 @@ def preflight(args: argparse.Namespace) -> Plan:
         if not probes.is_file():
             raise Refused(f'the contract\'s sweep_probes file {probes_raw} does not exist')
         if not tracked_at_head(root, probes):
-            raise Refused(f'the contract\'s sweep_probes file {probes_raw} is not tracked at HEAD; commit it')
+            raise Refused(f'the contract\'s sweep_probes file {probes_raw} is not tracked at HEAD; commit it (git add -f if git ignores it)')
     python_path = in_repo(root, args.python_path)
     pp_rel = rel_to(python_path, root)
     if pp_rel is None:
@@ -468,7 +479,8 @@ def write_workers(path: Path, groups: list[dict[str, Any]], warnings: list[dict[
     order = sorted(batches.items(), key=lambda kv: (-sum(g['count'] for g in kv[1]), kv[0]))
     lines = ['# Workers', '',
              'run/ groups batched by stage and field: keys that share both are probably one bug, so send one worker',
-             'per batch with its briefs. Split a batch when a fix leaves some of its keys behind.', '']
+             '(one subagent or person) per batch with its briefs. Split a batch when a fix leaves some of its keys',
+             'behind.', '']
     if warnings:
         lines += ['Decide these fingerprint warnings in run/groups.json first (they can merge or split batches):', '']
         lines += [f'- {w["warning_type"]}: {w.get("message") or ", ".join(w["keys"])}' for w in warnings]
@@ -527,13 +539,12 @@ def sweep(plan: Plan, old_root: Path) -> tuple[dict[str, int], int, list[str]]:
     workers = 0
     run_written: list[dict[str, Any]] = []
     for name in plan.folders:
-        written = write_groups(plan, work / name, fps[name], briefs if any_groups and name == 'run' else None)
+        written = write_groups(plan, work / name, fps[name], briefs if name == 'run' else None)
         counts[name] = len(written)
         if name == 'run':
             run_written = written
     if any_groups:
         # Whenever anything changed, so the path printed at the end always exists.
-        briefs.mkdir(exist_ok=True)
         run_warnings = json.loads((work / 'run' / 'groups.json').read_text(encoding='utf-8'))['warnings']
         workers = write_workers(work / 'WORKERS.md', run_written, run_warnings,
                                 {name: counts[name] for name in plan.folders if name != 'run'})
@@ -554,7 +565,8 @@ def cleanup(plan: Plan, old_root: Path) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], epilog=EPILOG,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--contract', required=True, help='Tracked checkpoints.json, relative to the repo root')
     parser.add_argument('--base', required=True, help='The branch the PR merges into (old side: its merge-base)')
     parser.add_argument('--work', required=True, help='Work folder to create; must not exist yet')
@@ -584,10 +596,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f'sweep.py: {e}' if isinstance(e, Failed) else f'sweep.py: {type(e).__name__}: {e}',
                   file=sys.stderr)
-        state = f'{plan.work} holds what was done so far' if plan.work.exists() else f'{plan.work} was not created'
-        print(f'sweep.py: stopped; {state}; ' + (f'could not remove {left}; remove it with git worktree remove '
-                                                 f'--force and git worktree prune' if left else
-                                                 'the old-side worktree was removed'), file=sys.stderr)
+        state = (f'{plan.work} holds partial output' if plan.work.exists() else f'{plan.work} was not created')
+        removed = (f'the old-side worktree could not be removed ({left}); remove it with: git worktree remove --force '
+                   f'{shlex.quote(str(old_root))} && git worktree prune' if left else
+                   'the old-side worktree was removed')
+        again = ('rerun with a new --work folder (or delete this one first)' if plan.work.exists() else
+                 'rerun with the same --work folder')
+        print(f'sweep.py: stopped; {state} and {removed}. To sweep again: commit any fix, then {again}.',
+              file=sys.stderr)
         if isinstance(e, SystemExit):
             raise
         return 130 if isinstance(e, KeyboardInterrupt) else 2
@@ -599,15 +615,26 @@ def main(argv: list[str] | None = None) -> int:
     for note in notes:
         print(f'note: {note}')
     total = sum(counts.values())
+    q_old, q_work = shlex.quote(str(old_root)), shlex.quote(str(plan.work))
     if total:
-        print(f'{total} group(s) to explain or fix: one brief per run/ group in {plan.work / "briefs"}, batched into '
-              f'{workers} worker(s) in {plan.work / "WORKERS.md"}. In each groups.json, mark every group intended '
-              '("intended": true and a "reason") or fix the code and sweep again, and decide every warning '
-              '("decision" and "reason"; see the checkpoints skill)')
+        print('exit 1: the sweep worked and found changes; decide every group and warning, then record.')
+        if counts.get('run'):
+            print(f'- one brief per run/ group in {plan.work / "briefs"}')
+        print(f'- {plan.work / "WORKERS.md"} batches the groups for {workers} worker(s) (a worker is one subagent or '
+              'person fixing one batch) and names the folders that have groups')
+        print('- decide: in each folder\'s groups.json, mark every group "intended": true with a "reason", and give '
+              'every warning a "decision" ("accept" or "reject") and a "reason"; the fingerprint skill\'s '
+              '"groups.json format (AI-reads-the-groups output)" section says what an accept needs')
+        print(f'- to sweep again after fixing code: commit the fix, remove the old worktree (git worktree remove '
+              f'{q_old}), and sweep into a new --work folder')
     else:
-        print('no groups: the old and new sides agree on every input')
+        print('exit 0: no groups; the old and new sides agree on every input. Record it.')
+    print(f'check the hand-back by itself: python3 {HERE / "audit.py"} --handback {q_work}')
+    print("the last line records the sweep with full-send's merge gate from tstack (skills/full-send/scripts/gate); "
+          'run it from this checkout; if the gate refuses, fix what it names and sweep again (commit, remove the old '
+          'worktree, new --work folder)')
     print(f'old side: {old_root} (detached at {plan.old_commit[:12]}); keep it until the sweep is recorded, '
-          f'then: git worktree remove {shlex.quote(str(old_root))}')
+          f'then: git worktree remove {q_old}')
     print(f'gate record sweep --dir {shlex.quote(str(plan.work))} --new-cmd {shlex.quote(new_cmd_template(plan))} '
           f'--base {shlex.quote(plan.base)}')
     return 1 if total else 0

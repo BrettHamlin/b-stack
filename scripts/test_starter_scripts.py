@@ -11551,7 +11551,8 @@ class SweepTests(unittest.TestCase):
             f.write('samples.jsonl\n')
         self.git(repo, 'commit', '-qam', 'samples ignored')
         self.assertTrue((repo / 'samples.jsonl').is_file())
-        self.assert_refused(repo, self.root / 'work', 'sweep_samples file samples.jsonl is not tracked at HEAD')
+        self.assert_refused(repo, self.root / 'work', 'sweep_samples file samples.jsonl is not tracked at HEAD; '
+                            'commit it (git add -f if git ignores it)')
 
     def test_refuses_sweep_probes_that_are_not_tracked(self) -> None:
         repo = self.make_repo(contract_extra={'sweep_probes': 'probes.jsonl'})
@@ -11586,6 +11587,9 @@ class SweepTests(unittest.TestCase):
         proc = self.sweep(repo, work)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('verify.py', proc.stderr)
+        self.assertIn(f'sweep.py: stopped; {work} holds partial output and the old-side worktree was removed. To sweep '
+                      'again: commit any fix, then rerun with a new --work folder (or delete this one first).',
+                      proc.stderr)
         self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo', 'work'])
 
@@ -11727,10 +11731,11 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual(self.groups(work, 'run'), [])
         self.assertTrue(self.groups(work, 'directed'))
-        self.assertEqual(list((work / 'briefs').glob('*.md')), [])
+        self.assertFalse((work / 'briefs').exists())
         workers = (work / 'WORKERS.md').read_text(encoding='utf-8')
         self.assertIn('directed/', workers)
         self.assertIn(str(work / 'WORKERS.md'), proc.stdout)
+        self.assertNotIn('brief', proc.stdout)
 
 
     # Review round 3: the process that writes old.jsonl refuses to touch the head checkout (--forbid-root).
@@ -11977,6 +11982,50 @@ class SweepTests(unittest.TestCase):
         shutil.copyfile(head / 'impl/calc_impl.py', site / 'calc_impl.py')
         self.assert_leak_refused(*self.guarded_capture('venv', 'from calc_impl import total  # noqa: F401', head,
                                                        python=py), site)
+
+
+    # Fresh-reader review: dead ends, rerun steps and plain messages.
+
+    def test_refuses_a_python_running_from_a_venv_inside_the_checkout(self) -> None:
+        repo = self.make_repo(gitignore=False, files={'.gitignore': '__pycache__/\n.venv/\n'})
+        venv = repo / '.venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True)
+        prefix = subprocess.run([str(venv / 'bin/python'), '-c', 'import sys; print(sys.prefix)'], check=True,
+                                capture_output=True, text=True).stdout.strip()
+        work = self.root / 'work'
+        proc = subprocess.run([str(venv / 'bin/python'), str(SWEEP), '--contract', 'checkpoints.json', '--base', 'main',
+                               '--work', str(work), '--python-path', 'src'], cwd=repo, env=self.env,
+                              capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, (
+            f'sweep.py: refused: the Python running sweep.py ({os.path.realpath(prefix)}) is a virtualenv inside the '
+            'checkout; the old side must not load it. Create the venv outside the checkout and rerun with its '
+            'python.\n'))
+        self.assertFalse(work.exists())
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
+        self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
+
+    def test_help_says_what_exit_1_means(self) -> None:
+        proc = subprocess.run([sys.executable, str(SWEEP), '--help'], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('the sweep worked and found changes; decide every group and warning, then record',
+                      ' '.join(proc.stdout.split()))
+
+    def test_final_lines_name_the_gate_the_audit_and_how_to_sweep_again(self) -> None:
+        repo = self.make_repo('flat', regress=True)
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
+        out = proc.stdout
+        self.assertIn('exit 1: the sweep worked and found changes; decide every group and warning, then record', out)
+        self.assertIn(f'one brief per run/ group in {work / "briefs"}', out)
+        self.assertIn(f'to sweep again after fixing code: commit the fix, remove the old worktree (git worktree remove '
+                      f'{shlex.quote(str(old_root))}), and sweep into a new --work folder', out)
+        self.assertIn(f'check the hand-back by itself: python3 {CHECKPOINTS / "audit.py"} --handback {work}', out)
+        self.assertIn("the last line records the sweep with full-send's merge gate from tstack "
+                      '(skills/full-send/scripts/gate)', out)
+        self.assertIn('if the gate refuses, fix what it names and sweep again', out)
 
 
 if __name__ == '__main__':
