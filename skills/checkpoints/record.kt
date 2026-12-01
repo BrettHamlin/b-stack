@@ -1107,6 +1107,36 @@ class CheckpointRecorder {
         )
     }
 
+    @JvmOverloads
+    fun <T> stageAny(
+        name: String,
+        isolated: Boolean? = null,
+        isolatedReason: String? = null,
+        view: ((T) -> Any?)? = null,
+        block: () -> T,
+    ): T {
+        return try {
+            val value = block()
+            recordCheckpointInternal(
+                name = name,
+                value = value,
+                error = null,
+                isolated = isolated,
+                isolatedReason = isolatedReason,
+                view = view,
+                acceptLive = { next ->
+                    if (value != null && next.javaClass == value.javaClass) value.javaClass.cast(next) else null
+                },
+            )
+        } catch (err: Throwable) {
+            recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
+            throw err
+        }
+    }
+
+    @JvmName("stage")
+    fun <T> stageForJava(name: String, block: () -> T): T = stageAny(name, block = block)
+
     inline fun <reified T> stage(
         name: String,
         isolated: Boolean? = null,
@@ -1131,6 +1161,33 @@ class CheckpointRecorder {
         }
     }
 
+    @JvmOverloads
+    fun <T> checkpointAny(
+        name: String,
+        value: T,
+        error: String? = null,
+        isolated: Boolean? = null,
+        isolatedReason: String? = null,
+        view: ((T) -> Any?)? = null,
+    ): T = recordCheckpointInternal(
+        name = name,
+        value = value,
+        error = error,
+        isolated = isolated,
+        isolatedReason = isolatedReason,
+        view = view,
+        acceptLive = { next ->
+            if (value != null && next.javaClass == value.javaClass) value.javaClass.cast(next) else null
+        },
+    )
+
+    @JvmName("checkpoint")
+    fun <T> checkpointForJava(name: String, value: T): T = checkpointAny(name, value)
+
+    @JvmName("checkpoint")
+    fun <T> checkpointForJava(name: String, value: T, error: String?): T = checkpointAny(name, value, error = error)
+
+    @JvmName("checkpointNull")
     fun checkpoint(
         name: String,
         value: Nothing?,
@@ -1229,6 +1286,7 @@ class CheckpointRecorder {
         File("$target.meta.json").writeText(text, StandardCharsets.UTF_8)
     }
 
+    @JvmOverloads
     fun end(outPath: String? = null): String {
         val id = currentId ?: error("end() called before begin(id)")
         val numbered = numberCheckpoints(currentEvents)
@@ -1280,10 +1338,26 @@ class CheckpointRecorder {
         return line
     }
 
+    @JvmOverloads
     fun finish(outPath: String? = null) {
         val target = outPath ?: outputPath
         if (target != null) {
             writeMeta(target)
         }
+    }
+}
+
+fun CheckpointRecorder.stage(
+    name: String,
+    isolated: Boolean? = null,
+    isolatedReason: String? = null,
+    view: ((Nothing) -> Any?)? = null,
+    block: () -> Nothing,
+): Nothing {
+    try {
+        block()
+    } catch (err: Throwable) {
+        recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
+        throw err
     }
 }

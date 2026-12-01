@@ -8326,6 +8326,105 @@ class CheckpointsTests(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_record_kt_jvm_java_generic_and_throwing_stage_compat(self) -> None:
+        # (a) Java caller using checkpoint() and stage(), clean and with CHECKPOINTS_PERTURB
+        # (b) Kotlin erased-generic wrapper using checkpointAny() and stageAny()
+        # (c) Untyped Kotlin stage("failure") { error("thrown") } (Nothing lambda)
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+            java_bin = str(kotlin_tools.java_bin())
+            javac_bin = str(kotlin_tools.jdk_home() / 'bin' / 'javac')
+            kotlinc_bin = str(kotlin_tools.kotlinc_bin())
+            kt_env = kotlin_tools.kotlin_env()
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+
+        inp = self.write_jsonl('jvm_compat_in.jsonl', [{'id': 'j-1', 'x': 10}])
+        contract = self.root / 'jvm_compat.json'
+        contract.write_text(json.dumps({
+            'entry': 'JvmCompat.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 's1', 'why': 'stage 1'},
+                {'name': 's2', 'target': 's2', 'why': 'stage 2'},
+            ],
+        }), encoding='utf-8')
+
+        # Build record.kt runtime jar once
+        rec_jar = self._kotlin_test_cache_dir() / f'record-only-{os.getpid()}.jar'
+        subprocess.run([kotlinc_bin, str(CHECKPOINTS / 'record.kt'), '-include-runtime', '-d', str(rec_jar)],
+                       env=kt_env, check=True, capture_output=True, text=True)
+
+        # (a) Java harness calling rec.checkpoint("s1", ...) and rec.stage("s2", () -> ...)
+        java_dir = self.root / 'java_harness'
+        java_dir.mkdir()
+        java_src = java_dir / 'JavaHarness.java'
+        java_src.write_text(textwrap.dedent('''\
+            public class JavaHarness {
+                public static void main(String[] args) {
+                    CheckpointRecorder rec = CheckpointRecorder.Companion.getShared();
+                    rec.setContract(args[0]);
+                    rec.setInputs(args[1]);
+                    rec.setOutput(args[2]);
+                    rec.begin("j-1");
+                    Integer a = rec.checkpoint("s1", 10);
+                    Integer b = rec.stage("s2", () -> a * 2);
+                    rec.confirmEntry(b == 20);
+                    rec.end();
+                    rec.finish();
+                }
+            }
+        '''), encoding='utf-8')
+        jc = subprocess.run([javac_bin, '-cp', str(rec_jar), str(java_src)], capture_output=True, text=True)
+        self.assertEqual(jc.returncode, 0, f'javac failed:\n{jc.stdout}\n{jc.stderr}')
+        java_clean = java_dir / 'clean.jsonl'
+        java_pert = java_dir / 'pert.jsonl'
+        cp_sep = os.pathsep
+        jr1 = subprocess.run([java_bin, '-cp', f'{java_dir}{cp_sep}{rec_jar}', 'JavaHarness', str(contract), str(inp), str(java_clean)],
+                             capture_output=True, text=True)
+        self.assertEqual(jr1.returncode, 0, jr1.stdout + jr1.stderr)
+        jr2 = subprocess.run([java_bin, '-cp', f'{java_dir}{cp_sep}{rec_jar}', 'JavaHarness', str(contract), str(inp), str(java_pert)],
+                             env=dict(os.environ, CHECKPOINTS_PERTURB='s1'), capture_output=True, text=True)
+        self.assertEqual(jr2.returncode, 0, jr2.stdout + jr2.stderr)
+        clean_cps = {c['name']: c['value'] for c in json.loads(java_clean.read_text(encoding='utf-8').strip())['checkpoints']}
+        pert_cps = {c['name']: c['value'] for c in json.loads(java_pert.read_text(encoding='utf-8').strip())['checkpoints']}
+        self.assertEqual(clean_cps, {'s1': 10, 's2': 20})
+        self.assertEqual(pert_cps, {'s1': 11, 's2': 22})
+
+        # (b) & (c) Kotlin erased-generic wrapper + untyped stage("failure") { error("thrown") }
+        java_bin2, kt_jar = self._compile_kotlin_harness('kotlin_generic_and_nothing', '''
+            fun <T> wrapCheckpoint(rec: CheckpointRecorder, x: T): T = rec.checkpointAny("s1", x)
+            fun <T> wrapStage(rec: CheckpointRecorder, fn: () -> T): T = rec.stageAny("s2", block = fn)
+            fun main(args: Array<String>) {
+                val rec = CheckpointRecorder.shared
+                rec.setContract(args[0])
+                rec.setInputs(args[1])
+                rec.setOutput(args[2])
+                rec.begin("g-1")
+                val a = wrapCheckpoint(rec, 10)
+                val b = wrapStage(rec) { a * 2 }
+                rec.confirmEntry(b == 20)
+                rec.end()
+                rec.begin("g-2")
+                try {
+                    rec.stage("failure") { error("thrown") }
+                } catch (_: IllegalStateException) {
+                    // expected
+                }
+                rec.confirmEntry(true)
+                rec.end()
+                rec.finish()
+            }
+        ''')
+        kt_out = self.root / 'kt_gn.jsonl'
+        kr = subprocess.run([java_bin2, '-jar', str(kt_jar), str(contract), str(inp), str(kt_out)],
+                            capture_output=True, text=True)
+        self.assertEqual(kr.returncode, 0, kr.stdout + kr.stderr)
+        kt_recs = [json.loads(l) for l in kt_out.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual({c['name']: c['value'] for c in kt_recs[0]['checkpoints']}, {'s1': 10, 's2': 20})
+        self.assertEqual(kt_recs[1]['checkpoints'][0]['name'], 'failure')
+        self.assertEqual(kt_recs[1]['checkpoints'][0]['error'], 'IllegalStateException: thrown')
+
 
 if __name__ == '__main__':
     unittest.main()

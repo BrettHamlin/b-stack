@@ -71,7 +71,7 @@ Values are converted deterministically to JSON-compatible data before `ignore` i
 |---|---|
 | `null` / `nil` / `undefined` | `null` |
 | boolean | `true` / `false` |
-| integer | JSON integer (for IEEE-754 doubles holding integers above `2^53` and below `1e21`, emit the exact integer digits the double holds when the runtime supports it; past `2^53`, TypeScript writes integral values as integer digits, so if the old side holds floats there, compare through a `view` such as converting to string on both sides) |
+| integer | JSON integer (for IEEE-754 doubles holding integers above `2^53` and below `1e21`, emit the exact integer digits the double holds when the runtime supports it; past `2^53`, TypeScript writes integral values as integer digits, so if the old side holds floats there, compare through a `view` that formats numbers identically on both sides, such as an integer string via `int(x)` / `BigInt(x)` for integral values, and for sets also a shared ordering) |
 | finite float | JSON number using Python's `repr(float)` spelling: shortest round-trip decimal, scientific notation when base-10 exponent `< -4` or `>= 16` with lowercase `e`, explicit `+`/`-`, and at least two exponent digits (e.g. `3.0`, `1e-05`, `0.0001`, `1e+16`, `5e-324`, `-0.0`); whole floats (`3.0`) and ints (`3`) compare equal across sides |
 | non-finite float (`NaN`, `+Inf`, `-Inf`) | `"nan"`, `"inf"`, `"-inf"` |
 | string | JSON string (UTF-8, unescaped non-ASCII; standard escapes for `"`, `\`, and control chars `< U+0020`) |
