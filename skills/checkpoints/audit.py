@@ -565,7 +565,7 @@ def _unisolated_later_stages(new_path: Path, tool: Any) -> set[str]:
     out: set[str] = set()
     if not new_path.is_file():
         return out
-    for line in new_path.read_text(encoding='utf-8').splitlines():
+    for line in new_path.read_text(encoding='utf-8').split('\n'):
         if not line.strip():
             continue
         cps = json.loads(line).get('checkpoints') or []
@@ -582,11 +582,11 @@ def _same_input_stages(run_dir: Path) -> set[str]:
     if not (old_p.is_file() and new_p.is_file()):
         return out
     new_by_id = {}
-    for line in new_p.read_text(encoding='utf-8').splitlines():
+    for line in new_p.read_text(encoding='utf-8').split('\n'):
         if line.strip():
             rec = json.loads(line)
             new_by_id[rec.get('id')] = rec.get('checkpoints') or []
-    for line in old_p.read_text(encoding='utf-8').splitlines():
+    for line in old_p.read_text(encoding='utf-8').split('\n'):
         if not line.strip():
             continue
         rec = json.loads(line)
