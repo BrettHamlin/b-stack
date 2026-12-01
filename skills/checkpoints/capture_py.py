@@ -628,12 +628,12 @@ def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> 
             if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
                 raise CheckpointsError(
                     f'{path}: input {rec.get("id")!r} event {cp.get("name")!r} has no valid "depth" (a whole number 0 '
-                    'or more), so this old capture cannot show whether its stages call each other: an isolated sweep '
-                    'needs an old side captured by this capture_py.py (Python). For a Python old side, capture it '
-                    'with this capture_py.py; for an old side from another recorder, leave out isolated/ and cover '
-                    'every stage in directed/ (no "isolation" field is needed: the audit sees the missing depth). '
-                    'That holds for record.ts, record.swift and record.kt; a custom recorder must write depth (0 on '
-                    'a flat contract) instead'
+                    'or more), so this old capture cannot show whether its stages call each other, and '
+                    'capture_py.py --isolated-from needs one that does. For a Python old side, capture it again with '
+                    'this capture_py.py. A custom recorder must write depth (0 on a flat contract); it can then run '
+                    'isolated/ through its own harness. For an old side from record.ts, record.swift or record.kt, '
+                    'leave out isolated/ and cover every stage in directed/; no "isolation" field is needed for those '
+                    'three, since the audit sees their missing depth'
                 )
             if depth > 0 and nested is None:
                 nested = (rec.get('id'), str(cp.get('name')), depth)
