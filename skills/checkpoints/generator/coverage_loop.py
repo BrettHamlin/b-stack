@@ -112,8 +112,9 @@ def _analyze_module_ast(
                     else:
                         multiline_bodies.add(body_ln)
                 outcomes = len(multiline_bodies) + (1 if has_inline else (0 if has_wildcard else 1))
-                # An all-inline match has a single tagged outcome (->inline), so it expects one.
-                cond_outcomes[stmt.lineno] = max(1, outcomes)
+                # An all-inline match has a single tagged outcome (->inline), so it expects one; any
+                # match with a multi-line arm can also leave without it, so it expects at least two.
+                cond_outcomes[stmt.lineno] = 1 if (has_inline and not multiline_bodies) else max(2, outcomes)
                 end_ln = getattr(stmt, 'end_lineno', stmt.lineno) or stmt.lineno
                 match_cases[stmt.lineno] = (end_ln, multiline_bodies, has_inline)
                 for case in stmt.cases:

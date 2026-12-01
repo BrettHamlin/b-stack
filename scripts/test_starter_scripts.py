@@ -5842,6 +5842,22 @@ class TestCheckpointGenerator(unittest.TestCase):
                 self.assertEqual((icov['branches_hit'], icov['branches_total']), (1, 1), icov)
                 self.assertEqual(icov['uncovered'], [], icov)
 
+                # A single multi-line wildcard arm still has two outcomes (its body, or leaving the match
+                # without it): an input that raises before any arm runs is not full branch coverage.
+                (Path(td) / 'wild_match_mod.py').write_text(
+                    'def kind(v):\n'
+                    '    match v["kind"]:\n'
+                    '        case _:\n'
+                    '            return 1\n',
+                    encoding='utf-8',
+                )
+                wmod = importlib.import_module('wild_match_mod')
+                wtracer = OldTracer(wmod.kind, {'wild_match_mod'})
+                wcov = wtracer.summarize_coverage([wtracer.run_one({})])
+                self.assertEqual((wcov['branches_hit'], wcov['branches_total']), (1, 2), wcov)
+                wcov2 = wtracer.summarize_coverage([wtracer.run_one({}), wtracer.run_one({'kind': 'x'})])
+                self.assertEqual((wcov2['branches_hit'], wcov2['branches_total']), (2, 2), wcov2)
+
                 # N2: one input calling the same matcher twice with multi-line arms a and b gets both tags.
                 (Path(td) / 'multi_call_match.py').write_text(
                     'def classify(x):\n'
@@ -5884,6 +5900,7 @@ class TestCheckpointGenerator(unittest.TestCase):
                 sys.modules.pop('match_mod', None)
                 sys.modules.pop('fallthrough_match', None)
                 sys.modules.pop('inline_match_mod', None)
+                sys.modules.pop('wild_match_mod', None)
                 sys.modules.pop('multi_call_match', None)
                 sys.modules.pop('nested_match', None)
 
