@@ -4768,6 +4768,75 @@ class CheckpointsTests(unittest.TestCase):
             self.assertEqual((proc.returncode, cps), (2, None), tag)
             self.assertIn("stage 'inner' was called inside 'outer'", proc.stderr, tag)
 
+    def test_isolated_abort_stops_later_stages_and_says_where_the_nesting_comes_from(self) -> None:
+        old = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
+               'def total(z):\n    return z\ndef run(x):\n    return total(outer(inner(parse(x))))\n')
+        marker = self.root / 'total_ran.txt'
+        # The new entry swallows even BaseException, then calls total: total's body must not run after the abort.
+        new = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', (
+            f'def total(z):\n    open({str(marker)!r}, "w").write("ran")\n    return z\n'
+            'def run(x):\n    try:\n        outer(parse(x))\n    except BaseException:\n        pass\n    return total(x)'))
+        names = [*self.DEPTH_NAMES, ('total', 'total')]
+        proc, cps = self._depth_capture('abortlater', names, new, 2, old_src=old)
+        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertFalse(marker.exists())
+        # outer was fed before inner was called inside it, so the nesting may come from feeding: the message says
+        # how to tell from run/new.jsonl, the normal capture of the new code.
+        self.assertIn("stage 'inner' was called inside 'outer'", proc.stderr)
+        self.assertIn('after these stages were fed: outer', proc.stderr)
+        self.assertIn('run/new.jsonl', proc.stderr)
+        self.assertIn('the nesting came from feeding', proc.stderr)
+        # Nothing fed yet when the nested call starts: the new code nests on its own, and the message says so.
+        first = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', 'def run(x):\n    return outer(x)')
+        proc, cps = self._depth_capture('abortown', [('outer', 'outer'), ('inner', 'inner')], first, 2,
+                                        old_src='def outer(y):\n    return y + 5\ndef inner(y):\n    return y * 2\n'
+                                                'def run(x):\n    return inner(outer(x))\n')
+        self.assertEqual((proc.returncode, cps), (2, None))
+        self.assertIn('nothing had been fed yet in this input, so the new code itself nests', proc.stderr)
+        self.assertNotIn('came from feeding', proc.stderr)
+
+    NESTED_AFTER_ERROR = textwrap.dedent("""
+        def parse(x):
+            if x == 0:
+                raise ValueError("zero")
+            return x + 1
+        def inner(y):
+            return y * 2
+        def outer(y, nested=False):
+            return (inner(y) if nested else y) + 5
+        def run(x):
+            try:
+                p = parse(x)
+            except ValueError:
+                return outer(1, nested=True)
+            return outer(inner(p))
+    """)
+
+    def test_nesting_after_a_caught_error_is_still_recorded(self) -> None:
+        # parse's error stops recording for x = 0, and only then does outer call inner. No event shows that
+        # depth, so the record itself says "nested": true, and an isolated sweep refuses that old capture.
+        names = [('parse', 'parse'), ('inner', 'inner'), ('outer', 'outer')]
+        contract = self.root / 'nerr.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            {'name': n, 'target': f'pipe.{fn}', 'why': fn} for n, fn in names]}), encoding='utf-8')
+        pkg = self.write_pkg('nerr', {'pipe/__init__.py': self.NESTED_AFTER_ERROR})
+        inputs = self.write_jsonl('nerr_in.jsonl', [{'id': 'i0', 'x': 0}, {'id': 'i1', 'x': 1}])
+        cap = self.root / 'nerr.jsonl'
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified', '-o', str(cap))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        recs = [json.loads(l) for l in cap.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(recs[0], {'id': 'i0', 'nested': True, 'checkpoints': [
+            {'name': 'parse', 'value': None, 'error': 'ValueError: zero', 'depth': 0}]})
+        self.assertNotIn('nested', recs[1])
+        self.assertEqual([c['depth'] for c in recs[1]['checkpoints']], [0, 0, 0])
+        out = self.root / 'nerr_iso.jsonl'
+        iso = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '--unverified',
+                            '--isolated-from', str(cap), '-o', str(out))
+        self.assertEqual(iso.returncode, 2)
+        self.assertFalse(out.exists())
+        self.assertIn("input 'i0'", iso.stderr)
+        self.assertIn('"nested": true', iso.stderr)
+
     def test_contract_names_ending_in_a_number(self) -> None:
         src = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
         new = src.replace('x + 1', 'x + 10').replace('y * 2', 'y * 3')
@@ -4925,14 +4994,15 @@ class CheckpointsTests(unittest.TestCase):
     NEST_MK_CPS = [{'name': n, 'target': f'mk.{n}', 'why': f'Computes {n}'} for n in ('parse', 'inner', 'outer')]
 
     def _nested_work(self, tag: str, new_src: str, *, extra: dict | None, directed_rows: list[dict],
-                     old_src: str | None = None, cps: list[dict] | None = None) -> Path:
+                     old_src: str | None = None, cps: list[dict] | None = None,
+                     directed_cps: list[dict] | None = None, run_rows: list[dict] | None = None) -> Path:
         old_dir = self.write_pkg(f'{tag}_old', {'mk/__init__.py': old_src or self.NEST_MK_OLD})
         new_dir = self.write_pkg(f'{tag}_new', {'mk/__init__.py': new_src})
         work = self.root / tag
-        self._build_mask_sweep(work / 'run', [{'id': f'm{i}', 'x': i} for i in range(1, 5)], old_dir, new_dir,
+        self._build_mask_sweep(work / 'run', run_rows or [{'id': f'm{i}', 'x': i} for i in range(1, 5)], old_dir, new_dir,
                                checkpoints=cps or self.NEST_MK_CPS, contract_extra=extra)
         self._build_mask_sweep(work / 'directed', directed_rows, old_dir, new_dir,
-                               checkpoints=cps or self.NEST_MK_CPS, contract_extra=extra)
+                               checkpoints=directed_cps or cps or self.NEST_MK_CPS, contract_extra=extra)
         return work
 
     def _handback(self, work: Path) -> tuple[int, dict, str]:
@@ -4991,6 +5061,46 @@ class CheckpointsTests(unittest.TestCase):
         ichk = next(c for c in data['checks'] if c['name'] == 'isolation')
         self.assertEqual(ichk['status'], 'FAIL')
         self.assertIn('no stage in run/ ran inside another', ichk['detail'])
+        self.assertIn('that nesting came from feeding', ichk['detail'])
+
+    def test_handback_isolation_none_credits_directed_stages_only_up_to_the_first_difference(self) -> None:
+        # Every stage differs on the directed input, so fingerprinting shows only parse: inner and outer may hide
+        # their own bugs behind it. Each directed input credits stages up to and including the first that differs.
+        new = self.NEST_MK_OLD.replace('x + 1', 'x + 2').replace('y * 2', 'y * 3').replace('+ 5', '+ 7')
+        work = self._nested_work('hb_prefix', new, extra={'isolation': 'none'}, directed_rows=[{'id': 'd0', 'x': 0}])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        dchk = next(c for c in data['checks'] if c['name'] == 'directed')
+        self.assertEqual(dchk['status'], 'FAIL')
+        self.assertIn('inner, outer', dchk['detail'])
+        self.assertIn('up to and including the first stage that differs', dchk['detail'])
+
+    def test_handback_isolation_none_needs_the_same_contract_in_directed(self) -> None:
+        # directed/ keeps the stage name "inner" but points it at another function, so its comparisons say nothing
+        # about run/'s inner.
+        src = self.NEST_MK_OLD.replace('def run(x):\n    return outer(parse(x))',
+                                       'def substitute(y):\n    return y * 2\ndef run(x):\n    return outer(parse(x)) + substitute(x)')
+        other = [{**c, 'target': 'mk.substitute'} if c['name'] == 'inner' else c for c in self.NEST_MK_CPS]
+        work = self._nested_work('hb_contract', src.replace('+ 5', '+ 7'), old_src=src, extra={'isolation': 'none'},
+                                 directed_rows=[{'id': 'd0', 'x': 0}], directed_cps=other)
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        dchk = next(c for c in data['checks'] if c['name'] == 'directed')
+        self.assertEqual(dchk['status'], 'FAIL')
+        self.assertIn('directed/checkpoints.json is not the same contract as run/checkpoints.json', dchk['detail'])
+
+    def test_handback_sees_nesting_hidden_behind_a_caught_error(self) -> None:
+        # For x = 0 the old and new code nest only after parse's error stopped recording; the record says
+        # "nested": true, so the hand-back asks for "isolation": "none" although every recorded depth is 0.
+        work = self._nested_work('hb_nerr', self.NESTED_AFTER_ERROR, old_src=self.NESTED_AFTER_ERROR, extra=None,
+                                 directed_rows=[{'id': 'd5', 'x': 5}], run_rows=[{'id': f'm{i}', 'x': i} for i in range(4)])
+        code, data, _ = self._handback(work)
+        self.assertEqual(code, 1)
+        chk = next((c for c in data['checks'] if c['name'] == 'isolation'), None)
+        self.assertIsNotNone(chk, data['checks'])
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn("input 'm0'", chk['detail'])
+        self.assertIn('add "isolation": "none" to checkpoints.json', chk['detail'])
 
     def test_compare_versions_contract_passes_the_handback_without_isolated(self) -> None:
         # fingerprint.summarize calls every other stage, so the contract sets "isolation": "none". With identical
@@ -5402,9 +5512,24 @@ class CheckpointsTests(unittest.TestCase):
             self.assertIn(expected_diag, bad_proc.stdout)
 
     def test_checkpoints_conformance_rejects_a_capture_that_is_not_canonical(self) -> None:
-        # Conformance compares the raw capture byte for byte after its own checks: canonical LF-terminated JSONL,
-        # no duplicate keys, and a valid depth wherever one is written. Each corruption keeps output_sha in step.
+        # Conformance checks every capture it is given (normal, perturbed and isolated): canonical LF-terminated
+        # JSONL, no duplicate keys, no NaN or Infinity, and the fixture's exact depth on every event whenever the
+        # recorder writes depth. Normal and perturbed captures must then equal fixed bytes stored in fixtures.json,
+        # so a serializer change shared by a recorder and the checker cannot pass. Corruptions keep output_sha in step.
         runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
+        # Runs a script with common.canonical_json swapped for a drifted one when CK_DRIFT is set, so the recorder
+        # and the checker share the drift.
+        drift_runner = self.root / 'drift_runner.py'
+        drift_runner.write_text(textwrap.dedent(f'''
+            import json, os, runpy, sys
+            sys.path.insert(0, {str(CHECKPOINTS)!r})
+            import common
+            if os.environ.get('CK_DRIFT'):
+                common.canonical_json = lambda v: json.dumps(v, sort_keys=True, separators=(', ', ':'), ensure_ascii=False)
+            target = sys.argv[1]
+            sys.argv = sys.argv[1:]
+            runpy.run_path(target, run_name='__main__')
+        '''), encoding='utf-8')
         corrupt = self.root / 'corrupt_rec.py'
         corrupt.write_text(textwrap.dedent(f'''
             import hashlib, json, os, subprocess, sys
@@ -5412,25 +5537,49 @@ class CheckpointsTests(unittest.TestCase):
             sys.path.insert(0, {str(CHECKPOINTS)!r})
             import common
             mode, args = sys.argv[1], sys.argv[2:]
-            cmd = [sys.executable, {str(CHECKPOINTS / 'capture_py.py')!r}, *args[:2], '--path',
+            kind = ('isolated' if '--isolated-from' in args else
+                    'perturb' if os.environ.get('CHECKPOINTS_PERTURB') else 'normal')
+            cmd = [sys.executable, {str(drift_runner)!r}, {str(CHECKPOINTS / 'capture_py.py')!r}, *args[:2], '--path',
                    {str(CHECKPOINTS / 'conformance')!r}, '-o', args[2], *args[3:]]
             code = subprocess.run(cmd).returncode
-            if code or os.environ.get('CHECKPOINTS_PERTURB') or '--isolated-from' in args:
-                sys.exit(code)
             out = Path(args[2])
-            text = out.read_text(encoding='utf-8')
-            if mode == 'dup':
+            text = out.read_text(encoding='utf-8') if out.is_file() else ''
+            lines = text.split('\\n')
+
+            def edit_events(fn):
+                for i, line in enumerate(lines):
+                    if line:
+                        rec = json.loads(line)
+                        for n, cp in enumerate(rec['checkpoints']):
+                            fn(n, cp)
+                        lines[i] = common.canonical_json(rec)
+                return '\\n'.join(lines)
+
+            if code:
+                sys.exit(code)
+            if kind == 'normal' and mode == 'dup':
                 text = text.replace('"error":null,', '"error":"wrong","error":null,', 1)
-            elif mode == 'space':
+            elif kind == 'normal' and mode == 'space':
                 text = text.replace('{{"checkpoints":', '{{ "checkpoints":', 1)
-            elif mode == 'nolf':
+            elif kind == 'normal' and mode == 'nolf':
                 text = text[:-1]
-            elif mode.startswith('depth='):
-                lines = text.split('\\n')
+            elif kind == 'normal' and mode.startswith('depth='):
                 rec = json.loads(lines[0])
                 rec['checkpoints'][0]['depth'] = json.loads(mode[6:])
                 lines[0] = common.canonical_json(rec)
                 text = '\\n'.join(lines)
+            elif mode == 'perturb-nodepth' and os.environ.get('CHECKPOINTS_PERTURB') == 'step#2':
+                text = edit_events(lambda n, cp: cp.pop('depth', None))
+            elif kind == 'isolated' and mode == 'iso-nodepth':
+                text = edit_events(lambda n, cp: cp.pop('depth', None))
+            elif kind == 'isolated' and mode == 'iso-somedepth':
+                text = edit_events(lambda n, cp: cp.pop('depth', None) if n == 1 else None)
+            elif kind == 'isolated' and mode == 'iso-depth1':
+                text = edit_events(lambda n, cp: cp.update(depth=1) if n == 0 else None)
+            elif kind == 'isolated' and mode == 'iso-nan':
+                text = text.replace('"value":1e-07', '"value":NaN', 1)
+            else:
+                sys.exit(0)
             out.write_text(text, encoding='utf-8')
             meta = Path(f'{{out}}.meta.json')
             m = json.loads(meta.read_text(encoding='utf-8'))
@@ -5438,29 +5587,47 @@ class CheckpointsTests(unittest.TestCase):
             meta.write_text(json.dumps(m), encoding='utf-8')
         '''), encoding='utf-8')
         # A --cmd recorder must also feed the fixture's "mid" stage, which capture_py's monkeypatching does not,
-        # so the uncorrupted wrapper fails with exactly that one error. A corrupted normal capture fails with its
-        # own error instead, and the isolated step that would feed from it is skipped.
+        # so the uncorrupted wrapper fails with exactly that one error. A corrupted normal or isolated capture
+        # fails with its own error instead, and the isolated checks that would read it are skipped.
         mid = 'cmd-0: isolated run mid must record explicit isolated=true in JSONL'
 
-        def errors(mode: str) -> list[str]:
+        def run_conformance(mode: str, drift: bool = False) -> subprocess.CompletedProcess:
             cmd = f'{sys.executable} {corrupt} {mode} {{contract}} {{inputs}} {{out}}'
-            proc = subprocess.run([sys.executable, str(runner), '--cmd', cmd], capture_output=True, text=True)
+            env = {**os.environ, 'CK_DRIFT': '1'} if drift else {k: v for k, v in os.environ.items() if k != 'CK_DRIFT'}
+            proc = subprocess.run([sys.executable, str(drift_runner), str(runner), '--cmd', cmd],
+                                  capture_output=True, text=True, env=env)
             self.assertEqual(proc.returncode, 1, f'{mode}: {proc.stdout}{proc.stderr}')
-            return [line.strip() for line in proc.stdout.splitlines() if line.startswith('  cmd-0:')]
+            return proc
+
+        def errors(mode: str) -> list[str]:
+            return [line.strip() for line in run_conformance(mode).stdout.splitlines() if line.startswith('  cmd-0:')]
 
         self.assertEqual(errors('none'), [mid])
         bad_depth = 'cmd-0: normal capture line 1: depth on {!r} must be a whole number 0 or more, got {}'
+        no_depth = ("cmd-0: {} line 1: event 'primitives' has no depth; this recorder writes depth in its normal "
+                    'capture, so every event needs depth 0')
         expected = {
-            'dup': "cmd-0: normal capture line 1 has a duplicate key 'error'",
-            'space': 'cmd-0: normal capture line 1 is not canonical JSON (sorted keys, no spaces)',
-            'nolf': 'cmd-0: normal capture does not end with a newline (LF)',
-            'depth=null': bad_depth.format('primitives', 'null'),
-            'depth=-1': bad_depth.format('primitives', '-1'),
-            'depth=true': bad_depth.format('primitives', 'true'),
-            'depth=1.5': bad_depth.format('primitives', '1.5'),
+            'dup': ["cmd-0: normal capture line 1 has a duplicate key 'error'"],
+            'space': ['cmd-0: normal capture line 1 is not canonical JSON (sorted keys, no spaces)'],
+            'nolf': ['cmd-0: normal capture does not end with a newline (LF)'],
+            'depth=null': [bad_depth.format('primitives', 'null')],
+            'depth=-1': [bad_depth.format('primitives', '-1')],
+            'depth=true': [bad_depth.format('primitives', 'true')],
+            'depth=1.5': [bad_depth.format('primitives', '1.5')],
+            'perturb-nodepth': [no_depth.format("perturb 'step#2' capture"), mid],
+            'iso-nodepth': [no_depth.format('isolated capture')],
+            'iso-somedepth': [no_depth.format('isolated capture').replace("'primitives'", "'ordering'")],
+            'iso-depth1': ["cmd-0: isolated capture line 1: depth on 'primitives' is 1, but every fixture stage runs at depth 0"],
+            'iso-nan': ['cmd-0: isolated capture line 1 uses NaN or Infinity, which JSON does not allow'],
         }
-        for mode, diag in expected.items():
-            self.assertEqual(errors(mode), [diag], mode)
+        for mode, diags in expected.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(errors(mode), diags)
+        # A serializer change made by both the recorder and the checker still differs from the stored bytes.
+        with self.subTest(mode='shared drift'):
+            drifted = run_conformance('none', drift=True).stdout
+            self.assertIn('  cmd-0: normal capture line 1 mismatch:', drifted)
+            self.assertIn("  cmd-0: perturb 'step#2' (Occurrence-specific integer perturbation", drifted)
 
     def test_checkpoints_conformance_kotlin(self) -> None:
         runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'

@@ -35,7 +35,7 @@ Fields:
   - `ignore` (array of non-empty strings, optional): field paths to drop after serialization.
 - `ignore` (array of non-empty strings, optional): top-level field paths dropped at every checkpoint before per-checkpoint `ignore`.
 - `serialize` (object, optional): `{"max_depth": <int >= 1>}` (default `6`).
-- `isolation` (string, optional): `"none"` when stages call each other, so no isolated sweep can feed them (section 7). `audit.py --handback` then requires that `run/` shows nesting, that there is no `isolated/`, and that `directed/` records every stage on both sides for some input; it reports `isolated` as `NA`. Leave it out for a flat contract.
+- `isolation` (string, optional): `"none"` when stages call each other, so no isolated sweep can feed them (section 7). `audit.py --handback` then requires that `run/` shows nesting, that there is no `isolated/`, and that `directed/` uses the same contract (same contract hash) and compares every stage. Each directed input counts for its stages, in the old capture's order, up to and including the first stage whose old and new values differ, since a later stage can hide its own bug behind that one; it reports `isolated` as `NA`. Leave it out for a flat contract.
 
 ### Canonical contract hash (`contract_sha`)
 
@@ -53,7 +53,8 @@ A capture file (`old.jsonl` or `new.jsonl`) is UTF-8 text with one compact canon
 ```
 
 Rules:
-- Top-level keys are `checkpoints` and `id` (sorted by code point).
+- Top-level keys are `checkpoints`, `id`, and optionally `nested` (sorted by code point).
+- `nested` (optional, only ever `true`): some checkpointed call started inside another during this input, even if no recorded event shows it because an earlier error stopped recording. `capture_py.py` writes it; `--isolated-from` and `audit.py --handback` treat it as nesting, like an event with `depth > 0`.
 - Each checkpoint entry has keys `error`, `name`, `value` (sorted by code point; on isolated sweeps, isolated occurrences include `isolated: true`, and unisolated occurrences include `isolated: false` and `isolated_reason: <string>` in sorted code-point order):
   - `name`: stage name string.
   - `value`: serialized value (after `ignore` and optional perturbation), or `null` when `error` is non-null.
@@ -165,6 +166,8 @@ For each line in `{inputs}`, read `id` and `case`:
 
 Call `confirmEntry(true)` on non-isolated runs and `end()` after every input, then `finish()`. See `conformance/driver_ts.ts`, `conformance/driver_swift.swift`, and `conformance/driver_kotlin.kt` for reference drivers.
 
+Every capture the driver writes (normal, perturbed, and isolated) must be canonical JSONL: one compact JSON object per line with sorted keys, lines split on LF only and ending with LF, no duplicate keys, and no `NaN` or `Infinity`. The normal and perturbed captures must equal the fixed bytes in `fixtures.json` (`expected_jsonl`, or `expected_jsonl_with_depth` for a recorder that writes `depth`). `depth` is all or none: if the normal capture has it, every event of every capture must carry the fixture's `expected_depth`; if not, none may. `capture_py.py` always writes it.
+
 ## 7. Feeding a stage from `old.jsonl`
 
 In an isolated-stage sweep (`isolated/`), a new-side stage may be fed the old capture's previous-stage value (`isolated: true`) only if **all** of the following hold:
@@ -178,7 +181,7 @@ In an isolated-stage sweep (`isolated/`), a new-side stage may be fed the old ca
 Otherwise, call the stage with the arguments it would normally get in the new run (not the new side's previous checkpoint value) and mark the checkpoint `isolated: false` with a non-empty `isolated_reason`.
 
 Feeding is only sound when stages do not call each other. When an outer stage calls inner stages, the event just before it in return order is an inner stage that ran inside it, not its input, and feeding any stage can change which stages the code calls next. So `capture_py.py --isolated-from` refuses instead of guessing, with exit code 2 and no output:
-- before running, when any old event has `depth > 0` or has no `depth` (capture the old side again with `capture_py.py`);
-- during the run, the moment a checkpointed call starts while another is still running, even if the old capture was flat.
+- before running, when any old event has `depth > 0` or has no `depth` (capture the old side again with `capture_py.py`), or any old record has `"nested": true`;
+- during the run, the moment a checkpointed call starts while another is still running, even if the old capture was flat. If the code catches that stop, the next checkpointed call stops it again before its body runs. When a stage had already been fed in that input, the nesting may come from feeding rather than from the code: the message says to look at the input in `run/new.jsonl`, and if that normal capture is flat, the fed stage's first argument is not the previous stage's output.
 
 A contract whose stages nest sets `"isolation": "none"` (section 1) and covers every stage in `directed/` instead of `isolated/`. A stage called a different number of times than in the old capture is not a refusal: calls with no old event get `"checkpoint not found in old capture"`.

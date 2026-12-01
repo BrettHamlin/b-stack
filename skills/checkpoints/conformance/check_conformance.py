@@ -138,20 +138,25 @@ def _run_recorder(
         raise RuntimeError(f'recorder failed ({proc.returncode}):\nstdout: {proc.stdout}\nstderr: {proc.stderr}')
 
 
-def _read_canonical_capture(raw: bytes, label: str, what: str) -> tuple[list[dict[str, Any]], list[str]]:
-    """Check a capture is canonical JSONL before comparing it: UTF-8, one canonical JSON object per line, split on
-    LF only (a JSON string may hold U+2028), ending with LF, no duplicate keys, and a valid depth where written."""
+def _read_capture(raw: bytes, label: str, what: str, depth_rule: str,
+                  expected_depth: int) -> tuple[list[dict[str, Any]], list[str], str, list[str]]:
+    """Check a capture before comparing it: UTF-8, LF-terminated, one canonical JSON object per line (split on LF
+    only, since a JSON string may hold U+2028), no duplicate keys, no NaN or Infinity, and depth by depth_rule:
+    "all" (every event has the fixture's exact depth), "none" (no event has depth), or "decide" (all or none, which
+    sets the rule for this recorder's other captures). Returns (records, raw lines, rule, errors)."""
     errors: list[str] = []
     try:
         text = raw.decode('utf-8')
     except UnicodeDecodeError:
-        return [], [f'{label}: {what} is not UTF-8']
+        return [], [], depth_rule, [f'{label}: {what} is not UTF-8']
     if not text.endswith('\n'):
         errors.append(f'{label}: {what} does not end with a newline (LF)')
     body = text[:-1] if text.endswith('\n') else text
+    lines = body.split('\n') if body else []
     records: list[dict[str, Any]] = []
-    for n, line in enumerate(body.split('\n') if body else [], 1):
+    for n, line in enumerate(lines, 1):
         dups: list[str] = []
+        constants: list[str] = []
 
         def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             seen: set[str] = set()
@@ -161,10 +166,17 @@ def _read_canonical_capture(raw: bytes, label: str, what: str) -> tuple[list[dic
                 seen.add(key)
             return dict(pairs)
 
+        def no_constants(name: str) -> float:
+            constants.append(name)
+            return float('nan')
+
         try:
-            rec = json.loads(line, object_pairs_hook=no_dups)
+            rec = json.loads(line, object_pairs_hook=no_dups, parse_constant=no_constants)
         except json.JSONDecodeError:
             errors.append(f'{label}: {what} line {n} is not valid JSON')
+            continue
+        if constants:
+            errors.append(f'{label}: {what} line {n} uses NaN or Infinity, which JSON does not allow')
             continue
         if dups:
             errors.append(f'{label}: {what} line {n} has a duplicate key {dups[0]!r}')
@@ -172,32 +184,36 @@ def _read_canonical_capture(raw: bytes, label: str, what: str) -> tuple[list[dic
         if not isinstance(rec, dict) or common.canonical_json(rec) != line:
             errors.append(f'{label}: {what} line {n} is not canonical JSON (sorted keys, no spaces)')
             continue
-        for cp in rec.get('checkpoints') or []:
-            if isinstance(cp, dict) and 'depth' in cp:
-                depth = cp['depth']
-                if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
-                    errors.append(f'{label}: {what} line {n}: depth on {cp.get("name")!r} must be a whole number '
-                                  f'0 or more, got {json.dumps(depth)}')
         records.append(rec)
-    return records, errors
-
-
-def _expected_lines(fixtures: dict[str, Any], records: list[dict[str, Any]], label: str, what: str,
-                    errors: list[str]) -> list[str] | None:
-    """The fixture lines this capture must equal byte for byte: with depth on every event when the recorder writes
-    depth (it is optional for recorders other than capture_py.py), without it when it writes none."""
-    has = [('depth' in cp) for rec in records for cp in rec.get('checkpoints') or []]
-    if any(has) and not all(has):
-        errors.append(f'{label}: {what} writes depth on some events but not others; write it on every event or none')
-        return None
-    lines = []
-    for line in fixtures['expected_jsonl']:
-        rec = json.loads(line)
-        if has and all(has):
-            for cp in rec['checkpoints']:
-                cp['depth'] = fixtures['expected_depth']
-        lines.append(common.canonical_json(rec))
-    return lines
+    if errors:
+        return records, lines, depth_rule, errors
+    events = [(n, cp) for n, rec in enumerate(records, 1) for cp in rec.get('checkpoints') or [] if isinstance(cp, dict)]
+    if depth_rule == 'decide':
+        has = [('depth' in cp) for _, cp in events]
+        if any(has) and not all(has):
+            return records, lines, depth_rule, [
+                f'{label}: {what} writes depth on some events but not others; write it on every event or none']
+        depth_rule = 'all' if any(has) else 'none'
+    writer = 'capture_py.py writes depth' if label == 'python' else 'this recorder writes depth in its normal capture'
+    for n, cp in events:
+        name = cp.get('name')
+        if depth_rule == 'none':
+            if 'depth' in cp:
+                return records, lines, depth_rule, [
+                    f"{label}: {what} line {n}: event {name!r} has depth, but this recorder's normal capture has "
+                    'none; write depth on every event of every capture, or on none']
+            continue
+        if 'depth' not in cp:
+            return records, lines, depth_rule, [
+                f'{label}: {what} line {n}: event {name!r} has no depth; {writer}, so every event needs depth {expected_depth}']
+        depth = cp['depth']
+        if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
+            return records, lines, depth_rule, [
+                f'{label}: {what} line {n}: depth on {name!r} must be a whole number 0 or more, got {json.dumps(depth)}']
+        if depth != expected_depth:
+            return records, lines, depth_rule, [
+                f'{label}: {what} line {n}: depth on {name!r} is {depth}, but every fixture stage runs at depth {expected_depth}']
+    return records, lines, depth_rule, []
 
 
 def check_one_recorder(
@@ -231,12 +247,17 @@ def check_one_recorder(
         if not out_path.is_file():
             return [f'{label}: did not write {out_path}']
         actual_bytes = out_path.read_bytes()
-        records, raw_errors = _read_canonical_capture(actual_bytes, label, 'normal capture')
+        expected_depth = fixtures['expected_depth']
+        # capture_py.py always writes depth; another recorder may leave it out, but then out of every capture.
+        _, _, depth_rule, raw_errors = _read_capture(
+            actual_bytes, label, 'normal capture', 'all' if label == 'python' else 'decide', expected_depth)
         errors.extend(raw_errors)
-        exp_list = None if raw_errors else _expected_lines(fixtures, records, label, 'normal capture', errors)
-        if exp_list is not None:
-            expected_bytes = ''.join(f'{line}\n' for line in exp_list).encode('utf-8')
-        if exp_list is not None and actual_bytes != expected_bytes:
+        # Fixed bytes from fixtures.json, never this checker's own re-serialization, so a serializer change shared
+        # by a recorder and the checker still fails.
+        with_depth = depth_rule == 'all'
+        exp_list = fixtures['expected_jsonl_with_depth' if with_depth else 'expected_jsonl']
+        expected_bytes = ''.join(f'{line}\n' for line in exp_list).encode('utf-8')
+        if not raw_errors and actual_bytes != expected_bytes:
             exp_lines = expected_bytes.decode('utf-8').split('\n')
             act_lines = actual_bytes.decode('utf-8').split('\n')
             for idx, (e, a) in enumerate(zip(exp_lines, act_lines)):
@@ -266,36 +287,29 @@ def check_one_recorder(
                 errors.append(f'{label}: meta.records {meta.get("records")!r} != {len(fixtures["inputs"])}')
             if meta.get('entry_check') != {'checked': len(fixtures['inputs']), 'disagreements': []}:
                 errors.append(f'{label}: meta.entry_check {meta.get("entry_check")!r} != expected')
+        if raw_errors:
+            return errors
 
-        # 2. Perturbation hook cases (CHECKPOINTS_PERTURB)
+        # 2. Perturbation hook cases (CHECKPOINTS_PERTURB): every line equals fixed bytes from fixtures.json.
         for pcase in fixtures['perturb_cases']:
             spec = pcase['spec']
             p_out = tmp / f'perturb-{spec.replace("#", "_")}.jsonl'
             runner(contract_path, inputs_path, p_out, perturb=spec, isolated_from=None)
-            p_records, p_raw_errors = _read_canonical_capture(p_out.read_bytes(), label, f'perturb {spec!r} capture')
-            errors.extend(p_raw_errors)
-            exp_lines = None if p_raw_errors else _expected_lines(fixtures, p_records, label, f'perturb {spec!r} capture', errors)
-            if exp_lines is None:
+            p_records, p_lines, _, p_errors = _read_capture(
+                p_out.read_bytes(), label, f'perturb {spec!r} capture', depth_rule, expected_depth)
+            if p_errors:
+                errors.extend(p_errors)
                 continue
-            p_lines = [common.canonical_json(r) for r in p_records]
-            if len(p_lines) != len(exp_lines):
-                errors.append(f'{label}: perturb {spec!r} wrote {len(p_lines)} lines, expected {len(exp_lines)}')
+            if len(p_lines) != len(exp_list):
+                errors.append(f'{label}: perturb {spec!r} wrote {len(p_lines)} lines, expected {len(exp_list)}')
                 continue
-            for idx, (e_line, p_line) in enumerate(zip(exp_lines, p_lines)):
-                e_rec = json.loads(e_line)
-                p_rec = json.loads(p_line)
-                if e_rec['id'] != pcase['target_id']:
+            for e_line, p_line, p_rec in zip(exp_list, p_lines, p_records):
+                e_id = json.loads(e_line)['id']
+                if e_id != pcase['target_id']:
                     if p_line != e_line:
-                        errors.append(f'{label}: perturb {spec!r} changed unrelated record {e_rec["id"]}')
+                        errors.append(f'{label}: perturb {spec!r} changed unrelated record {e_id}')
                     continue
-                # Build exact expected perturbed record from clean record
-                expected_cps = []
-                for cp in e_rec['checkpoints']:
-                    if cp['name'] == pcase['target_checkpoint']:
-                        expected_cps.append({**cp, 'value': pcase['expected_value']})
-                    else:
-                        expected_cps.append(cp)
-                expected_p_line = common.canonical_json({'checkpoints': expected_cps, 'id': e_rec['id']})
+                expected_p_line = pcase['expected_line_with_depth' if with_depth else 'expected_line']
                 if p_line != expected_p_line:
                     errors.append(
                         f'{label}: perturb {spec!r} ({pcase["description"]}) mismatch:\n'
@@ -306,10 +320,8 @@ def check_one_recorder(
                     if by_name.get(pcase['unchanged_checkpoint']) != pcase['unchanged_value']:
                         errors.append(f'{label}: perturb {spec!r} unexpectedly altered {pcase["unchanged_checkpoint"]}')
 
-        # 3. Isolated mode sidecar + per-checkpoint isolation marks check. It feeds from the normal capture, so it
-        # only runs when that capture passed its own format checks.
-        if raw_errors:
-            return errors
+        # 3. Isolated mode sidecar + per-checkpoint isolation marks check. It feeds from the normal capture, which
+        # passed its own format checks above.
         iso_out = tmp / 'isolated.jsonl'
         runner(contract_path, inputs_path, iso_out, perturb=None, isolated_from=out_path)
         iso_meta_file = common.meta_path(iso_out)
@@ -324,8 +336,11 @@ def check_one_recorder(
             if 'entry_check' in iso_meta:
                 errors.append(f'{label}: isolated meta should omit entry_check, got {iso_meta["entry_check"]!r}')
         if iso_out.is_file():
-            iso_recs, iso_raw_errors = _read_canonical_capture(iso_out.read_bytes(), label, 'isolated capture')
-            errors.extend(iso_raw_errors)
+            iso_recs, _, _, iso_raw_errors = _read_capture(
+                iso_out.read_bytes(), label, 'isolated capture', depth_rule, expected_depth)
+            if iso_raw_errors:
+                errors.extend(iso_raw_errors)
+                return errors
             c1 = next((r for r in iso_recs if r['id'] == 'c-001'), None)
             if c1 is None:
                 errors.append(f'{label}: isolated run missing c-001')

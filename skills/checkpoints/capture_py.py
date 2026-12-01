@@ -72,6 +72,10 @@ class _RunState:
         self.stack: list[str] = []
         self.input_id: Any = None
         self.abort: str | None = None
+        # Set when any checkpointed call starts inside another, even after an error has stopped recording events,
+        # so a record can show nesting that none of its recorded events shows.
+        self.nested = False
+        self.fed: list[str] = []
 
 
 class _NestedCallAbort(BaseException):
@@ -357,14 +361,15 @@ def capture_records(
                 state = active_state[0]
                 if state is None:
                     return fn(*args, **kwargs)
+                if state.abort is not None:
+                    # An earlier nested call already stopped this isolated run; the code caught that, so stop again
+                    # before this stage's body or any perturbation runs.
+                    raise _NestedCallAbort()
                 depth = len(state.stack)
+                if depth > 0:
+                    state.nested = True
                 if state.old_checkpoints is not None and depth > 0:
-                    state.abort = state.abort or (
-                        f'input {state.input_id!r}: stage {name!r} was called inside {state.stack[-1]!r}. The old capture '
-                        'is flat but the new code nests stages, so an isolated sweep cannot feed them. Nothing was '
-                        'written. Add "isolation": "none" to checkpoints.json, skip isolated/, and make sure '
-                        'directed/ reaches every stage instead'
-                    )
+                    state.abort = _nested_abort_message(state.input_id, name, state.stack[-1], state.fed)
                     raise _NestedCallAbort()
                 iso_flag: bool | None = None
                 iso_reason: str | None = None
@@ -397,6 +402,8 @@ def capture_records(
                             else:
                                 args, kwargs, _ = replaced
                                 iso_flag = True
+                                if name not in state.fed:
+                                    state.fed.append(name)
                     if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
                         not_isolated_out.setdefault(name, iso_reason)
                 state.stack.append(name)
@@ -552,10 +559,10 @@ def capture_records(
             if state.abort is not None:
                 raise CheckpointsError(state.abort)
 
-            results.append({
-                'id': rec['id'],
-                'checkpoints': number_checkpoints(state.events),
-            })
+            result = {'id': rec['id'], 'checkpoints': number_checkpoints(state.events)}
+            if state.nested:
+                result['nested'] = True
+            results.append(result)
 
         if coverage_out is not None:
             coverage_out.update(_summarize_coverage(prefixes, hit_lines, branch_arcs, base_dir=coverage_base_dir))
@@ -566,6 +573,20 @@ def capture_records(
                 setattr(parent, attr_name, original)
             except Exception:
                 pass
+
+
+def _nested_abort_message(input_id: Any, name: str, outer: str, fed: list[str]) -> str:
+    head = (f'input {input_id!r}: stage {name!r} was called inside {outer!r}, so an isolated sweep cannot feed these '
+            'stages. Nothing was written')
+    fix = ('add "isolation": "none" to checkpoints.json, skip isolated/, and make sure directed/ reaches every stage '
+           'instead')
+    if not fed:
+        return f'{head}, and nothing had been fed yet in this input, so the new code itself nests stages: {fix}'
+    return (f'{head}. It happened after these stages were fed: {", ".join(fed)}. Look at this input in run/new.jsonl, '
+            f'the normal capture of the new code. If {name!r} has a depth above 0 there, the new code nests stages: '
+            f'{fix}. If run/new.jsonl is flat, the nesting came from feeding: a fed stage got the previous stage\'s '
+            'old value, which is not its real input, so the code took another path. Make each stage\'s first '
+            "argument the previous stage's output, unchanged (FORMAT.md section 7)")
 
 
 def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> None:
@@ -583,6 +604,14 @@ def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> 
                 )
             if depth > 0 and nested is None:
                 nested = (rec.get('id'), str(cp.get('name')), depth)
+    for rec in old_records:
+        if rec.get('nested') is True and nested is None:
+            raise CheckpointsError(
+                f'{path}: input {rec.get("id")!r} has "nested": true: a checkpointed stage ran inside another after '
+                'an earlier error stopped recording, so the old pipeline nests and an isolated sweep cannot feed its '
+                'stages. Add "isolation": "none" to checkpoints.json, skip isolated/, and make sure directed/ '
+                'reaches every stage instead'
+            )
     if nested is not None:
         rec_id, name, depth = nested
         raise CheckpointsError(
