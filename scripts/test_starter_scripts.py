@@ -5324,6 +5324,14 @@ class CheckpointsTests(unittest.TestCase):
         data = json.loads(res.stdout)  # still valid JSON
         bad = [c for c in data['checks'] if c['status'] == 'FAIL']
         self.assertTrue(any('directed/sweep.jsonl' in c['detail'] and 'is not valid JSON' in c['detail'] for c in bad), bad)
+        # Cut short inside a multi-byte UTF-8 character: still a failed check naming the file and line, never a traceback.
+        sweep.write_bytes(sweep.read_bytes() + b'\n{"id": "d1", "note": "\xc3')
+        res = self.run_tool('audit.py', '--handback', str(work), '--json')
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertNotIn('Traceback', res.stderr)
+        data = json.loads(res.stdout)
+        bad = [c for c in data['checks'] if c['status'] == 'FAIL']
+        self.assertTrue(any('directed/sweep.jsonl line' in c['detail'] and 'is not valid JSON' in c['detail'] for c in bad), bad)
 
     def _cmd_old_folder(self, folder: Path, rows: list[dict], old_dir: Path, new_dir: Path, cps: list[dict], strip: str) -> None:
         """A sweep whose old side comes from a --cmd recorder that writes no depth (strip='all'), or drops it from

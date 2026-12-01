@@ -603,7 +603,8 @@ _NESTS_FIX = ('add "isolation": "none" to checkpoints.json in run/ and directed/
 
 def _nested_abort_message(input_id: Any, name: str, outer: str) -> str:
     return (f'input {input_id!r}: stage {name!r} was called inside {outer!r} before any stage had been fed in this '
-            'input, so the new code itself nests stages and an isolated sweep cannot feed them. Nothing was written: '
+            'input, so the new code itself nests stages and an isolated sweep cannot feed them. Stopped with exit code 2 and '
+            'no output file: '
             + _NESTS_FIX)
 
 
@@ -611,8 +612,10 @@ def _feeding_changed_message(input_id: Any, name: str, outer: str, fed: list[str
     return (f'input {input_id!r}: stage {name!r} was called inside {outer!r} after these stages were fed: '
             f'{", ".join(fed)}. Feeding may have changed which stages the code calls, so this input\'s events are '
             'replaced with markers ("feeding changed control flow") that have no values; compare them in run/ or '
-            f'directed/ instead. If run/new.jsonl, the normal capture of the new code, shows a depth above 0 or '
-            f'"nested": true for this input, the new code nests by itself: {_NESTS_FIX}')
+            'directed/ instead. If run/new.jsonl, the normal capture of the new code, shows a depth above 0 or '
+            f'"nested": true for this input, the new code nests by itself: {_NESTS_FIX}. If it shows no nesting, '
+            'the code is flat but a fed stage\'s first argument is not the previous stage\'s output, so its old value '
+            'sent the code down another path; no contract change is needed')
 
 
 def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> None:
@@ -628,7 +631,7 @@ def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> 
                     'or more), so this old capture cannot show whether its stages call each other: an isolated sweep '
                     'needs an old side captured by this capture_py.py (Python). For a Python old side, capture it '
                     'with this capture_py.py; for an old side from another recorder, leave out isolated/ and cover '
-                    'every stage in directed/'
+                    'every stage in directed/ (no "isolation" field is needed: the audit sees the missing depth)'
                 )
             if depth > 0 and nested is None:
                 nested = (rec.get('id'), str(cp.get('name')), depth)

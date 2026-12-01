@@ -782,12 +782,12 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     out = []
-    for n, line in enumerate(path.read_text(encoding='utf-8').split('\n'), 1):
-        if not line.strip():
+    for n, raw in enumerate(path.read_bytes().split(b'\n'), 1):
+        if not raw.strip():
             continue
         try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
+            rec = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
             rec = None
         if not isinstance(rec, dict):
             raise _MalformedFile(f'{path.parent.name}/{path.name} line {n} is not valid JSON (the file may be cut '
