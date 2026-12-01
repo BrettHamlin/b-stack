@@ -138,6 +138,68 @@ def _run_recorder(
         raise RuntimeError(f'recorder failed ({proc.returncode}):\nstdout: {proc.stdout}\nstderr: {proc.stderr}')
 
 
+def _read_canonical_capture(raw: bytes, label: str, what: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Check a capture is canonical JSONL before comparing it: UTF-8, one canonical JSON object per line, split on
+    LF only (a JSON string may hold U+2028), ending with LF, no duplicate keys, and a valid depth where written."""
+    errors: list[str] = []
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return [], [f'{label}: {what} is not UTF-8']
+    if not text.endswith('\n'):
+        errors.append(f'{label}: {what} does not end with a newline (LF)')
+    body = text[:-1] if text.endswith('\n') else text
+    records: list[dict[str, Any]] = []
+    for n, line in enumerate(body.split('\n') if body else [], 1):
+        dups: list[str] = []
+
+        def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            seen: set[str] = set()
+            for key, _ in pairs:
+                if key in seen and key not in dups:
+                    dups.append(key)
+                seen.add(key)
+            return dict(pairs)
+
+        try:
+            rec = json.loads(line, object_pairs_hook=no_dups)
+        except json.JSONDecodeError:
+            errors.append(f'{label}: {what} line {n} is not valid JSON')
+            continue
+        if dups:
+            errors.append(f'{label}: {what} line {n} has a duplicate key {dups[0]!r}')
+            continue
+        if not isinstance(rec, dict) or common.canonical_json(rec) != line:
+            errors.append(f'{label}: {what} line {n} is not canonical JSON (sorted keys, no spaces)')
+            continue
+        for cp in rec.get('checkpoints') or []:
+            if isinstance(cp, dict) and 'depth' in cp:
+                depth = cp['depth']
+                if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
+                    errors.append(f'{label}: {what} line {n}: depth on {cp.get("name")!r} must be a whole number '
+                                  f'0 or more, got {json.dumps(depth)}')
+        records.append(rec)
+    return records, errors
+
+
+def _expected_lines(fixtures: dict[str, Any], records: list[dict[str, Any]], label: str, what: str,
+                    errors: list[str]) -> list[str] | None:
+    """The fixture lines this capture must equal byte for byte: with depth on every event when the recorder writes
+    depth (it is optional for recorders other than capture_py.py), without it when it writes none."""
+    has = [('depth' in cp) for rec in records for cp in rec.get('checkpoints') or []]
+    if any(has) and not all(has):
+        errors.append(f'{label}: {what} writes depth on some events but not others; write it on every event or none')
+        return None
+    lines = []
+    for line in fixtures['expected_jsonl']:
+        rec = json.loads(line)
+        if has and all(has):
+            for cp in rec['checkpoints']:
+                cp['depth'] = fixtures['expected_depth']
+        lines.append(common.canonical_json(rec))
+    return lines
+
+
 def check_one_recorder(
     label: str,
     runner: Any,
@@ -163,17 +225,20 @@ def check_one_recorder(
         stamp_path.write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         stamp_sha = common.sha256_file(stamp_path)
 
-        expected_bytes = ('\n'.join(fixtures['expected_jsonl']) + '\n').encode('utf-8')
-
         # 1. Normal capture: exact byte-for-byte JSONL + sidecar fields
         out_path = tmp / 'capture.jsonl'
         runner(contract_path, inputs_path, out_path, perturb=None, isolated_from=None)
         if not out_path.is_file():
             return [f'{label}: did not write {out_path}']
         actual_bytes = out_path.read_bytes()
-        if actual_bytes != expected_bytes:
-            exp_lines = expected_bytes.decode('utf-8').splitlines()
-            act_lines = actual_bytes.decode('utf-8').splitlines()
+        records, raw_errors = _read_canonical_capture(actual_bytes, label, 'normal capture')
+        errors.extend(raw_errors)
+        exp_list = None if raw_errors else _expected_lines(fixtures, records, label, 'normal capture', errors)
+        if exp_list is not None:
+            expected_bytes = ''.join(f'{line}\n' for line in exp_list).encode('utf-8')
+        if exp_list is not None and actual_bytes != expected_bytes:
+            exp_lines = expected_bytes.decode('utf-8').split('\n')
+            act_lines = actual_bytes.decode('utf-8').split('\n')
             for idx, (e, a) in enumerate(zip(exp_lines, act_lines)):
                 if e != a:
                     errors.append(f'{label}: normal capture line {idx + 1} mismatch:\n  expected: {e}\n  actual:   {a}')
@@ -207,8 +272,12 @@ def check_one_recorder(
             spec = pcase['spec']
             p_out = tmp / f'perturb-{spec.replace("#", "_")}.jsonl'
             runner(contract_path, inputs_path, p_out, perturb=spec, isolated_from=None)
-            p_lines = p_out.read_text(encoding='utf-8').splitlines()
-            exp_lines = fixtures['expected_jsonl']
+            p_records, p_raw_errors = _read_canonical_capture(p_out.read_bytes(), label, f'perturb {spec!r} capture')
+            errors.extend(p_raw_errors)
+            exp_lines = None if p_raw_errors else _expected_lines(fixtures, p_records, label, f'perturb {spec!r} capture', errors)
+            if exp_lines is None:
+                continue
+            p_lines = [common.canonical_json(r) for r in p_records]
             if len(p_lines) != len(exp_lines):
                 errors.append(f'{label}: perturb {spec!r} wrote {len(p_lines)} lines, expected {len(exp_lines)}')
                 continue
@@ -223,7 +292,7 @@ def check_one_recorder(
                 expected_cps = []
                 for cp in e_rec['checkpoints']:
                     if cp['name'] == pcase['target_checkpoint']:
-                        expected_cps.append({'error': cp['error'], 'name': cp['name'], 'value': pcase['expected_value']})
+                        expected_cps.append({**cp, 'value': pcase['expected_value']})
                     else:
                         expected_cps.append(cp)
                 expected_p_line = common.canonical_json({'checkpoints': expected_cps, 'id': e_rec['id']})
@@ -237,7 +306,10 @@ def check_one_recorder(
                     if by_name.get(pcase['unchanged_checkpoint']) != pcase['unchanged_value']:
                         errors.append(f'{label}: perturb {spec!r} unexpectedly altered {pcase["unchanged_checkpoint"]}')
 
-        # 3. Isolated mode sidecar + per-checkpoint isolation marks check
+        # 3. Isolated mode sidecar + per-checkpoint isolation marks check. It feeds from the normal capture, so it
+        # only runs when that capture passed its own format checks.
+        if raw_errors:
+            return errors
         iso_out = tmp / 'isolated.jsonl'
         runner(contract_path, inputs_path, iso_out, perturb=None, isolated_from=out_path)
         iso_meta_file = common.meta_path(iso_out)
@@ -252,7 +324,8 @@ def check_one_recorder(
             if 'entry_check' in iso_meta:
                 errors.append(f'{label}: isolated meta should omit entry_check, got {iso_meta["entry_check"]!r}')
         if iso_out.is_file():
-            iso_recs = common.load_jsonl(iso_out)
+            iso_recs, iso_raw_errors = _read_canonical_capture(iso_out.read_bytes(), label, 'isolated capture')
+            errors.extend(iso_raw_errors)
             c1 = next((r for r in iso_recs if r['id'] == 'c-001'), None)
             if c1 is None:
                 errors.append(f'{label}: isolated run missing c-001')

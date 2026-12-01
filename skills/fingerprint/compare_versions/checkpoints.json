@@ -1,6 +1,7 @@
 {
   "entry": "fp_entry.run_batch",
   "input": "batch",
+  "isolation": "none",
   "serialize": {
     "max_depth": 8
   },

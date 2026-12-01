@@ -43,6 +43,7 @@ from common import (
     resolve_dotted,
     serialize,
     sha256_bytes,
+    stage_base,
     sha256_file,
     verify_stamp_path,
 )
@@ -66,6 +67,16 @@ class _RunState:
         self.perturb_counts: dict[str, int] = {}
         self.events: list[dict[str, Any]] = []
         self.error_recorded = False
+        # Checkpointed calls in progress (innermost last): an event's depth is how many were running when it was
+        # called. An isolated run stops at the first nested call, with abort holding the message.
+        self.stack: list[str] = []
+        self.input_id: Any = None
+        self.abort: str | None = None
+
+
+class _NestedCallAbort(BaseException):
+    """Raised inside an isolated run when a checkpointed call starts inside another one. A BaseException, so
+    the code under test cannot swallow it with `except Exception`."""
 
 
 def _is_plain_json_value(value: Any) -> bool:
@@ -84,7 +95,7 @@ def _is_plain_json_value(value: Any) -> bool:
 
 def _recorded_through_view_or_ignore(spec_by_name: dict[str, dict[str, Any]], cp: dict[str, Any]) -> bool:
     """True when a recorded checkpoint value is a view or has ignored paths, so it is not the real value."""
-    spec = spec_by_name.get(str(cp.get('name', '')).split('#')[0], {})
+    spec = spec_by_name.get(stage_base(str(cp.get('name', '')), spec_by_name), {})
     return bool(spec.get('view') or spec.get('ignore'))
 
 
@@ -346,6 +357,15 @@ def capture_records(
                 state = active_state[0]
                 if state is None:
                     return fn(*args, **kwargs)
+                depth = len(state.stack)
+                if state.old_checkpoints is not None and depth > 0:
+                    state.abort = state.abort or (
+                        f'input {state.input_id!r}: stage {name!r} was called inside {state.stack[-1]!r}. The old capture '
+                        'is flat but the new code nests stages, so an isolated sweep cannot feed them. Nothing was '
+                        'written. Add "isolation": "none" to checkpoints.json, skip isolated/, and make sure '
+                        'directed/ reaches every stage instead'
+                    )
+                    raise _NestedCallAbort()
                 iso_flag: bool | None = None
                 iso_reason: str | None = None
                 if state.old_checkpoints is not None:
@@ -379,11 +399,12 @@ def capture_records(
                                 iso_flag = True
                     if iso_flag is False and iso_reason is not None and not_isolated_out is not None:
                         not_isolated_out.setdefault(name, iso_reason)
+                state.stack.append(name)
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as exc:
                     if not state.error_recorded:
-                        ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc)}
+                        ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc), 'depth': depth}
                         if iso_flag is True:
                             ev['isolated'] = True
                         elif iso_flag is False:
@@ -392,6 +413,8 @@ def capture_records(
                         state.events.append(ev)
                         state.error_recorded = True
                     raise
+                finally:
+                    state.stack.pop()
                 if capture_spec == 'return' and name in state.perturb:
                     result = state.perturb[name](result)
                 if not state.error_recorded:
@@ -410,6 +433,7 @@ def capture_records(
                         'name': name,
                         'value': serialized,
                         'error': None,
+                        'depth': depth,
                     }
                     if iso_flag is True:
                         ev['isolated'] = True
@@ -507,20 +531,26 @@ def capture_records(
                 perturb_spec=perturb_spec,
                 old_checkpoints=old_cps,
             )
+            state.input_id = rec['id']
             active_state[0] = state
             arg = copy.deepcopy(rec[input_field])
             if tracer is not None:
                 sys.settrace(tracer)
             try:
                 entry_fn(arg)
+            except _NestedCallAbort:
+                pass
             except Exception as exc:
                 if not state.error_recorded:
-                    state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc)})
+                    state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc), 'depth': 0})
                     state.error_recorded = True
             finally:
                 if tracer is not None:
                     sys.settrace(None)
                 active_state[0] = None
+            # Checked after the run too, in case the code caught the abort with a bare except.
+            if state.abort is not None:
+                raise CheckpointsError(state.abort)
 
             results.append({
                 'id': rec['id'],
@@ -536,6 +566,30 @@ def capture_records(
                 setattr(parent, attr_name, original)
             except Exception:
                 pass
+
+
+def _refuse_nested_old_capture(path: str, old_records: list[dict[str, Any]]) -> None:
+    """An isolated sweep feeds each stage the previous stage's old value, which is only its input when stages do
+    not call each other. Refuse an old capture that nests, or that cannot show whether it does."""
+    nested: tuple[Any, str, Any] | None = None
+    for rec in old_records:
+        for cp in rec.get('checkpoints') or []:
+            depth = cp.get('depth')
+            if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
+                raise CheckpointsError(
+                    f'{path}: input {rec.get("id")!r} event {cp.get("name")!r} has no valid "depth" (a whole number 0 or more), so this old capture '
+                    'cannot show whether its stages call each other. Capture the old side again with this '
+                    'capture_py.py, then run the isolated sweep again'
+                )
+            if depth > 0 and nested is None:
+                nested = (rec.get('id'), str(cp.get('name')), depth)
+    if nested is not None:
+        rec_id, name, depth = nested
+        raise CheckpointsError(
+            f'{path}: input {rec_id!r} stage {name!r} ran inside another checkpointed call (depth {depth}), so the '
+            'old pipeline nests and an isolated sweep cannot feed its stages. Add "isolation": "none" to '
+            'checkpoints.json, skip isolated/, and make sure directed/ reaches every stage instead'
+        )
 
 
 def _check_verify_stamp(contract_path: str | Path, c_sha: str) -> str:
@@ -596,11 +650,18 @@ def main(argv: list[str] | None = None) -> int:
         isolated_from_sha: str | None = None
         not_isolated: dict[str, str] = {}
         if args.isolated_from:
+            if contract.get('isolation') == 'none':
+                raise CheckpointsError(
+                    f'{args.contract} sets "isolation": "none" because its stages call each other, so it has no '
+                    'isolated sweep: leave out isolated/ and cover every stage in directed/ instead'
+                )
             isolated_from_sha = sha256_file(args.isolated_from)
             old_records = load_jsonl(args.isolated_from)
+            _refuse_nested_old_capture(args.isolated_from, old_records)
             isolated_from_map = {r['id']: r.get('checkpoints', []) for r in old_records}
         cov_data: dict[str, Any] | None = None if args.no_coverage else {}
-        env_perturb = parse_perturb_spec(os.environ.get('CHECKPOINTS_PERTURB'))
+        env_perturb = parse_perturb_spec(os.environ.get('CHECKPOINTS_PERTURB'),
+                                         {cp['name'] for cp in contract['checkpoints']})
         cov_base: Path | None = Path(args.path[0]).resolve() if args.path else None
         if cov_base is None:
             stamp_file = verify_stamp_path(args.contract)
