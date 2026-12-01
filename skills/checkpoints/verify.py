@@ -20,7 +20,6 @@ Exit 0 if every checkpoint is OK, 1 if any check fails, 2 on usage/input error.
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import os
 from pathlib import Path
@@ -30,7 +29,6 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
-import xml.etree.ElementTree as ET
 
 from capture_py import capture_records
 from common import (
@@ -47,58 +45,6 @@ from common import (
     verify_stamp_path,
 )
 from join import check_pair, exact_equal
-
-
-def perturb_value(value: Any) -> Any:
-    """Apply a deterministic, type-aware perturbation to a checkpoint return value."""
-    if isinstance(value, bool):
-        return not value
-    if isinstance(value, (int, float)):
-        return value + 1
-    if isinstance(value, str):
-        return value + 'x'
-    if isinstance(value, bytes):
-        return value + b'x'
-    if isinstance(value, bytearray):
-        return bytearray(value) + b'x'
-    if isinstance(value, list):
-        return value[:-1] if value else ['__perturbed__']
-    if isinstance(value, tuple):
-        return value[:-1] if value else ('__perturbed__',)
-    if isinstance(value, dict):
-        out = dict(value)
-        if out:
-            drop_key = sorted(out.keys(), key=str)[-1]
-            del out[drop_key]
-        else:
-            out['__perturbed__'] = 1
-        return out
-    if isinstance(value, set):
-        out_set = set(value)
-        if out_set:
-            out_set.remove(sorted(out_set, key=repr)[-1])
-        else:
-            out_set.add('__perturbed__')
-        return out_set
-    if isinstance(value, frozenset):
-        if value:
-            drop = sorted(value, key=repr)[-1]
-            return frozenset(x for x in value if x != drop)
-        return frozenset({'__perturbed__'})
-    if value is None:
-        return '__perturbed__'
-    if isinstance(value, ET.Element):
-        cloned = copy.deepcopy(value)
-        cloned.attrib['__perturbed__'] = '1'
-        return cloned
-    try:
-        cloned = copy.copy(value)
-        if hasattr(cloned, '__dict__'):
-            setattr(cloned, '__perturbed__', 1)
-            return cloned
-    except Exception:
-        pass
-    return '__perturbed__'
 
 
 def _find_nondeterministic(run1: list[dict[str, Any]], run2: list[dict[str, Any]], contract_names: Any = ()) -> dict[str, list[str]]:
@@ -329,14 +275,10 @@ def verify_contract(
             })
             continue
 
-        capture_spec = cp.get('capture', 'return')
-        use_snapshot_perturb = capture_spec != 'return' or bool(cp.get('view')) or bool(cp.get('ignore'))
-        if use_snapshot_perturb:
-            perturbed = capture_records(contract, inputs, perturb_serialized={cp_name: perturb_value})
-            p_mode = 'recorded'
-        else:
-            perturbed = capture_records(contract, inputs, perturb={cp_name: perturb_value})
-            p_mode = 'live'
+        # The same route verify.py --cmd takes through capture_py.py's CHECKPOINTS_PERTURB.
+        mode_out: dict[str, str] = {}
+        perturbed = capture_records(contract, inputs, perturb_spec=(cp_name, None), perturb_mode_out=mode_out)
+        p_mode = mode_out.get('mode', 'recorded')
         results.append(_evaluate_perturbed(contract, cp, clean1, perturbed, len(inputs), perturbation=p_mode))
 
     ok = all(r['status'] == 'OK' for r in results) and not nondet

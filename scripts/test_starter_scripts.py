@@ -4467,6 +4467,289 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(meta['records'], 2)
         self.assertEqual(meta['entry_check'], {'checked': 2, 'disagreements': ['x2']})
 
+    def _cmd_pipe(self, name: str, parse_src: str, total_src: str, *, parse_ignore: list[str] | None = None,
+                  run_src: str = 'def run(x):\n    return total(parse(x))\n') -> tuple[Path, Path, Path]:
+        """A two-stage `pipe` package, its contract and inputs under self.root/name. Returns (pkg, contract, inputs)."""
+        pkg = self.write_pkg(f'{name}/src', {'pipe/__init__.py': parse_src + total_src + run_src})
+        parse_cp: dict = {'name': 'parse', 'target': 'pipe.parse', 'why': 'Parses the input'}
+        if parse_ignore:
+            parse_cp['ignore'] = parse_ignore
+        contract = self.root / name / 'checkpoints.json'
+        contract.write_text(json.dumps({'entry': 'pipe.run', 'input': 'x', 'checkpoints': [
+            parse_cp, {'name': 'total', 'target': 'pipe.total', 'why': 'Totals the parsed value'}]}), encoding='utf-8')
+        inputs = self.write_jsonl(f'{name}/inputs.jsonl', [{'id': f'i{x}', 'x': x} for x in (1, 2, 3)])
+        return pkg, contract, inputs
+
+    def _capture_env(self, contract: Path, inputs: Path, pkg: Path, out: Path, *, perturb: str | None = None,
+                     env_contract: str | None = None, contract_only: bool = False,
+                     extra: tuple[str, ...] = ()) -> tuple[int, list | None, dict]:
+        # env_contract sets what verify.py --cmd exports: CHECKPOINTS_CONTRACT, _INPUTS and _OUT.
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+        if perturb is not None:
+            env['CHECKPOINTS_PERTURB'] = perturb
+        if env_contract is not None:
+            env['CHECKPOINTS_CONTRACT'] = env_contract
+            if not contract_only:
+                env['CHECKPOINTS_INPUTS'] = str(inputs)
+                env['CHECKPOINTS_OUT'] = str(out)
+        proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                               '--path', str(pkg), '-o', str(out), *extra], env=env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return proc.returncode, None, {}
+        first = json.loads(out.read_text(encoding='utf-8').splitlines()[0])
+        meta = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
+        return 0, [[c['name'], c['value']] for c in first['checkpoints']], meta
+
+    def test_capture_py_live_perturb_forwards_returned_value(self) -> None:
+        # R1: a plain return stage is perturbed live, so the next stage computes from the perturbed value.
+        pkg, contract, inputs = self._cmd_pipe('live', 'def parse(x):\n    return x + 1\n',
+                                               'def total(y):\n    return y * 2\n')
+        out = self.root / 'live' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', 3], ['total', 6]])
+        self.assertEqual(meta.get('perturb_mode'), 'live')
+        # A dict return drops its last key live, and total sums what is left.
+        pkg2, contract2, inputs2 = self._cmd_pipe('live_dict', 'def parse(x):\n    return {"a": x, "b": 1}\n',
+                                                  'def total(d):\n    return sum(d.values())\n')
+        out2 = self.root / 'live_dict' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract2, inputs2, pkg2, out2, perturb='parse', env_contract=str(contract2))
+        self.assertEqual((code, values, meta.get('perturb_mode')), (0, [['parse', {'a': 1}], ['total', 1]], 'live'))
+        # R3: no perturbation, no perturb_mode field.
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, env_contract=str(contract))
+        self.assertEqual((code, values), (0, [['parse', 2], ['total', 4]]))
+        self.assertNotIn('perturb_mode', meta)
+
+    def test_capture_py_ignore_stage_perturbs_recorded_value_only(self) -> None:
+        # R2: with ignore, only the recorded value changes and later stages are unaffected.
+        pkg, contract, inputs = self._cmd_pipe('rec', 'def parse(x):\n    return {"a": x, "b": 1}\n',
+                                               'def total(d):\n    return sum(d.values())\n', parse_ignore=['b'])
+        out = self.root / 'rec' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
+        self.assertEqual((code, values, meta.get('perturb_mode')), (0, [['parse', {}], ['total', 2]], 'recorded'))
+
+    def test_capture_py_run_by_verify_cmd_needs_no_stamp(self) -> None:
+        # R4: CHECKPOINTS_CONTRACT naming this contract (as verify.py --cmd sets it) drops the stamp requirement.
+        pkg, contract, inputs = self._cmd_pipe('env', 'def parse(x):\n    return x + 1\n',
+                                               'def total(y):\n    return y * 2\n')
+        out = self.root / 'env' / 'out.jsonl'
+        # The same file through a different spelling of its path still counts.
+        other_spelling = str(contract.parent / '..' / 'env' / 'checkpoints.json')
+        code, _, meta = self._capture_env(contract, inputs, pkg, out, env_contract=other_spelling)
+        self.assertEqual(code, 0)
+        self.assertNotIn('unverified', meta)
+        self.assertIsNone(meta['verify_stamp_sha'])
+        # R6b: an explicit --unverified is still recorded.
+        code, _, meta = self._capture_env(contract, inputs, pkg, out, env_contract=str(contract), extra=('--unverified',))
+        self.assertEqual((code, meta.get('unverified')), (0, True))
+        # R5: a manual run, or one naming another contract, still refuses without a stamp.
+        self.assertEqual(self._capture_env(contract, inputs, pkg, out)[0], 2)
+        # A hand-set CHECKPOINTS_CONTRACT alone is not a verify.py --cmd run, nor are other inputs or output.
+        self.assertEqual(self._capture_env(contract, inputs, pkg, out, env_contract=str(contract), contract_only=True)[0], 2)
+        for other_inputs, other_out in ((self.root / 'x.jsonl', out), (inputs, self.root / 'x.jsonl')):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+            env.update(CHECKPOINTS_CONTRACT=str(contract), CHECKPOINTS_INPUTS=str(other_inputs),
+                       CHECKPOINTS_OUT=str(other_out))
+            proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                                   '--path', str(pkg), '-o', str(out)], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+        elsewhere = self.root / 'elsewhere.json'
+        elsewhere.write_text(contract.read_text(encoding='utf-8'), encoding='utf-8')
+        self.assertEqual(self._capture_env(contract, inputs, pkg, out, env_contract=str(elsewhere))[0], 2)
+        # R6: --unverified on a manual run.
+        code, _, meta = self._capture_env(contract, inputs, pkg, out, extra=('--unverified',))
+        self.assertEqual((code, meta.get('unverified')), (0, True))
+        # R7: a passing stamp is recorded with or without CHECKPOINTS_CONTRACT.
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(pkg)).returncode, 0)
+        for env_contract in (None, str(contract)):
+            code, _, meta = self._capture_env(contract, inputs, pkg, out, env_contract=env_contract)
+            self.assertEqual(code, 0)
+            self.assertIsNotNone(meta['verify_stamp_sha'])
+            self.assertNotIn('unverified', meta)
+
+    def _verify_modes(self, contract: Path, inputs: Path, pkg: Path) -> dict[str, dict[str, tuple[str, str]]]:
+        """verify.py's (status, perturbation) per checkpoint under --path and under --cmd around capture_py.py."""
+        cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {pkg} -o {{out}}'
+        out = {}
+        for route, flags in (('path', ('--path', str(pkg))), ('cmd', ('--cmd', cmd))):
+            v = self.run_tool('verify.py', str(contract), str(inputs), *flags, '--json', '--no-write')
+            self.assertIn(v.returncode, (0, 1), v.stderr)
+            out[route] = {c['name']: (c['status'], c.get('perturbation')) for c in json.loads(v.stdout)['checkpoints']}
+        return out
+
+    def test_capture_py_tuple_stage_live_under_path_and_cmd(self) -> None:
+        # One Python perturber: a tuple return is live under --path and under --cmd alike.
+        pkg, contract, inputs = self._cmd_pipe('tup', 'def parse(x):\n    return (x, 1)\n',
+                                               'def total(t):\n    return sum(t) * 2\n')
+        modes = self._verify_modes(contract, inputs, pkg)
+        self.assertEqual(modes['path'], {'parse': ('OK', 'live'), 'total': ('OK', 'live')})
+        self.assertEqual(modes['cmd'], modes['path'])
+
+    def test_capture_py_non_finite_float_stage_is_recorded_and_visible(self) -> None:
+        # NaN + 1 is still NaN, so a non-finite float is perturbed in the recording, under both routes.
+        pkg, contract, inputs = self._cmd_pipe('nan', 'def parse(x):\n    return float("nan") if x == 2 else float("inf")\n',
+                                               'def total(y):\n    return y if y == y else -1.0\n')
+        modes = self._verify_modes(contract, inputs, pkg)
+        self.assertEqual(modes['cmd']['parse'], ('OK', 'recorded'))
+        self.assertEqual(modes['path']['parse'], ('OK', 'recorded'))
+        out = self.root / 'nan' / 'out.jsonl'
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+        proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                               '--path', str(pkg), '-o', str(out), '--unverified'],
+                              env=dict(env, CHECKPOINTS_PERTURB='parse'), capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        second = json.loads(out.read_text(encoding='utf-8').splitlines()[1])
+        self.assertEqual([c['value'] for c in second['checkpoints']], ['nanx', -1.0])
+
+    def test_capture_py_isolated_sweep_keeps_perturbation_recorded(self) -> None:
+        # A live dict perturbation would give total an argument without "b", so isolation would refuse it.
+        pkg, contract, inputs = self._cmd_pipe('iso', 'def parse(x):\n    return {"a": x, "b": 1}\n',
+                                               'def total(d):\n    return d["a"] + d.get("b", 0)\n')
+        old = self.root / 'iso' / 'old.jsonl'
+        code, _, _ = self._capture_env(contract, inputs, pkg, old, extra=('--unverified',))
+        self.assertEqual(code, 0)
+        out = self.root / 'iso' / 'iso.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse',
+                                               extra=('--unverified', '--isolated-from', str(old)))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', {'a': 1}], ['total', 2]])
+        self.assertEqual(meta.get('perturb_mode'), 'recorded')
+        self.assertEqual([n['name'] for n in meta['not_isolated']], ['parse'])
+        first = json.loads(out.read_text(encoding='utf-8').splitlines()[0])
+        self.assertTrue(first['checkpoints'][1]['isolated'])
+
+    def test_capture_py_perturb_mode_only_when_something_was_perturbed(self) -> None:
+        pkg, contract, inputs = self._cmd_pipe('none', 'def parse(x):\n    return x + 1\n',
+                                               'def total(y):\n    return y * 2\n')
+        out = self.root / 'none' / 'out.jsonl'
+        for spec in ('parse#3', 'missing'):
+            code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb=spec, env_contract=str(contract))
+            self.assertEqual((code, values), (0, [['parse', 2], ['total', 4]]))
+            self.assertNotIn('perturb_mode', meta, spec)
+        code, _, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse#1', env_contract=str(contract))
+        self.assertEqual((code, meta.get('perturb_mode')), (0, 'live'))
+
+    def test_perturbation_reaches_stages_after_a_caught_stage_error(self) -> None:
+        # parse raises on input 1 and run() catches it; total still runs there. Perturbing that total
+        # must still change the real value, so the leak into input 2's parse is caught under both routes.
+        pkg, contract, inputs = self._cmd_pipe(
+            'caught', '_last = [0]\ndef parse(x):\n    if x == 1:\n        raise ValueError("bad")\n    return x + _last[0]\n',
+            'def total(y):\n    return y * 2\n',
+            run_src='def run(x):\n    try:\n        p = parse(x)\n    except ValueError:\n        p = 0\n'
+                    '    t = total(p)\n    _last[0] = t\n    return t\n')
+        inputs = self.write_jsonl('caught/inputs.jsonl', [{'id': 'i1', 'x': 1}, {'id': 'i2', 'x': 2}])
+        modes = self._verify_modes(contract, inputs, pkg)
+        for route in ('path', 'cmd'):
+            self.assertEqual(modes[route]['total'], ('NOT LOCALIZED', 'live'), route)
+
+    def test_live_set_perturbation_ignores_hash_seed(self) -> None:
+        # The element dropped from a set is the last one in serialized order, whatever PYTHONHASHSEED is.
+        code = textwrap.dedent(f"""
+            import sys
+            sys.path.insert(0, {str(CHECKPOINTS)!r})
+            from capture_py import perturb_live_value
+            from common import canonical_json, serialize
+            value, live = perturb_live_value(frozenset({{frozenset({{'a', 'z'}}), frozenset({{'b', 'y'}})}}))
+            print(canonical_json(serialize(value)), live)
+        """)
+        seen = set()
+        for seed in ('0', '1', '2'):
+            proc = subprocess.run([sys.executable, '-c', code], env=dict(os.environ, PYTHONHASHSEED=seed),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            seen.add(proc.stdout.strip())
+        self.assertEqual(seen, {'[["a","z"]] True'})
+
+    def test_live_perturbation_that_changes_nothing_falls_back_to_recorded(self) -> None:
+        # NaN != NaN, so dropping it from a frozenset leaves the set as it was: record the change instead.
+        pkg, contract, inputs = self._cmd_pipe('nanset', 'def parse(x):\n    return frozenset({float("nan")})\n',
+                                               'def total(s):\n    return len(s)\n')
+        out = self.root / 'nanset' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', []], ['total', 1]])
+        self.assertEqual(meta.get('perturb_mode'), 'recorded')
+
+    def test_live_set_perturbation_tie_falls_back_to_recorded_under_any_seed(self) -> None:
+        # "nan" and NaN serialize alike, so which one sorts last would come from iteration order:
+        # a tie at the last place is perturbed in the recording, the same under every hash seed.
+        pkg, contract, inputs = self._cmd_pipe('tie', 'def parse(x):\n    return frozenset({"nan", float("nan")})\n',
+                                               'def total(s):\n    return len(s)\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CHECKPOINTS_')}
+        seen = set()
+        for seed in ('0', '1', '2', '3', '4', '5'):
+            out = self.root / 'tie' / f'out{seed}.jsonl'
+            proc = subprocess.run([sys.executable, str(CHECKPOINTS / 'capture_py.py'), str(contract), str(inputs),
+                                   '--path', str(pkg), '-o', str(out), '--unverified'],
+                                  env=dict(env, PYTHONHASHSEED=seed, CHECKPOINTS_PERTURB='parse'),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            meta = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
+            seen.add((out.read_text(encoding='utf-8'), meta.get('perturb_mode')))
+        self.assertEqual(len(seen), 1, seen)
+        recording, mode = seen.pop()
+        self.assertEqual(mode, 'recorded')
+        first = json.loads(recording.splitlines()[0])
+        self.assertEqual([c['value'] for c in first['checkpoints']], [['nan'], 2])
+
+    def test_live_set_perturbation_orders_elements_at_recorded_depth(self) -> None:
+        # With max_depth 1 the tuple is recorded as "<max_depth:tuple>", which sorts before "a",
+        # so "a" is the element to drop (at depth 0 the tuple, [1], would sort last instead).
+        pkg, contract, inputs = self._cmd_pipe('depth', 'def parse(x):\n    return frozenset({(1,), "a"})\n',
+                                               'def total(s):\n    return len(s)\n')
+        data = json.loads(contract.read_text(encoding='utf-8'))
+        contract.write_text(json.dumps({**data, 'serialize': {'max_depth': 1}}), encoding='utf-8')
+        out = self.root / 'depth' / 'out.jsonl'
+        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
+        self.assertEqual(code, 0)
+        self.assertEqual(values, [['parse', ['<max_depth:tuple>']], ['total', 1]])
+        self.assertEqual(meta.get('perturb_mode'), 'live')
+
+    def test_verify_cmd_wrapping_capture_py_is_live_without_bootstrap_stamp(self) -> None:
+        # verify.py --cmd around capture_py.py, with no earlier stamp, localizes both stages live,
+        # catches a leak between inputs, and the resulting capture passes the audit.
+        parse_src, total_src = 'def parse(x):\n    return x + 1\n', 'def total(y):\n    return y * 2\n'
+        pkg, contract, inputs = self._cmd_pipe('e2e', parse_src, total_src)
+        run_dir = contract.parent
+        cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {pkg} -o {{out}}'
+        self.assertFalse(Path(f'{contract}.verified.json').exists())
+        v = self.run_tool('verify.py', str(contract), str(inputs), '--cmd', cmd, '--json')
+        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        rows = {c['name']: (c['status'], c['perturbation']) for c in json.loads(v.stdout)['checkpoints']}
+        self.assertEqual(rows, {'parse': ('OK', 'live'), 'total': ('OK', 'live')})
+
+        # Leaky: each input's parse adds the previous input's total.
+        leak_pkg, leak_contract, leak_inputs = self._cmd_pipe(
+            'e2e_leak', '_last = [0]\ndef parse(x):\n    return x + 1 + _last[0]\n', total_src,
+            run_src='def run(x):\n    t = total(parse(x))\n    _last[0] = t\n    return t\n')
+        leak_cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {leak_pkg} -o {{out}}'
+        v_leak = self.run_tool('verify.py', str(leak_contract), str(leak_inputs), '--cmd', leak_cmd, '--json')
+        self.assertEqual(v_leak.returncode, 1, v_leak.stdout + v_leak.stderr)
+        leak_rows = {c['name']: c for c in json.loads(v_leak.stdout)['checkpoints']}
+        self.assertEqual(leak_rows['total']['status'], 'NOT LOCALIZED')
+        self.assertEqual(leak_rows['total']['perturbation'], 'live')
+        self.assertEqual(leak_rows['total']['first_diff_stage'], 'parse')
+
+        # Capture old (the stamped command) and a new side with a bug at total, then audit.
+        new_pkg = self.write_pkg('e2e_new', {'pipe/__init__.py': parse_src + 'def total(y):\n    return y * 3\n'
+                                             + 'def run(x):\n    return total(parse(x))\n'})
+        old_out, new_out, sweep = run_dir / 'old.jsonl', run_dir / 'new.jsonl', run_dir / 'sweep.jsonl'
+        cap_old = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '-o', str(old_out))
+        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
+        cap_new = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_pkg), '-o', str(new_out))
+        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
+        self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract),
+                                       '--inputs', str(inputs), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                            capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        fp_data = json.loads(fp.stdout)
+        self.assertEqual({g['key'].split(' | ', 1)[0] for g in fp_data['groups']}, {'total'})
+        self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
+        aud = self.run_tool('audit.py', str(run_dir))
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        self.assertIn('AUDIT PASS', aud.stdout.splitlines()[-1])
+
     def test_capture_py_isolated_from_unmasks_later_stage_bug(self) -> None:
         old_src = '''
             def s1(x):

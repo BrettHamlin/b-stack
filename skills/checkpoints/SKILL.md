@@ -63,6 +63,7 @@ Inputs are JSONL, one object per line with a string `id`, the field named by `in
   - `ignore` (optional): field paths to drop after serialization (dot-separated segments, `*` for any dict key, `[]` for list items, e.g. `"items[].timestamp"`, `"*.secret"`).
 - `ignore` (optional, top level): paths dropped at every checkpoint before per-checkpoint `ignore`. Use it for noise that rides along with an object from stage to stage (ids, caches, timestamps), **noting that a top-level `ignore` disables isolated-stage feeding for every stage** (prefer per-stage `ignore` where you want later stages isolated).
 - `serialize`: optional `{"max_depth": N}` (default `6`).
+- `sweep_paths` (optional, top level): repo paths the contract covers; full-send's gate reads it to require a regression sweep only when one changes. The checkpoint tools ignore it.
 
 Cross-language limits:
 - Integers above `2^53`: IEEE-754 doubles (e.g. TypeScript `number`) round integers past `2^53`; `record.ts` writes the exact digits the double holds so a rounding difference surfaces rather than hiding behind shortest-form printing.
@@ -139,7 +140,7 @@ All recorders obey [FORMAT.md](FORMAT.md): compact canonical JSONL with code-poi
 python3 <this skill's folder>/capture_py.py run/checkpoints.json run/inputs.jsonl --path src -o run/old.jsonl
 ```
 
-Refuses to run without a passing `<contract>.verified.json` matching the contract hash (unless `--unverified`, which `audit.py` rejects). Records `entry_check` and line/branch `coverage` (`audit.py` independently measures and verifies coverage for `verify.py --path` runs; every `--cmd` old side, including one running `capture_py`, is disclosed as command-reported or not recorded). Works for a Python new side as well by pointing `--path` at the new source. Monkeypatches module/class attributes and package-level imports (`from mod import fn`); closures and C extensions cannot be patched.
+Refuses to run without a passing `<contract>.verified.json` matching the contract hash (unless `--unverified`, which `audit.py` rejects). Records `entry_check` and line/branch `coverage` (`audit.py` independently measures and verifies coverage for `verify.py --path` runs; every `--cmd` old side, including one running `capture_py`, is disclosed as command-reported or not recorded). Works for a Python new side as well by pointing `--path` at the new source. To stamp a Python old side with `verify.py --cmd`, wrap this same command (`--path` and `-o {out}` included); no earlier stamp is needed, since `capture_py.py` sees `CHECKPOINTS_CONTRACT`, `CHECKPOINTS_INPUTS` and `CHECKPOINTS_OUT` naming its own files. Stages are perturbed as under `--path`: plain return stages `live`; stages with `capture: "arg:..."`, `view` or `ignore`, and non-finite floats, `recorded`. Monkeypatches module/class attributes and package-level imports (`from mod import fn`); closures and C extensions cannot be patched.
 
 ### TypeScript (`record.ts`)
 
