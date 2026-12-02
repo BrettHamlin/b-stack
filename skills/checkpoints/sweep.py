@@ -98,10 +98,14 @@ for target in sys.argv[4:]:
     parts = [p for p in target.split('.') if p]
     entry = {'module_file': None, 'defined': None, 'error': 'no such module'}
     for i in range(len(parts), 0, -1):
+        mod_name = '.'.join(parts[:i])
         try:
-            obj = importlib.import_module('.'.join(parts[:i]))
-        except ImportError:
-            continue
+            obj = importlib.import_module(mod_name)
+        except ModuleNotFoundError as e:
+            if e.name == mod_name or (e.name and mod_name.startswith(e.name + '.')):
+                continue
+            entry['error'] = f'import error: {type(e).__name__}: {e}'
+            break
         except Exception as e:
             entry['error'] = f'import error: {type(e).__name__}: {e}'
             break
@@ -319,7 +323,12 @@ def check_targets(plan: Plan, checkout: Path, python_path: Path, side: str) -> N
             raise Failed(f'{target} resolves outside the {side} checkout ({module_file}), so the {side} side would '
                          f'not run the code in {checkout}; check --python-path and the contract\'s targets')
         if info.get('error'):
-            raise Failed(f'the {side} side cannot import {target} from {python_path}: {info["error"]}')
+            err = info['error']
+            missing = err == 'no such module' or err.startswith('AttributeError:')
+            hint = (f'. If {target} is new on this branch, land it in a separate PR to {plan.base}, '
+                    f'run `git fetch origin {plan.base}`, and rebase first (the old side runs the merge-base with '
+                    f'origin/{plan.base})') if (side == 'old' and missing) else ''
+            raise Failed(f'the {side} side cannot import {target} from {python_path}: {err}{hint}')
         defined = info.get('defined')
         if not defined:
             raise Failed(f'cannot tell which file defines {target} on the {side} side, so the sweep cannot show it '

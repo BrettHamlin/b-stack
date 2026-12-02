@@ -1,5 +1,10 @@
 {
-  "sweep_paths": ["skills/fingerprint/fingerprint.py"],
+  "sweep_paths": [
+    "skills/fingerprint/fingerprint.py",
+    "skills/fingerprint/fp_entry.py"
+  ],
+  "sweep_samples": "skills/fingerprint/compare_versions/sweep_samples.jsonl",
+  "sweep_probes": "skills/fingerprint/compare_versions/sweep_probes.jsonl",
   "entry": "fp_entry.run_batch",
   "input": "batch",
   "isolation": "none",

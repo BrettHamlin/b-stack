@@ -12575,6 +12575,49 @@ class SweepTests(unittest.TestCase):
         keys = [k for g in self.groups(work, 'run') for k in g['keys']]
         self.assertTrue(any(k.startswith('bucket | b | changed | ') for k in keys), keys)
 
+    def test_old_side_missing_target_tells_caller_to_merge_to_base_first(self) -> None:
+        # An entry module added only on the branch cannot be imported from the merge-base; the error names origin/main.
+        repo = self.make_repo('flat')
+        (repo / 'src/new_entry.py').write_text('import calc\n\ndef run(x):\n    return calc.run(x)\n', encoding='utf-8')
+        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
+        contract['entry'] = 'new_entry.run'
+        (repo / 'checkpoints.json').write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+        self.git(repo, 'add', 'src/new_entry.py', 'checkpoints.json')
+        self.git(repo, 'commit', '-qm', 'add branch-only entry')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('the old side cannot import new_entry.run', proc.stderr)
+        self.assertIn('. If new_entry.run is new on this branch, land it in a separate PR to main, '
+                      'run `git fetch origin main`, and rebase first (the old side runs the merge-base with '
+                      'origin/main)', proc.stderr)
+        self.assertFalse(work.exists())
+
+        # When the new side itself fails to import a missing target, the old-side merge-first hint is not added.
+        self.git(repo, 'reset', '--hard', 'origin/main')
+        calc_py = (repo / 'src/calc/__init__.py').read_text(encoding='utf-8')
+        (repo / 'src/calc/__init__.py').write_text(calc_py.replace('def total(', 'def total_renamed('), encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'rename stage on branch only')
+        proc2 = self.sweep(repo, self.root / 'work2')
+        self.assertEqual(proc2.returncode, 2, proc2.stdout + proc2.stderr)
+        self.assertIn('the new side cannot import calc.total', proc2.stderr)
+        self.assertNotIn('land it in a separate PR', proc2.stderr)
+
+        # When an existing old-side module fails to import a missing dependency, surface the import error without the hint.
+        calc_init = repo / 'src/calc/__init__.py'
+        self.git(repo, 'checkout', '-q', 'main')
+        calc_init.write_text('import nonexistent_dep_xyz\n' + calc_py, encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'add missing dep on main')
+        self.git(repo, 'push', '-q', 'origin', 'main')
+        self.git(repo, 'checkout', '-q', 'feature')
+        self.git(repo, 'reset', '--hard', 'origin/main')
+        (repo / 'README').write_text('changed\n', encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'touch readme')
+        proc3 = self.sweep(repo, self.root / 'work3')
+        self.assertEqual(proc3.returncode, 2, proc3.stdout + proc3.stderr)
+        self.assertIn('import error: ModuleNotFoundError', proc3.stderr)
+        self.assertNotIn('land it in a separate PR', proc3.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
