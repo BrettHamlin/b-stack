@@ -42,9 +42,6 @@ HERE = Path(__file__).resolve().parent
 FP_SCRIPT = HERE.parent / 'fingerprint' / 'fingerprint.py'
 VERIFY_SCRIPT = HERE / 'verify.py'
 
-# The only recorders that may leave depth out. An old side from one of them cannot show whether its stages nest,
-# so the hand-back has no isolated sweep; any other recorder (capture_py.py, a custom one) must write depth.
-NO_DEPTH_RECORDERS = frozenset({'record.ts', 'record.swift', 'record.kt'})
 AUDITED_WARNING_TYPES = frozenset({'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'})
 _FP_MOD: Any = None
 
@@ -1025,11 +1022,6 @@ def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir
     depth_state = _old_depth_state(run_dir)
     old_meta, _ = _read_json(meta_path(run_dir / 'old.jsonl'))
     old_tool = old_meta.get('tool') if isinstance(old_meta, dict) else None
-    stamp, _ = _read_json(verify_stamp_path(run_dir / 'checkpoints.json'))
-    via_cmd = isinstance(stamp, dict) and bool(stamp.get('cmd'))
-    # A depth-less old side earns "no isolated sweep" only from a builtin recorder run through --cmd. The tool name
-    # is self-reported, so that grant is disclosed on the AUDIT PASS line and in --json.
-    no_depth = depth_state == 'none' and via_cmd and old_tool in NO_DEPTH_RECORDERS
     nested = _first_nested_event(run_dir)
     field_fix = ('add "isolation": "none" to checkpoints.json in run/ and directed/ (this changes the contract hash, '
                  'so run verify.py and the captures again), leave out isolated/, and make sure directed/ compares every '
@@ -1037,30 +1029,21 @@ def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir
     remove_field = ('Remove "isolation" from checkpoints.json in run/ and directed/ (this changes the contract hash, so '
                     'run verify.py and the captures again)')
 
-    # The one decision on whether this hand-back has no isolated sweep. A grant is valid only as
-    #   "nested":   the contract sets "isolation": "none" and run/ shows nesting, or
-    #   "no_depth": the field is not set and run/old.jsonl has no depth from record.ts, record.swift or record.kt.
-    # The NA check, the --json fields and the directed coverage rule all come from it; anything else gets no NA.
+    # The one decision on whether this hand-back has no isolated sweep: valid only when the contract sets
+    # "isolation": "none" and run/ shows nesting ("nested"). Anything else gets no NA.
     grant: tuple[str, str | None, str] | None = None
     if depth_state == 'mixed':
         add('isolation', 'FAIL',
-            'some events in run/old.jsonl have "depth" and some do not, so it is malformed: capture_py.py writes depth '
-            'on every event, and another recorder writes it on every event or on none. Capture the old side again')
-    elif depth_state == 'none' and not no_depth:
+            'some events in run/old.jsonl have "depth" and some do not, so it is malformed: every recorder must write '
+            'depth on every event. Recopy the recorder and recapture the old side')
+    elif depth_state == 'none':
         add('isolation', 'FAIL',
-            f'run/old.jsonl has no "depth", and its old side was recorded by {old_tool or "an unnamed recorder"!r}, '
-            'which is not record.ts, record.swift or record.kt run through verify.py --cmd: this recorder must write '
-            'depth (0 on a flat contract) on every event, so the hand-back can tell whether an isolated sweep can '
-            'feed its stages. capture_py.py writes it; a custom recorder that writes it can run isolated/ through its '
-            'own harness')
+            f'run/old.jsonl has no "depth" (old side recorded by {old_tool or "an unnamed recorder"!r}): every '
+            'recorder must write depth (0 on a flat contract) on every event so the hand-back can tell whether an '
+            'isolated sweep can feed its stages. Recopy the current recorder (capture_py.py, record.ts, record.swift, '
+            'record.kt, or your custom recorder) and recapture the old side')
     elif isolation_none and nested is not None:
         grant = ('nested', None, 'checkpoints.json sets "isolation": "none" because its stages call each other')
-    elif isolation_none and no_depth:
-        add('isolation', 'FAIL',
-            '"isolation": "none" is only for contracts whose stages call each other, but run/ does not show that: '
-            f'run/old.jsonl has no "depth" (old side from {old_tool}) and run/new.jsonl shows no stage inside another. '
-            f'{remove_field}. An old side from {old_tool} already has no isolated sweep, since its depth is missing, '
-            'so the hand-back then only asks directed/ to compare every stage')
     elif isolation_none:
         markers = any(is_marker(cp) for rec in _jsonl(iso_dir / 'new.jsonl') for cp in rec.get('checkpoints') or [])
         if markers:
@@ -1075,9 +1058,6 @@ def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir
                 '"isolation": "none" is only for contracts whose stages call each other, but no stage in run/ ran '
                 'inside another (every depth in run/old.jsonl and run/new.jsonl is 0), so this contract is flat. '
                 f'{remove_field} and run the isolated sweep in isolated/')
-    elif no_depth:
-        grant = ('no_depth', old_tool, f'run/old.jsonl has no "depth" (old side from {old_tool}), so no isolated '
-                                       'sweep can be fed from it')
     elif nested is not None:
         fname, rec_id, what = nested
         add('isolation', 'FAIL',
@@ -1087,7 +1067,7 @@ def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir
     no_isolated_sweep = grant is not None
     why_none = grant[2] if grant else ''
     if grant:
-        state['na'] = (grant[0], grant[1], f'old side from {old_tool} writes no depth' if grant[0] == 'no_depth' else None)
+        state['na'] = (grant[0], grant[1], None)
         if iso_dir.exists():
             add('isolated', 'FAIL', f'{why_none}, so this hand-back has no isolated sweep: remove isolated/ ({iso_dir})')
         else:
@@ -1236,11 +1216,8 @@ def audit_handback(
 def format_report(result: dict[str, Any]) -> str:
     lines = [f'{c["status"]} {c["name"]}: {c["detail"]}' for c in result['checks']]
     unaudited = result.get('coverage_unaudited') or []
-    # A depth-less old side from a builtin recorder is taken at its self-reported tool name, so it is disclosed.
-    na_part = (f'isolation not applicable: {result["isolated_na_detail"]}'
-               if result.get('isolated_na_reason') == 'no_depth' else None)
-    if result['ok'] and (unaudited or na_part):
-        parts = [na_part] if na_part else []
+    if result['ok'] and unaudited:
+        parts = []
         for entry in unaudited:
             sweeps_s = ', '.join(entry['sweeps'])
             if entry['reason'] == 'reported_by_cmd':

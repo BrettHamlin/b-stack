@@ -5355,9 +5355,8 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual((proc.returncode, cps), (2, None))
         self.assertIn('has no valid "depth"', proc.stderr)
         self.assertIn('capture_py.py --isolated-from needs one that does', proc.stderr)
-        self.assertIn('A custom recorder must write depth (0 on a flat contract); it can then run isolated/ through its own harness', proc.stderr)
-        self.assertIn('For an old side from record.ts, record.swift or record.kt, leave out isolated/ and cover every stage in '
-                      'directed/; no "isolation" field is needed for those three', proc.stderr)
+        self.assertIn('Recopy the current recorder (capture_py.py, record.ts, record.swift, record.kt, or a custom '
+                      'recorder that writes depth — 0 on a flat contract) and recapture the old side', proc.stderr)
 
     def test_isolated_from_feeds_flat_pipelines_and_aborts_when_the_new_code_nests(self) -> None:
         old = 'def parse(x):\n    return x + 1\ndef total(y):\n    return y * 2\ndef run(x):\n    return total(parse(x))\n'
@@ -5761,6 +5760,120 @@ class CheckpointsTests(unittest.TestCase):
                 self.assertEqual(out['rep_all'], [['parse#1#1', 11], ['parse#1#2', 21]])
                 self.assertEqual(out['rep_occ'], [['parse#1#1', 10], ['parse#1#2', 21]])
                 self.assertEqual((out['old_lit'], out['old_lit_rep'], out['old_plain']), (False, False, True))
+
+    def test_recorders_depth_and_nested_flag(self) -> None:
+        """record.ts, record.swift and record.kt write depth on every event and record-level nested: true
+        (including nesting after an error stops recording), and their flat captures feed capture_py.py --isolated-from."""
+        ts_src = self.root / 'depth_ts.ts'
+        ts_out = self.root / 'depth_ts.jsonl'
+        ts_src.write_text(textwrap.dedent(f'''
+            import {{ begin, checkpoint, end, setOutput, stage }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            class Boom extends Error {{}}
+            setOutput({json.dumps(str(ts_out))});
+            begin("flat"); stage("parse", () => 11); stage("total", () => 22); end();
+            begin("nest"); stage("outer", () => {{ stage("inner", () => 5); checkpoint("leaf", 6); return 7; }}); end();
+            begin("err_nest"); try {{ stage("outer", () => stage("inner", () => {{ throw new Boom("x"); }})); }} catch {{}} end();
+            begin("err_then_nest"); try {{ stage("first", () => {{ throw new Boom("x"); }}); }} catch {{}} stage("outer", () => stage("inner", () => 1)); end();
+            begin("after"); stage("parse", () => 3); end();
+        '''), encoding='utf-8')
+
+        swift_dir = self._swift_test_cache_dir()
+        mod_cache = swift_dir / 'module-cache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        sw_out = self.root / 'depth_sw.jsonl'
+        sw_src = self.root / 'depth_sw.swift'
+        sw_src.write_text(textwrap.dedent(f'''
+            import Foundation
+            struct Boom: Error {{ let message: String }}
+            @main struct DepthSwift {{
+              static func main() throws {{
+                let rec = CheckpointRecorder.shared
+                try rec.setOutput({json.dumps(str(sw_out))})
+                rec.begin("flat"); rec.stage("parse") {{ 11 }}; rec.stage("total") {{ 22 }}; _ = try rec.end()
+                rec.begin("nest"); rec.stage("outer") {{ rec.stage("inner") {{ 5 }}; rec.checkpoint("leaf", 6); return 7 }}; _ = try rec.end()
+                rec.begin("err_nest"); do {{ _ = try rec.stage("outer") {{ () throws -> Int in try rec.stage("inner") {{ () throws -> Int in throw Boom(message: "x") }} }} }} catch {{}}; _ = try rec.end()
+                rec.begin("err_then_nest"); do {{ _ = try rec.stage("first") {{ () throws -> Int in throw Boom(message: "x") }} }} catch {{}}; rec.stage("outer") {{ rec.stage("inner") {{ 1 }} }}; _ = try rec.end()
+                rec.begin("after"); rec.stage("parse") {{ 3 }}; _ = try rec.end()
+              }}
+            }}
+        '''), encoding='utf-8')
+        sw_bin = self.root / 'depth_sw'
+        subprocess.run(['swiftc', '-module-cache-path', str(mod_cache), str(CHECKPOINTS / 'record.swift'), str(sw_src), '-o', str(sw_bin)], check=True)
+
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        kt_out = self.root / 'depth_kt.jsonl'
+        kt_src = self.root / 'depth_kt.kt'
+        kt_src.write_text(textwrap.dedent(f'''
+            class Boom(msg: String) : Exception(msg)
+            fun main() {{
+              val rec = CheckpointRecorder.shared
+              rec.setOutput({json.dumps(str(kt_out))})
+              rec.begin("flat"); rec.stage("parse") {{ 11 }}; rec.stage("total") {{ 22 }}; rec.end()
+              rec.begin("nest"); rec.stage("outer") {{ rec.stage("inner") {{ 5 }}; rec.checkpoint("leaf", 6); 7 }}; rec.end()
+              rec.begin("err_nest"); try {{ rec.stage("outer") {{ rec.stage<Int>("inner") {{ throw Boom("x") }} }} }} catch (_: Boom) {{}}; rec.end()
+              rec.begin("err_then_nest"); try {{ rec.stage<Int>("first") {{ throw Boom("x") }} }} catch (_: Boom) {{}}; rec.stage("outer") {{ rec.stage("inner") {{ 1 }} }}; rec.end()
+              rec.begin("after"); rec.stage("parse") {{ 3 }}; rec.end()
+            }}
+        '''), encoding='utf-8')
+        kt_jar = self.root / 'depth_kt.jar'
+        kotlin_tools.compile_kotlin([CHECKPOINTS / 'record.kt', kt_src], kt_jar)
+
+        expected = {
+            'flat': (False, [['parse', 0, None], ['total', 0, None]]),
+            'nest': (True, [['inner', 1, None], ['leaf', 1, None], ['outer', 0, None]]),
+            'err_nest': (True, [['inner', 1, 'Boom: x']]),
+            'err_then_nest': (True, [['first', 0, 'Boom: x']]),
+            'after': (False, [['parse', 0, None]]),
+        }
+        pkg = self.write_pkg('iso_feed_pkg', {
+            'pipe/__init__.py': 'def parse(x):\n    return x + 10\ndef total(y):\n    return y * 3\ndef run(x):\n    return total(parse(x))\n',
+        })
+        iso_contract = self.root / 'iso_feed_contract.json'
+        iso_contract.write_text(json.dumps({
+            'entry': 'pipe.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'pipe.parse', 'why': 'Parse'},
+                {'name': 'total', 'target': 'pipe.total', 'why': 'Total'},
+            ],
+        }), encoding='utf-8')
+        iso_inputs = self.write_jsonl('iso_feed_in.jsonl', [{'id': 'flat', 'x': 2}])
+
+        for label, cmd, out_file in [
+            ('record.ts', [pinned_node(), str(ts_src)], ts_out),
+            ('record.swift', [str(sw_bin)], sw_out),
+            ('record.kt', [str(kotlin_tools.java_bin()), '-jar', str(kt_jar)], kt_out),
+        ]:
+            with self.subTest(recorder=label):
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                recs = {r['id']: r for r in (json.loads(l) for l in out_file.read_text(encoding='utf-8').splitlines() if l)}
+                for rid, (exp_nested, exp_evs) in expected.items():
+                    r = recs[rid]
+                    self.assertEqual(r.get('nested', False), exp_nested, f'{label} {rid}: {r}')
+                    if not exp_nested:
+                        self.assertNotIn('nested', r)
+                    self.assertEqual([[c['name'], c['depth'], c['error']] for c in r['checkpoints']], exp_evs)
+                # Feed the flat record from this recorder into capture_py.py --isolated-from!
+                flat_old = self.root / f'flat_old_{label}.jsonl'
+                flat_old.write_text(json.dumps(recs['flat'], sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
+                iso_out = self.root / f'iso_new_{label}.jsonl'
+                iso = self.run_tool('capture_py.py', str(iso_contract), str(iso_inputs), '--path', str(pkg),
+                                    '--unverified', '--no-coverage', '--isolated-from', str(flat_old), '-o', str(iso_out))
+                self.assertEqual(iso.returncode, 0, iso.stderr)
+                iso_rec = json.loads(iso_out.read_text(encoding='utf-8').strip())
+                self.assertEqual([(c['name'], c['value'], c['isolated']) for c in iso_rec['checkpoints']],
+                                 [('parse', 12, False), ('total', 33, True)])
+                # And capture_py.py --isolated-from refuses the nested record from this recorder!
+                nest_old = self.root / f'nest_old_{label}.jsonl'
+                nest_old.write_text(json.dumps(recs['err_then_nest'], sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
+                ref = self.run_tool('capture_py.py', str(iso_contract), str(iso_inputs), '--path', str(pkg),
+                                    '--unverified', '--no-coverage', '--isolated-from', str(nest_old), '-o', str(self.root / f'ref_{label}.jsonl'))
+                self.assertEqual(ref.returncode, 2)
+                self.assertIn('"nested": true', ref.stderr)
 
     def test_record_ts_matches_python_error_names_and_contract_max_depth(self) -> None:
         # A JS subclass keeps name "Error" unless set, so errorText uses the class name like Python's type name.
@@ -6191,7 +6304,7 @@ class CheckpointsTests(unittest.TestCase):
 
     def _cmd_old_folder(self, folder: Path, rows: list[dict], old_dir: Path, new_dir: Path, cps: list[dict], strip: str) -> None:
         """A sweep whose old side comes from a --cmd recorder that writes no depth (strip='all'), or drops it from
-        the first event only (strip='first'), the way a TypeScript, Swift or Kotlin recorder might."""
+        the first event only (strip='first')."""
         rec = self.root / f'otherrec_{strip}.py'
         rec.write_text(textwrap.dedent(f"""
             import json, subprocess, sys, hashlib
@@ -6256,7 +6369,8 @@ class CheckpointsTests(unittest.TestCase):
         chk = next(c for c in data['checks'] if c['name'] == 'isolation')
         self.assertEqual(chk['status'], 'FAIL')
         self.assertIn("recorded by 'other_recorder'", chk['detail'])
-        self.assertIn('this recorder must write depth (0 on a flat contract)', chk['detail'])
+        self.assertIn('every recorder must write depth (0 on a flat contract)', chk['detail'])
+        self.assertIn('Recopy the current recorder', chk['detail'])
         self.assertNotIn('NA isolated', text)
         # depth on some events and not others is malformed, never flat.
         mixed = self.root / 'nodepth_mixed'
@@ -6268,9 +6382,9 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(chk['status'], 'FAIL')
         self.assertIn('some events in run/old.jsonl have "depth" and some do not', chk['detail'])
 
-    def _record_ts_old_work(self, tag: str, extra: dict | None = None) -> Path:
-        """run/ and directed/ for a flat contract whose old side is a TypeScript harness using the real record.ts
-        (tool "record.ts", no depth), run through verify.py --cmd; the new side is capture_py.py."""
+    def _record_ts_old_work(self, tag: str, extra: dict | None = None, *, with_isolated: bool = False) -> Path:
+        """run/, directed/ (and optionally isolated/) for a flat contract whose old side is a TypeScript harness
+        using the real record.ts (tool "record.ts", writing depth: 0), run through verify.py --cmd; the new side is capture_py.py."""
         node = pinned_node()
         harness = self.root / f'{tag}_harness.ts'
         harness.write_text(textwrap.dedent(f"""
@@ -6315,31 +6429,59 @@ class CheckpointsTests(unittest.TestCase):
                                  str(folder / 'sweep.jsonl')], capture_output=True, text=True, check=True)
             (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
             self._write_groups_from_fp(json.loads(fp.stdout), folder / 'groups.json')
-        self.assertNotIn('depth', (work / 'run' / 'old.jsonl').read_text(encoding='utf-8'))
+        self.assertIn('"depth":0', (work / 'run' / 'old.jsonl').read_text(encoding='utf-8'))
+        if with_isolated:
+            iso = work / 'isolated'
+            iso.mkdir(parents=True)
+            for fn in ('checkpoints.json', 'checkpoints.json.verified.json', 'inputs.jsonl', 'old.jsonl', 'old.jsonl.meta.json'):
+                shutil.copy2(work / 'run' / fn, iso / fn)
+            for args in (['capture_py.py', str(iso / 'checkpoints.json'), str(iso / 'inputs.jsonl'), '--path', str(new_dir),
+                          '--isolated-from', str(iso / 'old.jsonl'), '-o', str(iso / 'new.jsonl')],
+                         ['join.py', '--split-stages', str(iso / 'old.jsonl'), str(iso / 'new.jsonl'),
+                          '--contract', str(iso / 'checkpoints.json'), '--inputs', str(iso / 'inputs.jsonl'),
+                          '-o', str(iso / 'sweep.jsonl')]):
+                proc = self.run_tool(*args)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{iso}/sweep.jsonl.meta.json',
+                                 str(iso / 'sweep.jsonl')], capture_output=True, text=True, check=True)
+            (iso / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            self._write_groups_from_fp(json.loads(fp.stdout), iso / 'groups.json')
         return work
 
-    def test_handback_with_a_record_ts_old_side_discloses_isolation_na(self) -> None:
-        # A TypeScript old side recorded with record.ts writes no depth, so no isolated sweep can be fed from it:
-        # the hand-back passes without isolated/, and, since the tool name is self-reported, says so on the
-        # AUDIT PASS line and in stable --json fields.
-        work = self._record_ts_old_work('ts_old')
+    def test_handback_with_a_record_ts_old_side_runs_isolated_sweep(self) -> None:
+        # record.ts now writes depth, so a TypeScript old side feeds isolated/ directly and passes audit.py --handback
+        # without any NA no_depth grant.
+        work = self._record_ts_old_work('ts_old', with_isolated=True)
         code, data, text = self._handback(work)
         self.assertEqual(code, 0, text)
-        self.assertEqual({k: data[k] for k in ('isolated', 'isolated_na_reason', 'isolated_na_tool')},
-                         {'isolated': 'NA', 'isolated_na_reason': 'no_depth', 'isolated_na_tool': 'record.ts'})
-        self.assertIn('NA isolated: ', text)
-        self.assertIn('isolation not applicable: old side from record.ts writes no depth', text.strip().splitlines()[-1])
-        self.assertTrue(text.strip().splitlines()[-1].startswith('AUDIT PASS ('))
-        # isolated/ must then be absent.
-        (work / 'isolated').mkdir()
-        code, data, _ = self._handback(work)
+        self.assertNotIn('isolated', data)
+        self.assertNotIn('isolated_na_reason', data)
+        self.assertEqual(next(c for c in data['checks'] if c['name'] == 'isolated')['status'], 'PASS')
+        # A stale depth-less capture claiming tool "record.ts" is now rejected instead of getting NA no_depth.
+        stale = self.root / 'ts_stale_nodepth'
+        shutil.copytree(work, stale)
+        shutil.rmtree(stale / 'isolated')
+        old_p = stale / 'run' / 'old.jsonl'
+        recs = [json.loads(l) for l in old_p.read_text(encoding='utf-8').splitlines() if l]
+        for r in recs:
+            for cp in r['checkpoints']:
+                cp.pop('depth', None)
+        old_p.write_text(''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in recs), encoding='utf-8')
+        meta_p = Path(f'{old_p}.meta.json')
+        meta = json.loads(meta_p.read_text(encoding='utf-8'))
+        meta['output_sha'] = hashlib.sha256(old_p.read_bytes()).hexdigest()
+        meta_p.write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        code, data, text = self._handback(stale)
         self.assertEqual(code, 1)
-        self.assertEqual(next(c for c in data['checks'] if c['name'] == 'isolated')['status'], 'FAIL')
+        self.assertNotEqual(data.get('isolated'), 'NA')
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn("old side recorded by 'record.ts'", chk['detail'])
+        self.assertIn('Recopy the current recorder', chk['detail'])
 
     def test_handback_record_ts_old_side_with_isolation_none_on_a_flat_contract_fails(self) -> None:
-        # Planted case (Sol): the same record.ts old side with "isolation": "none" set. run/ cannot show nesting (no
-        # old depth, and the new side is flat), so the field is not a valid grant: the hand-back fails and reports
-        # no NA in text or --json, not "no_depth".
+        # The same record.ts old side (depth: 0) with "isolation": "none" set: run/ is flat, so the hand-back fails
+        # and reports no NA.
         work = self._record_ts_old_work('ts_old_field', {'isolation': 'none'})
         code, data, text = self._handback(work)
         self.assertEqual(code, 1, text)
@@ -6350,7 +6492,7 @@ class CheckpointsTests(unittest.TestCase):
         self.assertNotIn('NA', [c['status'] for c in data['checks']])
         chk = next(c for c in data['checks'] if c['name'] == 'isolation')
         self.assertEqual(chk['status'], 'FAIL')
-        self.assertIn('run/ does not show that', chk['detail'])
+        self.assertIn('every depth in run/old.jsonl and run/new.jsonl is 0', chk['detail'])
         self.assertIn('Remove "isolation" from checkpoints.json in run/ and directed/', chk['detail'])
 
     def test_handback_flat_contract_with_isolation_none_and_markers(self) -> None:
@@ -6440,7 +6582,7 @@ class CheckpointsTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
         # The rerun replaces the file: exactly the second run's record, not the first kept or both appended.
         self.assertEqual([json.loads(l) for l in out_path.read_text(encoding='utf-8').splitlines()],
-                         [{'id': 'r1', 'checkpoints': [{'name': 's', 'value': 2, 'error': None}]}])
+                         [{'id': 'r1', 'checkpoints': [{'depth': 0, 'name': 's', 'value': 2, 'error': None}]}])
 
     def test_audit_main_requires_isolated_and_handback_checks_all_three_folders(self) -> None:
         old_src = '''
@@ -8378,11 +8520,11 @@ class CheckpointsTests(unittest.TestCase):
         recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
         # ok1 must have exact successful checkpoint sequence (no __entry__ error)
         self.assertEqual(recs[0]['checkpoints'], [
-            {'error': None, 'name': 'parse', 'value': {'n': 4}},
-            {'error': None, 'name': 'fmt', 'value': 'n=40', 'view': True},
+            {'depth': 0, 'error': None, 'name': 'parse', 'value': {'n': 4}},
+            {'depth': 0, 'error': None, 'name': 'fmt', 'value': 'n=40', 'view': True},
         ])
         # err1 error must be attributed to "parse", not "__entry__"
-        self.assertEqual(recs[1]['checkpoints'], [{'error': 'BadInput: negative', 'name': 'parse', 'value': None}])
+        self.assertEqual(recs[1]['checkpoints'], [{'depth': 0, 'error': 'BadInput: negative', 'name': 'parse', 'value': None}])
         # loadOldCapture must reject both parse (top-level ignore) and fmt (view)
         loaded = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertFalse(loaded['g1']['ok'])
@@ -8452,7 +8594,7 @@ class CheckpointsTests(unittest.TestCase):
         s_proc = subprocess.run([str(swift_bin), str(contract), str(inputs), str(s_out)], capture_output=True, text=True)
         self.assertEqual(s_proc.returncode, 0, s_proc.stderr)
         s_recs = [json.loads(l) for l in s_out.read_text(encoding='utf-8').splitlines() if l.strip()]
-        self.assertEqual(s_recs[1]['checkpoints'], [{'error': 'BadInput: negative', 'name': 'parse', 'value': None}])
+        self.assertEqual(s_recs[1]['checkpoints'], [{'depth': 0, 'error': 'BadInput: negative', 'name': 'parse', 'value': None}])
         r1, r2 = s_proc.stdout.strip().splitlines()[-1].split('|', 1)
         self.assertIn('ignore', r1)
         self.assertIn('view', r2)
@@ -8940,16 +9082,16 @@ class CheckpointsTests(unittest.TestCase):
         iso_js = json.loads(self.run_tool('audit.py', str(hb_root / 'isolated'), '--main', str(hb_root / 'run'), '--json').stdout)
         self.assertEqual(iso_js['coverage_unaudited'][0]['sweeps'], ['isolated', 'run'])
 
-        # --handback: this custom recorder writes no depth, and only record.ts, record.swift and record.kt may
-        # leave it out, so the hand-back fails with or without isolated/ (no "isolated: NA" for it).
+        # --handback: this custom recorder writes no depth, so the hand-back fails with or without isolated/
+        # (no "isolated: NA" for it).
         for with_isolated in (True, False):
             if not with_isolated:
                 shutil.rmtree(hb_root / 'isolated')
             hb_txt = self.run_tool('audit.py', '--handback', str(hb_root))
             self.assertEqual(hb_txt.returncode, 1, hb_txt.stdout)
-            self.assertIn("FAIL isolation: run/old.jsonl has no \"depth\", and its old side was recorded by 'record.custom'",
+            self.assertIn("FAIL isolation: run/old.jsonl has no \"depth\" (old side recorded by 'record.custom')",
                           hb_txt.stdout)
-            self.assertIn('this recorder must write depth (0 on a flat contract)', hb_txt.stdout)
+            self.assertIn('every recorder must write depth (0 on a flat contract)', hb_txt.stdout)
             hb_js = self.run_tool('audit.py', '--handback', str(hb_root), '--json')
             self.assertEqual(hb_js.returncode, 1, hb_js.stdout)
             self.assertNotEqual(json.loads(hb_js.stdout).get('isolated'), 'NA')
@@ -9378,7 +9520,17 @@ class CheckpointsTests(unittest.TestCase):
                         rec.finish()
                     }
                     "throwing_view" -> {
+                        rec.setIsolated(true)
                         rec.begin("tv-1")
+                        try {
+                            rec.stage("s", view = { throw RuntimeException("view boom") }) { 1 }
+                        } catch (_: RuntimeException) {
+                            // expected
+                        }
+                        rec.stage("s") { 2 }
+                        rec.end()
+                        rec.setIsolated(false)
+                        rec.begin("tv-2")
                         try {
                             rec.stage("s", view = { throw RuntimeException("view boom") }) { 1 }
                         } catch (_: RuntimeException) {
@@ -9437,13 +9589,17 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(f'{out_max}.meta.json').read_text(encoding='utf-8')).get('perturb_mode'), 'recorded')
 
         # Throwing view in stage("s") must not double-count occurrence; CHECKPOINTS_PERTURB=s#2 must hit second stage("s")
+        # in isolated mode, while normal mode stops recording after the view error.
         out_tv = self.root / 'edge_tv.jsonl'
         p_tv = subprocess.run([java_bin, '-jar', str(jar), 'throwing_view', str(contract), str(inp), str(out_tv)],
                               env=dict(os.environ, CHECKPOINTS_PERTURB='s#2'), capture_output=True, text=True)
         self.assertEqual(p_tv.returncode, 0, p_tv.stdout + p_tv.stderr)
-        tv_cps = json.loads(out_tv.read_text(encoding='utf-8').strip())['checkpoints']
+        tv_lines = [json.loads(l) for l in out_tv.read_text(encoding='utf-8').splitlines() if l.strip()]
+        tv_cps = tv_lines[0]['checkpoints']
         by_name = {c['name']: c for c in tv_cps}
         self.assertEqual(by_name['s#2']['value'], 3, tv_cps)
+        self.assertEqual([(c['name'], c['error']) for c in tv_lines[1]['checkpoints']],
+                         [('s', 'RuntimeException: view boom')])
 
         # Empty/blank isolatedReason must throw
         p_er = subprocess.run([java_bin, '-jar', str(jar), 'empty_reason', str(contract), str(inp), str(self.root / 'er.jsonl')],
@@ -10196,12 +10352,15 @@ class CheckpointsTests(unittest.TestCase):
                 } catch (_: IllegalArgumentException) {
                     // expected
                 }
+                rec.confirmEntry(vi == 10)
+                rec.end()
+                rec.begin("g7")
                 try {
                     rec.stage("todo") { TODO("later") }
                 } catch (_: NotImplementedError) {
                     // expected
                 }
-                rec.confirmEntry(vi == 10)
+                rec.confirmEntry(true)
                 rec.end()
                 rec.finish()
             }
@@ -10227,7 +10386,8 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(g6_cps['vi']['value'], {'seen': 10})
         self.assertIs(g6_cps['vi']['isolated'], True)
         self.assertEqual(g6_cps['thr']['error'], 'IllegalArgumentException: boom')
-        self.assertIn('NotImplementedError', g6_cps['todo']['error'])
+        g7_cps = {c['name']: c for c in kt_recs[6]['checkpoints']}
+        self.assertIn('NotImplementedError', g7_cps['todo']['error'])
 
         # (d) Early non-local `return` inside inline `stage` must be rejected at compile time (crossinline)
         early_src = self.root / 'early_return_stage.kt'

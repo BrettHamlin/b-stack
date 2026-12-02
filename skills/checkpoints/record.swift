@@ -653,6 +653,7 @@ public func loadOldCapture(_ path: String, contractPath: String? = nil) throws -
 }
 
 public struct CheckpointEvent {
+    public let depth: Int
     public let name: String
     public let value: JSONValue
     public let error: String?
@@ -685,6 +686,8 @@ public final class CheckpointRecorder {
     private var rowEntryConfirmedValue: Bool? = nil
     private var currentEvents: [CheckpointEvent] = []
     private var currentCallCounts: [String: Int] = [:]
+    private var currentDepth: Int = 0
+    private var currentNested: Bool = false
     public private(set) var hasError: Bool = false
 
     public init() {}
@@ -783,6 +786,8 @@ public final class CheckpointRecorder {
         rowEntryConfirmedValue = nil
         currentEvents = []
         currentCallCounts = [:]
+        currentDepth = 0
+        currentNested = false
         hasError = false
     }
 
@@ -817,7 +822,8 @@ public final class CheckpointRecorder {
         error: String?,
         isolated: Bool?,
         isolatedReason: String?,
-        view: ((T) -> Any?)? = nil
+        view: ((T) -> Any?)? = nil,
+        depth: Int
     ) -> T {
         precondition(currentId != nil, "checkpoint() called before begin(id)")
         let occ = (currentCallCounts[name] ?? 0) + 1
@@ -833,6 +839,7 @@ public final class CheckpointRecorder {
         if let err = error {
             hasError = true
             currentEvents.append(CheckpointEvent(
+                depth: depth,
                 name: name,
                 value: .null,
                 error: err,
@@ -877,6 +884,7 @@ public final class CheckpointRecorder {
             }
         }
         currentEvents.append(CheckpointEvent(
+            depth: depth,
             name: name,
             value: recorded,
             error: nil,
@@ -895,28 +903,43 @@ public final class CheckpointRecorder {
         view: ((T) -> Any?)? = nil,
         _ body: () throws -> T
     ) rethrows -> T {
+        precondition(currentId != nil, "stage() called before begin(id)")
+        let depth = currentDepth
+        if depth > 0 {
+            currentNested = true
+        }
+        currentDepth += 1
+        let value: T
         do {
-            let value = try body()
-            return _recordCheckpoint(name, value, error: nil, isolated: isolated, isolatedReason: isolatedReason, view: view)
+            value = try body()
         } catch {
-            let unisolated = (isolated == false)
-            let isoReason = isolatedReason ?? "not isolated"
-            if unisolated && notIsolatedByName[name] == nil {
-                notIsolatedByName[name] = isoReason
+            currentDepth -= 1
+            if isolatedMode || !hasError {
+                let unisolated = (isolated == false)
+                let isoReason = isolatedReason ?? "not isolated"
+                if unisolated && notIsolatedByName[name] == nil {
+                    notIsolatedByName[name] = isoReason
+                }
+                let isoEventFlag: Bool? = (isolated == true) ? true : (unisolated ? false : nil)
+                currentCallCounts[name] = (currentCallCounts[name] ?? 0) + 1
+                hasError = true
+                currentEvents.append(CheckpointEvent(
+                    depth: depth,
+                    name: name,
+                    value: .null,
+                    error: errorText(error),
+                    isolated: isoEventFlag,
+                    isolatedReason: unisolated ? isoReason : nil,
+                    view: view != nil ? true : nil
+                ))
             }
-            let isoEventFlag: Bool? = (isolated == true) ? true : (unisolated ? false : nil)
-            currentCallCounts[name] = (currentCallCounts[name] ?? 0) + 1
-            hasError = true
-            currentEvents.append(CheckpointEvent(
-                name: name,
-                value: .null,
-                error: errorText(error),
-                isolated: isoEventFlag,
-                isolatedReason: unisolated ? isoReason : nil,
-                view: view != nil ? true : nil
-            ))
             throw error
         }
+        currentDepth -= 1
+        if !isolatedMode && hasError {
+            return value
+        }
+        return _recordCheckpoint(name, value, error: nil, isolated: isolated, isolatedReason: isolatedReason, view: view, depth: depth)
     }
 
     @discardableResult
@@ -928,7 +951,11 @@ public final class CheckpointRecorder {
         isolatedReason: String? = nil,
         view: ((T) -> Any?)? = nil
     ) -> T {
-        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason, view: view)
+        let depth = currentDepth
+        if depth > 0 {
+            currentNested = true
+        }
+        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason, view: view, depth: depth)
     }
 
     @discardableResult
@@ -940,7 +967,11 @@ public final class CheckpointRecorder {
         isolatedReason: String? = nil,
         view: ((Any?) -> Any?)? = nil
     ) -> Any? {
-        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason, view: view)
+        let depth = currentDepth
+        if depth > 0 {
+            currentNested = true
+        }
+        return _recordCheckpoint(name, value, error: error, isolated: isolated, isolatedReason: isolatedReason, view: view, depth: depth)
     }
 
     private func numberCheckpoints(_ events: [CheckpointEvent]) -> [CheckpointEvent] {
@@ -959,6 +990,7 @@ public final class CheckpointRecorder {
                 finalName = ev.name
             }
             return CheckpointEvent(
+                depth: ev.depth,
                 name: finalName,
                 value: ev.value,
                 error: ev.error,
@@ -1025,6 +1057,7 @@ public final class CheckpointRecorder {
         let numbered = numberCheckpoints(currentEvents)
         let cps = numbered.map { ev -> JSONValue in
             var obj: [String: JSONValue] = [
+                "depth": .int(Int64(ev.depth)),
                 "error": ev.error.map { .string($0) } ?? .null,
                 "name": .string(ev.name),
                 "value": ev.value,
@@ -1042,10 +1075,14 @@ public final class CheckpointRecorder {
             }
             return .object(obj)
         }
-        let record = JSONValue.object([
+        var recObj: [String: JSONValue] = [
             "checkpoints": .array(cps),
             "id": .string(id),
-        ])
+        ]
+        if currentNested {
+            recObj["nested"] = .bool(true)
+        }
+        let record = JSONValue.object(recObj)
         let line = canonicalJSON(record) + "\n"
         let target = outPath ?? outputPath
         recordCount += 1
@@ -1067,6 +1104,8 @@ public final class CheckpointRecorder {
         currentId = nil
         currentEvents = []
         currentCallCounts = [:]
+        currentDepth = 0
+        currentNested = false
         return line
     }
 
