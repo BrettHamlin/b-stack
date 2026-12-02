@@ -12588,8 +12588,9 @@ class SweepTests(unittest.TestCase):
         proc = self.sweep(repo, work)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('the old side cannot import new_entry.run', proc.stderr)
-        self.assertIn('if this target is new on this branch, merge it to main first (the old side runs the merge-base '
-                      'with origin/main)', proc.stderr)
+        self.assertIn('. If new_entry.run is new on this branch, land it in a separate PR to main, '
+                      'run `git fetch origin main`, and rebase first (the old side runs the merge-base with '
+                      'origin/main)', proc.stderr)
         self.assertFalse(work.exists())
 
         # When the new side itself fails to import a missing target, the old-side merge-first hint is not added.
@@ -12600,7 +12601,7 @@ class SweepTests(unittest.TestCase):
         proc2 = self.sweep(repo, self.root / 'work2')
         self.assertEqual(proc2.returncode, 2, proc2.stdout + proc2.stderr)
         self.assertIn('the new side cannot import calc.total', proc2.stderr)
-        self.assertNotIn('merge it to main first', proc2.stderr)
+        self.assertNotIn('land it in a separate PR', proc2.stderr)
 
 
 if __name__ == '__main__':

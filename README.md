@@ -10,7 +10,7 @@ It started from Lauren Tan's talk [*All Code Is Slop (Except Mine)*](https://www
 
 ![Three nested loops: the build loop runs on every edit, the full-send loop takes a change from evidence to merge, and the correction loop turns an escaped mistake into a tested rule](.github/loops.svg)
 
-The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop, full send, takes one change from evidence to a merged PR. The outer loop turns a mistake found twice into a rule with test cases on every platform. Colors show which repo owns a step: b-stack, or [tstack](https://github.com/BrettHamlin/tstack), with the differential sweep highlighted in yellow.
+The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop, full send, takes one change from evidence to a merged PR. The outer loop turns a mistake found twice into a rule with test cases on every platform. Colors show which repo owns a step: b-stack, or [tstack](https://github.com/BrettHamlin/tstack). The differential sweep is highlighted in yellow.
 
 ## Using it
 

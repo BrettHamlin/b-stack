@@ -319,9 +319,12 @@ def check_targets(plan: Plan, checkout: Path, python_path: Path, side: str) -> N
             raise Failed(f'{target} resolves outside the {side} checkout ({module_file}), so the {side} side would '
                          f'not run the code in {checkout}; check --python-path and the contract\'s targets')
         if info.get('error'):
-            hint = (f'; if this target is new on this branch, merge it to {plan.base} first (the old side runs the '
-                    f'merge-base with origin/{plan.base})') if side == 'old' else ''
-            raise Failed(f'the {side} side cannot import {target} from {python_path}: {info["error"]}{hint}')
+            err = info['error']
+            missing = err == 'no such module' or err.startswith('AttributeError:')
+            hint = (f'. If {target} is new on this branch, land it in a separate PR to {plan.base}, '
+                    f'run `git fetch origin {plan.base}`, and rebase first (the old side runs the merge-base with '
+                    f'origin/{plan.base})') if (side == 'old' and missing) else ''
+            raise Failed(f'the {side} side cannot import {target} from {python_path}: {err}{hint}')
         defined = info.get('defined')
         if not defined:
             raise Failed(f'cannot tell which file defines {target} on the {side} side, so the sweep cannot show it '
