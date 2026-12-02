@@ -19,13 +19,21 @@ MEM_ADDR_RE = re.compile(r'0x[0-9a-fA-F]{6,16}\b')
 TIMESTAMP_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}')
 ARG_CAPTURE_RE = re.compile(r'^arg:(\d+|[A-Za-z_][A-Za-z0-9_]*)$')
 CALL_SUFFIX_RE = re.compile(r'^(.*)#(\d+)$')
+INPUT_SHA_RE = re.compile(r'[0-9a-f]{64}')
 # isolated_reason of a marker event: an isolated run discarded an input because feeding changed which stages it
 # called. A marker names one of the old capture's events and has no value and no depth.
 FEEDING_CHANGED_REASON = 'feeding changed control flow'
+OLD_NO_INPUT_SHA_REASON = "old capture has no input_sha, so it cannot show this stage's input was the previous stage's output"
+OLD_GLUE_REASON = "old pipeline changed the previous stage's output before this stage"
+NEW_GLUE_REASON = "new pipeline changed the previous stage's output before this stage"
 
 
 def is_marker(cp: dict[str, Any]) -> bool:
     return cp.get('isolated_reason') == FEEDING_CHANGED_REASON
+
+
+def is_valid_input_sha(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and INPUT_SHA_RE.fullmatch(val) is not None)
 
 
 def stage_base(event_name: str, contract_names: Any = ()) -> str:

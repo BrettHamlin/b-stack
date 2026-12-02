@@ -139,16 +139,17 @@ def _run_recorder(
 
 
 def _read_capture(raw: bytes, label: str, what: str, depth_rule: str,
-                  expected_depth: int) -> tuple[list[dict[str, Any]], list[str], str, list[str]]:
+                  expected_depth: int,
+                  input_sha_rule: str = 'none') -> tuple[list[dict[str, Any]], list[str], str, str, list[str]]:
     """Check a capture before comparing it: UTF-8, LF-terminated, one canonical JSON object per line (split on LF
-    only, since a JSON string may hold U+2028), no duplicate keys, no NaN or Infinity, and depth by depth_rule:
-    "all" (every event has the fixture's exact depth), "none" (no event has depth), or "decide" (all or none, which
-    sets the rule for this recorder's other captures). Returns (records, raw lines, rule, errors)."""
+    only, since a JSON string may hold U+2028), no duplicate keys, no NaN or Infinity, depth by depth_rule, and
+    input_sha by input_sha_rule ("all", "none", or "decide"; only allowed with depth). Returns (records, raw lines,
+    depth_rule, input_sha_rule, errors)."""
     errors: list[str] = []
     try:
         text = raw.decode('utf-8')
     except UnicodeDecodeError:
-        return [], [], depth_rule, [f'{label}: {what} is not UTF-8']
+        return [], [], depth_rule, input_sha_rule, [f'{label}: {what} is not UTF-8']
     if not text.endswith('\n'):
         errors.append(f'{label}: {what} does not end with a newline (LF)')
     body = text[:-1] if text.endswith('\n') else text
@@ -186,12 +187,12 @@ def _read_capture(raw: bytes, label: str, what: str, depth_rule: str,
             continue
         records.append(rec)
     if errors:
-        return records, lines, depth_rule, errors
+        return records, lines, depth_rule, input_sha_rule, errors
     events = [(n, cp) for n, rec in enumerate(records, 1) for cp in rec.get('checkpoints') or [] if isinstance(cp, dict)]
     if depth_rule == 'decide':
         has = [('depth' in cp) for _, cp in events]
         if any(has) and not all(has):
-            return records, lines, depth_rule, [
+            return records, lines, depth_rule, input_sha_rule, [
                 f'{label}: {what} writes depth on some events but not others; write it on every event or none']
         depth_rule = 'all' if any(has) else 'none'
     writer = 'capture_py.py writes depth' if label == 'python' else 'this recorder writes depth in its normal capture'
@@ -199,21 +200,44 @@ def _read_capture(raw: bytes, label: str, what: str, depth_rule: str,
         name = cp.get('name')
         if depth_rule == 'none':
             if 'depth' in cp:
-                return records, lines, depth_rule, [
+                return records, lines, depth_rule, input_sha_rule, [
                     f"{label}: {what} line {n}: event {name!r} has depth, but this recorder's normal capture has "
                     'none; write depth on every event of every capture, or on none']
             continue
         if 'depth' not in cp:
-            return records, lines, depth_rule, [
+            return records, lines, depth_rule, input_sha_rule, [
                 f'{label}: {what} line {n}: event {name!r} has no depth; {writer}, so every event needs depth {expected_depth}']
         depth = cp['depth']
         if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
-            return records, lines, depth_rule, [
+            return records, lines, depth_rule, input_sha_rule, [
                 f'{label}: {what} line {n}: depth on {name!r} must be a whole number 0 or more, got {json.dumps(depth)}']
         if depth != expected_depth:
-            return records, lines, depth_rule, [
+            return records, lines, depth_rule, input_sha_rule, [
                 f'{label}: {what} line {n}: depth on {name!r} is {depth}, but every fixture stage runs at depth {expected_depth}']
-    return records, lines, depth_rule, []
+    if input_sha_rule == 'decide':
+        has_in = [('input_sha' in cp) for _, cp in events]
+        if any(has_in) and not all(has_in):
+            return records, lines, depth_rule, input_sha_rule, [
+                f'{label}: {what} writes input_sha on some events but not others; write it on every event or none']
+        input_sha_rule = 'all' if any(has_in) else 'none'
+    if input_sha_rule == 'all' and depth_rule != 'all':
+        return records, lines, depth_rule, input_sha_rule, [
+            f'{label}: {what} writes input_sha without depth; input_sha is only allowed with depth']
+    for n, cp in events:
+        name = cp.get('name')
+        if input_sha_rule == 'none':
+            if 'input_sha' in cp:
+                return records, lines, depth_rule, input_sha_rule, [
+                    f"{label}: {what} line {n}: event {name!r} has input_sha, but this recorder's normal capture has "
+                    'none; write input_sha on every event of every capture, or on none']
+            continue
+        if 'input_sha' not in cp:
+            return records, lines, depth_rule, input_sha_rule, [
+                f'{label}: {what} line {n}: event {name!r} has no input_sha; write it on every event']
+        if not common.is_valid_input_sha(cp['input_sha']):
+            return records, lines, depth_rule, input_sha_rule, [
+                f'{label}: {what} line {n}: input_sha on {name!r} must be 64 lowercase hex characters or null, got {json.dumps(cp["input_sha"])}']
+    return records, lines, depth_rule, input_sha_rule, []
 
 
 def check_one_recorder(
@@ -248,14 +272,25 @@ def check_one_recorder(
             return [f'{label}: did not write {out_path}']
         actual_bytes = out_path.read_bytes()
         expected_depth = fixtures['expected_depth']
-        # capture_py.py always writes depth; another recorder may leave it out, but then out of every capture.
-        _, _, depth_rule, raw_errors = _read_capture(
-            actual_bytes, label, 'normal capture', 'all' if label == 'python' else 'decide', expected_depth)
+        # capture_py.py always writes depth and input_sha; another recorder may leave either out, consistently.
+        _, _, depth_rule, input_sha_rule, raw_errors = _read_capture(
+            actual_bytes, label, 'normal capture',
+            'all' if label == 'python' else 'decide',
+            expected_depth,
+            'all' if label == 'python' else 'decide',
+        )
         errors.extend(raw_errors)
         # Fixed bytes from fixtures.json, never this checker's own re-serialization, so a serializer change shared
         # by a recorder and the checker still fails.
         with_depth = depth_rule == 'all'
-        exp_list = fixtures['expected_jsonl_with_depth' if with_depth else 'expected_jsonl']
+        with_input_sha = input_sha_rule == 'all'
+        if with_depth and with_input_sha:
+            exp_key, perturb_key = 'expected_jsonl_with_depth_and_input_sha', 'expected_line_with_depth_and_input_sha'
+        elif with_depth:
+            exp_key, perturb_key = 'expected_jsonl_with_depth', 'expected_line_with_depth'
+        else:
+            exp_key, perturb_key = 'expected_jsonl', 'expected_line'
+        exp_list = fixtures[exp_key]
         expected_bytes = ''.join(f'{line}\n' for line in exp_list).encode('utf-8')
         if not raw_errors and actual_bytes != expected_bytes:
             exp_lines = expected_bytes.decode('utf-8').split('\n')
@@ -295,8 +330,8 @@ def check_one_recorder(
             spec = pcase['spec']
             p_out = tmp / f'perturb-{spec.replace("#", "_")}.jsonl'
             runner(contract_path, inputs_path, p_out, perturb=spec, isolated_from=None)
-            p_records, p_lines, _, p_errors = _read_capture(
-                p_out.read_bytes(), label, f'perturb {spec!r} capture', depth_rule, expected_depth)
+            p_records, p_lines, _, _, p_errors = _read_capture(
+                p_out.read_bytes(), label, f'perturb {spec!r} capture', depth_rule, expected_depth, input_sha_rule)
             if p_errors:
                 errors.extend(p_errors)
                 continue
@@ -309,7 +344,7 @@ def check_one_recorder(
                     if p_line != e_line:
                         errors.append(f'{label}: perturb {spec!r} changed unrelated record {e_id}')
                     continue
-                expected_p_line = pcase['expected_line_with_depth' if with_depth else 'expected_line']
+                expected_p_line = pcase[perturb_key]
                 if p_line != expected_p_line:
                     errors.append(
                         f'{label}: perturb {spec!r} ({pcase["description"]}) mismatch:\n'
@@ -336,8 +371,8 @@ def check_one_recorder(
             if 'entry_check' in iso_meta:
                 errors.append(f'{label}: isolated meta should omit entry_check, got {iso_meta["entry_check"]!r}')
         if iso_out.is_file():
-            iso_recs, _, _, iso_raw_errors = _read_capture(
-                iso_out.read_bytes(), label, 'isolated capture', depth_rule, expected_depth)
+            iso_recs, _, _, _, iso_raw_errors = _read_capture(
+                iso_out.read_bytes(), label, 'isolated capture', depth_rule, expected_depth, input_sha_rule)
             if iso_raw_errors:
                 errors.extend(iso_raw_errors)
                 return errors

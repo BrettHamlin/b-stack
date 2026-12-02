@@ -3802,11 +3802,14 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
         self.assertEqual([c['status'] for c in json.loads(ver.stdout)['checkpoints']], ['OK', 'OK'])
 
-        # capture_py.py records the mutated arg after the call returns; arg:NAME also works.
+        # capture_py.py records the mutated arg after the call returns, and input_sha hashes doc before mutate ran.
         cap = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
         self.assertEqual(cap.returncode, 0, cap.stderr)
         rows = [json.loads(line) for line in cap.stdout.splitlines()]
-        self.assertEqual(rows[0]['checkpoints'][0], {'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None, 'depth': 0})
+        self.assertEqual(rows[0]['checkpoints'][0], {
+            'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None, 'depth': 0,
+            'input_sha': hashlib.sha256(b'{"val":4}').hexdigest(),
+        })
 
         written_contract['checkpoints'][0]['capture'] = 'arg:doc'
         contract_path.write_text(json.dumps(written_contract), encoding='utf-8')
@@ -4939,6 +4942,323 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn('shape', reasons['s2'])
         self.assertIn('shape', reasons['s3'])
 
+    def test_isolated_from_refuses_glue_between_stages_and_still_catches_real_bugs(self) -> None:
+        old_glue_reason = "old pipeline changed the previous stage's output before this stage"
+        new_glue_reason = "new pipeline changed the previous stage's output before this stage"
+        no_sha_reason = "old capture has no input_sha, so it cannot show this stage's input was the previous stage's output"
+
+        # 1. Identical code with .strip() glue: zero false bug groups, and a real bug in b is still caught.
+        strip_src = 'def a(x):\n    return x\ndef b(y):\n    return y.upper()\ndef run(x):\n    return b(a(x).strip())\n'
+        strip_bug = strip_src.replace('y.upper()', 'y.lower()')
+        old_pkg = self.write_pkg('glue_strip_old', {'gs/__init__.py': strip_src})
+        bug_pkg = self.write_pkg('glue_strip_bug', {'gs/__init__.py': strip_bug})
+        contract = self.root / 'glue_strip.json'
+        contract.write_text(json.dumps({
+            'entry': 'gs.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'a', 'target': 'gs.a', 'why': 'Returns raw text'},
+                {'name': 'b', 'target': 'gs.b', 'why': 'Uppercases stripped text'},
+            ],
+        }), encoding='utf-8')
+        inputs = self.write_jsonl('glue_strip_in.jsonl', [{'id': 't1', 'x': ' hi '}, {'id': 't2', 'x': '  world  '}])
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(old_pkg)).returncode, 0)
+        old_cap = self.root / 'glue_strip_old.jsonl'
+        same_iso = self.root / 'glue_strip_same.jsonl'
+        bug_iso = self.root / 'glue_strip_bug.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_pkg), '-o', str(old_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_pkg),
+                                       '--isolated-from', str(old_cap), '-o', str(same_iso)).returncode, 0)
+        same_recs = [json.loads(l) for l in same_iso.read_text(encoding='utf-8').splitlines()]
+        for rec in same_recs:
+            b_ev = rec['checkpoints'][1]
+            self.assertIs(b_ev['isolated'], False)
+            self.assertEqual(b_ev['isolated_reason'], old_glue_reason)
+        same_joined = self.root / 'glue_strip_same_sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_cap), str(same_iso), '--contract', str(contract),
+                                       '--inputs', str(inputs), '--split-stages', '-o', str(same_joined)).returncode, 0)
+        fp_same = subprocess.run([sys.executable, str(ROOT / 'skills/fingerprint/fingerprint.py'), '--json', str(same_joined)],
+                                 check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(fp_same.stdout)['groups'], [])
+
+        # Real bug in b is still caught in the glued pipeline.
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(bug_pkg),
+                                       '--isolated-from', str(old_cap), '-o', str(bug_iso)).returncode, 0)
+        bug_joined = self.root / 'glue_strip_bug_sweep.jsonl'
+        self.assertEqual(self.run_tool('join.py', str(old_cap), str(bug_iso), '--contract', str(contract),
+                                       '--inputs', str(inputs), '--split-stages', '-o', str(bug_joined)).returncode, 0)
+        fp_bug = subprocess.run([sys.executable, str(ROOT / 'skills/fingerprint/fingerprint.py'), '--json', str(bug_joined)],
+                                check=True, capture_output=True, text=True)
+        bug_groups = json.loads(fp_bug.stdout)['groups']
+        self.assertEqual(len(bug_groups), 1)
+        self.assertTrue(bug_groups[0]['key'].startswith('b | '))
+
+        # 2. Old-side glue + fixed-point bug on new side (0 * 2 == 0): still refused by old input_sha.
+        arith_old = 'def setup(x):\n    return x\ndef walk(y):\n    return y * 5\ndef run(x):\n    return walk(setup(x) * 2)\n'
+        arith_fp = arith_old.replace('return x', 'return 0')
+        proc, cps = self._depth_capture('glue_fp', [('setup', 'setup'), ('walk', 'walk')], arith_fp, 5, old_src=arith_old)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps[1], ['walk', 0, 0, False, old_glue_reason])
+
+        # 3. New-side-only glue: refused by new-side check.
+        flat_old = 'def setup(x):\n    return x\ndef walk(y):\n    return y * 5\ndef run(x):\n    return walk(setup(x))\n'
+        proc, cps = self._depth_capture('glue_new', [('setup', 'setup'), ('walk', 'walk')], arith_old, 5, old_src=flat_old)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps[1], ['walk', 50, 0, False, new_glue_reason])
+
+        # 4. In-place mutation between stages: refused by old input_sha.
+        mut_src = (
+            "def make(x):\n    return {'v': x}\n"
+            "def use(d):\n    return d['v'] + 10\n"
+            "def run(x):\n    d = make(x)\n    d['v'] = d['v'] * 2\n    return use(d)\n"
+        )
+        proc, cps = self._depth_capture('glue_mut', [('make', 'make'), ('use', 'use')], mut_src, 3, old_src=mut_src)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(cps[1], ['use', 16, 0, False, old_glue_reason])
+
+        # 5. Per-occurrence granularity: A -> B -> (glue) -> C -> D keeps B and D isolated while refusing C.
+        chain_src = (
+            'def a(x):\n    return x + 1\n'
+            'def b(y):\n    return y + 2\n'
+            'def c(z):\n    return z + 3\n'
+            'def d(w):\n    return w + 4\n'
+            'def run(x):\n    return d(c(b(a(x)) * 2))\n'
+        )
+        proc, cps = self._depth_capture('glue_chain', [(n, n) for n in ('a', 'b', 'c', 'd')], chain_src, 5, old_src=chain_src)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([(c[0], c[3], c[4]) for c in cps], [
+            ('a', False, 'no earlier checkpoint'),
+            ('b', True, None),
+            ('c', False, old_glue_reason),
+            ('d', True, None),
+        ])
+
+        # 6. Old capture with depth but no input_sha: exit 0, later stage marked isolated=False with no_sha_reason.
+        no_sha_old = self.root / 'glue_nosha_old.jsonl'
+        old_lines = [json.loads(l) for l in old_cap.read_text(encoding='utf-8').splitlines()]
+        for rec in old_lines:
+            for cp in rec['checkpoints']:
+                cp.pop('input_sha', None)
+        no_sha_old.write_text(''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in old_lines), encoding='utf-8')
+        no_sha_out = self.root / 'glue_nosha_out.jsonl'
+        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_pkg),
+                             '--isolated-from', str(no_sha_old), '-o', str(no_sha_out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rec0 = json.loads(no_sha_out.read_text(encoding='utf-8').splitlines()[0])
+        self.assertIs(rec0['checkpoints'][1]['isolated'], False)
+        self.assertEqual(rec0['checkpoints'][1]['isolated_reason'], no_sha_reason)
+
+        # 7. Differing input_sha between old and new never counts as a mismatch in join.py + fingerprint.py.
+        diff_old = 'def a(x):\n    return x + 1\ndef b(y):\n    return y * 10\ndef run(x):\n    return b(a(x))\n'
+        diff_new = 'def a(x):\n    return x + 2\ndef b(y):\n    return y * 10\ndef run(x):\n    return b(a(x))\n'
+        dp_old = self.write_pkg('diff_sha_old', {'ds/__init__.py': diff_old})
+        dp_new = self.write_pkg('diff_sha_new', {'ds/__init__.py': diff_new})
+        dc = self.root / 'diff_sha.json'
+        dc.write_text(json.dumps({
+            'entry': 'ds.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'a', 'target': 'ds.a', 'why': 'a'},
+                {'name': 'b', 'target': 'ds.b', 'why': 'b'},
+            ],
+        }), encoding='utf-8')
+        di = self.write_jsonl('diff_sha_in.jsonl', [{'id': 't1', 'x': 5}])
+        self.assertEqual(self.run_tool('verify.py', str(dc), str(di), '--path', str(dp_old)).returncode, 0)
+        do_cap, dn_cap, dj_out = self.root / 'ds_old.jsonl', self.root / 'ds_new.jsonl', self.root / 'ds_sweep.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(dc), str(di), '--path', str(dp_old), '-o', str(do_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(dc), str(di), '--path', str(dp_new), '-o', str(dn_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(do_cap), str(dn_cap), '--contract', str(dc),
+                                       '--inputs', str(di), '-o', str(dj_out)).returncode, 0)
+        fp_diff = subprocess.run([sys.executable, str(ROOT / 'skills/fingerprint/fingerprint.py'), '--json', str(dj_out)],
+                                 check=True, capture_output=True, text=True)
+        # Only stage a differs (b's input_sha differs because a changed, not a mismatch on b when b is isolated).
+        self.assertEqual([g['key'].split(' | ')[0] for g in json.loads(fp_diff.stdout)['groups']], ['a'])
+
+    def test_audit_checks_input_sha_and_recomputes_glue_condition(self) -> None:
+        fp_script = ROOT / 'skills/fingerprint/fingerprint.py'
+        cap_script = ROOT / 'skills/checkpoints/capture_py.py'
+
+        def finish_dir(folder: Path, *, split_stages: bool = False) -> None:
+            j_args = ['join.py', str(folder / 'old.jsonl'), str(folder / 'new.jsonl'),
+                      '--contract', str(folder / 'checkpoints.json'), '--inputs', str(folder / 'inputs.jsonl'),
+                      '-o', str(folder / 'sweep.jsonl')]
+            if split_stages:
+                j_args.append('--split-stages')
+            self.assertEqual(self.run_tool(*j_args).returncode, 0)
+            fp = subprocess.run([sys.executable, str(fp_script), '--json', '--provenance',
+                                 str(folder / 'sweep.jsonl.meta.json'), str(folder / 'sweep.jsonl')],
+                                check=True, capture_output=True, text=True)
+            (folder / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+            fp_data = json.loads(fp.stdout)
+            groups = [{'name': f'g{i}', 'brief': 'test', 'keys': [g['key']]} for i, g in enumerate(fp_data.get('groups', []))]
+            (folder / 'groups.json').write_text(json.dumps({'groups': groups, 'warnings': []}), encoding='utf-8')
+
+        def build_handback(tag: str, src_code: str, mutate_old: str | None = None) -> Path:
+            work = self.root / f'aud_glue_{tag}'
+            pkg = self.write_pkg(f'aud_glue_{tag}_pkg', {'ag/__init__.py': src_code})
+            contract = {
+                'entry': 'ag.run', 'input': 'x',
+                'checkpoints': [
+                    {'name': 'a', 'target': 'ag.a', 'why': 'stage a'},
+                    {'name': 'b', 'target': 'ag.b', 'why': 'stage b'},
+                ],
+            }
+            wrap = self.root / f'aud_glue_{tag}_wrap.py'
+            old_cmd: str | None = None
+            if mutate_old is not None:
+                wrap.write_text(
+                    'import hashlib, json, os, subprocess, sys\nfrom pathlib import Path\n'
+                    'c, i, o = sys.argv[1], sys.argv[2], sys.argv[3]\n'
+                    f'p = subprocess.run([sys.executable, {str(cap_script)!r}, c, i, "--path", {str(pkg)!r}, "--no-coverage", "-o", o], env=os.environ)\n'
+                    'if p.returncode != 0: sys.exit(p.returncode)\n'
+                    'op = Path(o)\nrecs = [json.loads(l) for l in op.read_text().splitlines() if l.strip()]\n'
+                    f'mode = {mutate_old!r}\n'
+                    'for rec in recs:\n'
+                    '    cps = rec.get("checkpoints", [])\n'
+                    '    if mode == "mixed" and len(cps) >= 2: cps[1].pop("input_sha", None)\n'
+                    '    elif mode == "invalid" and cps: cps[0]["input_sha"] = "NOT-HEX"\n'
+                    '    elif mode == "none":\n'
+                    '        for cp in cps: cp.pop("input_sha", None)\n'
+                    'payload = "".join(json.dumps(r, sort_keys=True, separators=(",", ":")) + "\\n" for r in recs).encode()\n'
+                    'op.write_bytes(payload)\n'
+                    'mp = Path(o + ".meta.json")\nm = json.loads(mp.read_text())\n'
+                    'm["output_sha"] = hashlib.sha256(payload).hexdigest()\n'
+                    'if mode == "none": m["tool"] = "custom_rec"\n'
+                    'mp.write_text(json.dumps(m, indent=2, sort_keys=True) + "\\n")\n',
+                    encoding='utf-8',
+                )
+                old_cmd = f'{sys.executable} {wrap} {{contract}} {{inputs}} {{out}}'
+            for sub, rows in (('run', [{'id': 'r1', 'x': 5}, {'id': 'r2', 'x': 8}]), ('directed', [{'id': 'd1', 'x': 3}])):
+                f = work / sub
+                f.mkdir(parents=True)
+                (f / 'checkpoints.json').write_text(json.dumps(contract), encoding='utf-8')
+                (f / 'inputs.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+                if old_cmd:
+                    self.assertEqual(self.run_tool('verify.py', str(f / 'checkpoints.json'), str(f / 'inputs.jsonl'),
+                                                   '--cmd', old_cmd).returncode, 0)
+                    self.assertEqual(subprocess.run([sys.executable, str(wrap), str(f / 'checkpoints.json'),
+                                                     str(f / 'inputs.jsonl'), str(f / 'old.jsonl')]).returncode, 0)
+                else:
+                    self.assertEqual(self.run_tool('verify.py', str(f / 'checkpoints.json'), str(f / 'inputs.jsonl'),
+                                                   '--path', str(pkg)).returncode, 0)
+                    self.assertEqual(self.run_tool('capture_py.py', str(f / 'checkpoints.json'), str(f / 'inputs.jsonl'),
+                                                   '--path', str(pkg), '-o', str(f / 'old.jsonl')).returncode, 0)
+                self.assertEqual(self.run_tool('capture_py.py', str(f / 'checkpoints.json'), str(f / 'inputs.jsonl'),
+                                               '--path', str(pkg), '-o', str(f / 'new.jsonl')).returncode, 0)
+                finish_dir(f)
+            iso = work / 'isolated'
+            iso.mkdir()
+            for fn in ('checkpoints.json', 'checkpoints.json.verified.json', 'inputs.jsonl', 'old.jsonl', 'old.jsonl.meta.json'):
+                shutil.copy2(work / 'run' / fn, iso / fn)
+            self.assertEqual(self.run_tool('capture_py.py', str(iso / 'checkpoints.json'), str(iso / 'inputs.jsonl'),
+                                           '--path', str(pkg), '--isolated-from', str(iso / 'old.jsonl'),
+                                           '-o', str(iso / 'new.jsonl')).returncode, 0)
+            finish_dir(iso, split_stages=True)
+            return work
+
+        flat_src = 'def a(x):\n    return x + 1\ndef b(y):\n    return y * 10\ndef run(x):\n    return b(a(x))\n'
+        glue_src = 'def a(x):\n    return x\ndef b(y):\n    return y * 5\ndef run(x):\n    return b(a(x) * 2)\n'
+
+        # 1. Mixed input_sha in old.jsonl fails.
+        w_mix = build_handback('mix', flat_src, mutate_old='mixed')
+        r_mix = self.run_tool('audit.py', '--handback', str(w_mix), '--json')
+        self.assertEqual(r_mix.returncode, 1)
+        self.assertIn('input_sha', r_mix.stdout)
+
+        # 2. Invalid input_sha in old.jsonl fails.
+        w_inv = build_handback('inv', flat_src, mutate_old='invalid')
+        r_inv = self.run_tool('audit.py', '--handback', str(w_inv), '--json')
+        self.assertEqual(r_inv.returncode, 1)
+        self.assertIn('invalid input_sha', r_inv.stdout)
+
+        # 3. Marker carrying input_sha fails.
+        w_mk = build_handback('mk', flat_src)
+        np = w_mk / 'isolated' / 'new.jsonl'
+        recs = [json.loads(l) for l in np.read_text(encoding='utf-8').splitlines()]
+        recs[0]['checkpoints'] = [
+            {'name': 'a', 'isolated': False, 'isolated_reason': 'feeding changed control flow', 'input_sha': None},
+            {'name': 'b', 'isolated': False, 'isolated_reason': 'feeding changed control flow'},
+        ]
+        payload = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in recs).encode('utf-8')
+        np.write_bytes(payload)
+        mp = w_mk / 'isolated' / 'new.jsonl.meta.json'
+        m = json.loads(mp.read_text(encoding='utf-8'))
+        m['output_sha'] = hashlib.sha256(payload).hexdigest()
+        mp.write_text(json.dumps(m, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        finish_dir(w_mk / 'isolated', split_stages=True)
+        r_mk = self.run_tool('audit.py', '--handback', str(w_mk), '--json')
+        self.assertEqual(r_mk.returncode, 1)
+        self.assertIn('input_sha', r_mk.stdout)
+
+        # 4. Forged isolated: true over glue fails audit's recomputation.
+        w_fg = build_handback('fg', glue_src)
+        np = w_fg / 'isolated' / 'new.jsonl'
+        recs = [json.loads(l) for l in np.read_text(encoding='utf-8').splitlines()]
+        for rec in recs:
+            rec['checkpoints'][1]['isolated'] = True
+            rec['checkpoints'][1].pop('isolated_reason', None)
+        payload = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in recs).encode('utf-8')
+        np.write_bytes(payload)
+        mp = w_fg / 'isolated' / 'new.jsonl.meta.json'
+        m = json.loads(mp.read_text(encoding='utf-8'))
+        m['output_sha'] = hashlib.sha256(payload).hexdigest()
+        mp.write_text(json.dumps(m, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        finish_dir(w_fg / 'isolated', split_stages=True)
+        r_fg = self.run_tool('audit.py', '--handback', str(w_fg), '--json')
+        self.assertEqual(r_fg.returncode, 1)
+        self.assertIn('glue between stages invalidates feeding', r_fg.stdout)
+
+        # 5. Old capture with depth and no input_sha: no NOTE when nothing was fed, NOTE when a stage is fed.
+        w_none = build_handback('none', flat_src, mutate_old='none')
+        r_none_unfed = self.run_tool('audit.py', '--handback', str(w_none), '--json')
+        self.assertEqual(r_none_unfed.returncode, 0, r_none_unfed.stdout)
+        self.assertFalse(any(c['name'] == 'glue_check' for c in json.loads(r_none_unfed.stdout)['checks']))
+        np = w_none / 'isolated' / 'new.jsonl'
+        recs = [json.loads(l) for l in np.read_text(encoding='utf-8').splitlines()]
+        for rec in recs:
+            rec['checkpoints'][1]['isolated'] = True
+            rec['checkpoints'][1].pop('isolated_reason', None)
+        payload = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in recs).encode('utf-8')
+        np.write_bytes(payload)
+        mp = w_none / 'isolated' / 'new.jsonl.meta.json'
+        m = json.loads(mp.read_text(encoding='utf-8'))
+        m['output_sha'] = hashlib.sha256(payload).hexdigest()
+        mp.write_text(json.dumps(m, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        finish_dir(w_none / 'isolated', split_stages=True)
+        r_none = self.run_tool('audit.py', '--handback', str(w_none), '--json')
+        self.assertEqual(r_none.returncode, 0, r_none.stdout)
+        d_none = json.loads(r_none.stdout)
+        self.assertTrue(any(c['name'] == 'glue_check' and c['status'] == 'NOTE' and 'glue' in c['detail']
+                            for c in d_none['checks']))
+
+        # 6. Trailing newline on a 64-hex input_sha is rejected (fullmatch, not $).
+        sys.path.insert(0, str(ROOT / 'skills/checkpoints'))
+        try:
+            import common as cp_common
+            good_sha = 'a' * 64
+            self.assertTrue(cp_common.is_valid_input_sha(good_sha))
+            self.assertTrue(cp_common.is_valid_input_sha(None))
+            self.assertFalse(cp_common.is_valid_input_sha(good_sha + '\n'))
+            self.assertFalse(cp_common.is_valid_input_sha('A' * 64))
+        finally:
+            sys.path.pop(0)
+
+        # 7. Marker carrying input_sha on a non-isolated capture (new.jsonl in run/) is also rejected.
+        w_run_mk = build_handback('runmk', flat_src)
+        rnp = w_run_mk / 'run' / 'new.jsonl'
+        rrecs = [json.loads(l) for l in rnp.read_text(encoding='utf-8').splitlines()]
+        rrecs[0]['checkpoints'] = [
+            {'name': 'a', 'isolated': False, 'isolated_reason': 'feeding changed control flow', 'input_sha': None},
+        ]
+        rpayload = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in rrecs).encode('utf-8')
+        rnp.write_bytes(rpayload)
+        rmp = w_run_mk / 'run' / 'new.jsonl.meta.json'
+        rm = json.loads(rmp.read_text(encoding='utf-8'))
+        rm['output_sha'] = hashlib.sha256(rpayload).hexdigest()
+        rmp.write_text(json.dumps(rm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        finish_dir(w_run_mk / 'run')
+        r_run_mk = self.run_tool('audit.py', '--handback', str(w_run_mk), '--json')
+        self.assertEqual(r_run_mk.returncode, 1)
+        self.assertIn('input_sha', r_run_mk.stdout)
+
     def _depth_capture(self, tag: str, names: list[tuple[str, str]], new_src: str, x: int, *,
                        old_src: str | None = None, strip_depth: bool = False) -> tuple[subprocess.CompletedProcess, list | None]:
         """Capture new_src on x (with --isolated-from an old capture of old_src when given).
@@ -5053,26 +5373,27 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(cps, [['parse#1', 11, 0, False, 'no earlier checkpoint'], ['total#1', 6, 0, True, None],
                                ['parse#2', 12, 0, False, 'checkpoint not found in old capture'],
                                ['total#2', 36, 0, False, 'checkpoint not found in old capture']])
-        # The old code is flat and the new code nests: the whole capture stops, even if the code catches errors.
+        # The old code is flat (parse -> outer -> inner) and the new code nests (outer calls inner after being fed
+        # old parse): nothing this input recorded can be trusted, even if the code catches errors.
         old_grow = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
-                    'def run(x):\n    return outer(inner(parse(x)))\n')
+                    'def run(x):\n    return inner(outer(parse(x)))\n')
         for tag, new_grow in (('fgrow', self.DEPTH_NEST),
                               ('fgrowtry', self.DEPTH_NEST.replace('return inner(y) + 7',
                                                                    'try:\n        return inner(y) + 7\n    except Exception:\n        return 0')),
                               ('fgrowbare', self.DEPTH_NEST.replace('return inner(y) + 7',
                                                                     'try:\n        return inner(y) + 7\n    except BaseException:\n        return 0'))):
-            # outer is fed (old inner's value) before it calls inner, so nothing this input recorded can be trusted:
+            # outer is fed (old parse's value) before it calls inner, so nothing this input recorded can be trusted:
             # it gets one marker per old event, in old order, and the capture goes on (spec v3 D5).
             proc, cps = self._depth_capture(tag, self.DEPTH_NAMES, new_grow, 2, old_src=old_grow)
             self.assertEqual(proc.returncode, 0, f'{tag}: {proc.stderr}')
-            self.assertEqual(self._raw_events(tag), [self._marker(n) for n in ('parse', 'inner', 'outer')], tag)
+            self.assertEqual(self._raw_events(tag), [self._marker(n) for n in ('parse', 'outer', 'inner')], tag)
             self.assertIn("stage 'inner' was called inside 'outer'", proc.stderr, tag)
 
     FEED = 'feeding changed control flow'
 
     def test_isolated_abort_stops_later_stages_and_says_where_the_nesting_comes_from(self) -> None:
         old = ('def parse(x):\n    return x + 1\ndef inner(y):\n    return y * 2\ndef outer(y):\n    return y + 5\n'
-               'def total(z):\n    return z\ndef run(x):\n    return total(outer(inner(parse(x))))\n')
+               'def total(z):\n    return z\ndef run(x):\n    return total(inner(outer(parse(x))))\n')
         marker = self.root / 'total_ran.txt'
         # The new entry swallows even BaseException, then calls total: total's body must not run after the stop.
         new = self.DEPTH_NEST.replace('def run(x):\n    return outer(parse(x))', (
@@ -5081,7 +5402,7 @@ class CheckpointsTests(unittest.TestCase):
         names = [*self.DEPTH_NAMES, ('total', 'total')]
         proc, cps = self._depth_capture('abortlater', names, new, 2, old_src=old)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self._raw_events('abortlater'), [self._marker(n) for n in ('parse', 'inner', 'outer', 'total')])
+        self.assertEqual(self._raw_events('abortlater'), [self._marker(n) for n in ('parse', 'outer', 'inner', 'total')])
         self.assertFalse(marker.exists())
         # outer was fed before inner was called inside it, so the input is marked and the warning says how to tell
         # from run/new.jsonl, the normal capture of the new code, whether the code nests by itself.
@@ -5129,7 +5450,8 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         recs = [json.loads(l) for l in cap.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(recs[0], {'id': 'i0', 'nested': True, 'checkpoints': [
-            {'name': 'parse', 'value': None, 'error': 'ValueError: zero', 'depth': 0}]})
+            {'name': 'parse', 'value': None, 'error': 'ValueError: zero', 'depth': 0,
+             'input_sha': hashlib.sha256(b'0').hexdigest()}]})
         self.assertNotIn('nested', recs[1])
         self.assertEqual([c['depth'] for c in recs[1]['checkpoints']], [0, 0, 0])
         out = self.root / 'nerr_iso.jsonl'
@@ -5166,16 +5488,17 @@ class CheckpointsTests(unittest.TestCase):
                              '--isolated-from', str(old_cap), '-o', str(iso))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         recs = {json.loads(l)['id']: json.loads(l)['checkpoints'] for l in iso.read_text(encoding='utf-8').splitlines()}
-        # x = 10: outer is fed 110 and stays flat, so this input is fed as usual (inner gets old outer's 115).
+        # x = 10: outer is fed 110 and stays flat; inner takes x (10), not outer's output (115), so inner is not fed.
         self.assertEqual([(c['name'], c.get('value'), c['isolated']) for c in recs['small']],
-                         [('parse', 11, False), ('outer', 117, True), ('inner', 345, True)])
+                         [('parse', 11, False), ('outer', 117, True), ('inner', 30, False)])
         # x = 60: outer is fed 160 and calls inner: every old event becomes a marker with no value and no depth.
         self.assertEqual(recs['big'], [{'name': n, 'isolated': False, 'isolated_reason': self.FEED}
                                        for n in ('parse', 'outer', 'inner')])
         self.assertIn("warning: input 'big'", proc.stderr)
         meta = json.loads(Path(f'{iso}.meta.json').read_text(encoding='utf-8'))
         self.assertEqual({e['name']: e['reason'] for e in meta['not_isolated']},
-                         {'parse': 'no earlier checkpoint', 'outer': self.FEED, 'inner': self.FEED})
+                         {'parse': 'no earlier checkpoint', 'outer': self.FEED,
+                          'inner': "old pipeline changed the previous stage's output before this stage"})
         # join --split-stages leaves the markers uncompared instead of comparing them as missing values.
         sweep = self.root / 'ff_sweep.jsonl'
         j = self.run_tool('join.py', str(old_cap), str(iso), '--contract', str(contract), '--split-stages', '-o', str(sweep))
@@ -6237,6 +6560,9 @@ class CheckpointsTests(unittest.TestCase):
         stale_rows = [json.loads(l) for l in (work / 'run' / 'old.jsonl').read_text(encoding='utf-8').splitlines()]
         for row in stale_rows:
             row['checkpoints'][0]['value']['v'] += 100
+            row['checkpoints'][1]['input_sha'] = hashlib.sha256(
+                json.dumps(row['checkpoints'][0]['value'], sort_keys=True, separators=(',', ':')).encode('utf-8')
+            ).hexdigest()
         stale_src.write_text(''.join(json.dumps(r) + '\n' for r in stale_rows), encoding='utf-8')
         shutil.rmtree(consumed / 'isolated')
         build_run(consumed / 'isolated', main_rows, isolated_from=stale_src)

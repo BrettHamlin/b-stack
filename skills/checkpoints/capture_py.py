@@ -35,8 +35,11 @@ import xml.etree.ElementTree as ET
 from common import (
     CheckpointsError,
     DEFAULT_MAX_DEPTH,
-    RootGuard,
     FEEDING_CHANGED_REASON,
+    NEW_GLUE_REASON,
+    OLD_GLUE_REASON,
+    OLD_NO_INPUT_SHA_REASON,
+    RootGuard,
     add_sys_paths,
     apply_ignore,
     apply_view,
@@ -84,6 +87,9 @@ class _RunState:
         # changed control flow, so the input's events are replaced with one marker per old event.
         self.feeding_changed: str | None = None
         self.not_isolated: dict[str, str] = {}
+        # Most recently completed new-side stage in this input: (name, call_num, serialized_captured_value),
+        # or None if no stage has completed with a value (e.g. before the first stage or after an error).
+        self.last_stage: tuple[str, int, Any] | None = None
         self.live_perturbs = 0
         self.recorded_perturbs = 0
 
@@ -201,6 +207,59 @@ def _recorded_through_view_or_ignore(spec_by_name: dict[str, dict[str, Any]], cp
     """True when a recorded checkpoint value is a view or has ignored paths, so it is not the real value."""
     spec = spec_by_name.get(stage_base(str(cp.get('name', '')), spec_by_name), {})
     return bool(spec.get('view') or spec.get('ignore'))
+
+
+def _get_input_arg(
+    fn: Any,
+    capture_spec: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[bool, Any]:
+    """Return (found, value) for the argument _replace_input_arg would replace."""
+    if capture_spec == 'return':
+        if args:
+            return True, args[0]
+        params = list(inspect.signature(fn).parameters.keys())
+        if params and params[0] in kwargs:
+            return True, kwargs[params[0]]
+        return False, None
+    arg_key = capture_spec[4:]
+    if arg_key.isdigit():
+        idx = int(arg_key)
+        if idx < len(args):
+            return True, args[idx]
+        params = list(inspect.signature(fn).parameters.keys())
+        if idx < len(params) and params[idx] in kwargs:
+            return True, kwargs[params[idx]]
+        return False, None
+    if arg_key in kwargs:
+        return True, kwargs[arg_key]
+    params = list(inspect.signature(fn).parameters.keys())
+    if arg_key in params:
+        idx = params.index(arg_key)
+        if idx < len(args):
+            return True, args[idx]
+    return False, None
+
+
+def _input_sha_of(
+    fn: Any,
+    capture_spec: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    max_depth: int,
+) -> str | None:
+    """SHA-256 of canonical JSON of serialize(arg, max_depth) for the replaceable argument, or None."""
+    has_arg, arg_val = _get_input_arg(fn, capture_spec, args, kwargs)
+    if not has_arg:
+        return None
+    return sha256_bytes(canonical_json(serialize(arg_val, max_depth=max_depth)).encode('utf-8'))
+
+
+def _matches_old_event_name(old_name: Any, name: str, call_num: int) -> bool:
+    if old_name == f'{name}#{call_num}':
+        return True
+    return call_num == 1 and old_name == name
 
 
 def _replace_input_arg(
@@ -482,14 +541,16 @@ def capture_records(
                     raise _NestedCallAbort()
                 iso_flag: bool | None = None
                 iso_reason: str | None = None
+                call_num = state.call_counts.get(name, 0) + 1
+                state.call_counts[name] = call_num
                 if state.old_checkpoints is not None:
-                    state.call_counts[name] = state.call_counts.get(name, 0) + 1
-                    pos = _find_old_checkpoint_pos(state.old_checkpoints, name, state.call_counts[name])
+                    pos = _find_old_checkpoint_pos(state.old_checkpoints, name, call_num)
                     if pos is None:
                         iso_flag, iso_reason = False, 'checkpoint not found in old capture'
                     elif pos == 0:
                         iso_flag, iso_reason = False, 'no earlier checkpoint'
                     else:
+                        old_cp = state.old_checkpoints[pos]
                         prev_cp = state.old_checkpoints[pos - 1]
                         if prev_cp.get('error'):
                             iso_flag, iso_reason = False, 'previous checkpoint errored'
@@ -503,24 +564,46 @@ def capture_records(
                             )
                             if replaced is None:
                                 iso_flag, iso_reason = False, 'target has no replaceable input argument'
-                            elif not _same_shape(serialize(replaced[2], max_depth=state.max_depth), prev_cp.get('value')):
-                                iso_flag, iso_reason = False, (
-                                    "the argument it would replace does not have the previous stage's shape "
-                                    '(self, or not the previous output: use capture "arg:NAME")'
-                                )
                             else:
-                                args, kwargs, _ = replaced
-                                iso_flag = True
-                                if name not in state.fed:
-                                    state.fed.append(name)
+                                new_arg_ser = serialize(replaced[2], max_depth=state.max_depth)
+                                if not _same_shape(new_arg_ser, prev_cp.get('value')):
+                                    iso_flag, iso_reason = False, (
+                                        "the argument it would replace does not have the previous stage's shape "
+                                        '(self, or not the previous output: use capture "arg:NAME")'
+                                    )
+                                elif 'input_sha' not in old_cp:
+                                    iso_flag, iso_reason = False, OLD_NO_INPUT_SHA_REASON
+                                elif old_cp.get('input_sha') != sha256_bytes(
+                                    canonical_json(prev_cp.get('value')).encode('utf-8')
+                                ):
+                                    iso_flag, iso_reason = False, OLD_GLUE_REASON
+                                elif (
+                                    state.last_stage is None
+                                    or not _matches_old_event_name(prev_cp.get('name'), state.last_stage[0], state.last_stage[1])
+                                    or canonical_json(new_arg_ser) != canonical_json(state.last_stage[2])
+                                ):
+                                    iso_flag, iso_reason = False, NEW_GLUE_REASON
+                                else:
+                                    args, kwargs, _ = replaced
+                                    iso_flag = True
+                                    if name not in state.fed:
+                                        state.fed.append(name)
                     if iso_flag is False and iso_reason is not None:
                         state.not_isolated.setdefault(name, iso_reason)
+                input_sha = _input_sha_of(fn, capture_spec, args, kwargs, state.max_depth)
                 state.stack.append(name)
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as exc:
+                    state.last_stage = None
                     if not state.error_recorded:
-                        ev: dict[str, Any] = {'name': name, 'value': None, 'error': _format_error(exc), 'depth': depth}
+                        ev: dict[str, Any] = {
+                            'name': name,
+                            'value': None,
+                            'error': _format_error(exc),
+                            'depth': depth,
+                            'input_sha': input_sha,
+                        }
                         if iso_flag is True:
                             ev['isolated'] = True
                         elif iso_flag is False:
@@ -548,6 +631,9 @@ def capture_records(
                     viewed = apply_view(captured, view_spec)
                     serialized = serialize(viewed, max_depth=state.max_depth)
                     serialized = apply_ignore(serialized, ignore_paths)
+                    if state.old_checkpoints is not None:
+                        # Stages with view/ignore are ineligible for feeding anyway; avoid traversing raw data a view omits.
+                        state.last_stage = None if (view_spec or ignore_paths) else (name, call_num, serialized)
                     if hit and not live_hit:
                         serialized = perturb_serialized_value(serialized)
                         state.recorded_perturbs += 1
@@ -556,6 +642,7 @@ def capture_records(
                         'value': serialized,
                         'error': None,
                         'depth': depth,
+                        'input_sha': input_sha,
                     }
                     if iso_flag is True:
                         ev['isolated'] = True
@@ -563,6 +650,8 @@ def capture_records(
                         ev['isolated'] = False
                         ev['isolated_reason'] = iso_reason
                     state.events.append(ev)
+                elif state.old_checkpoints is not None:
+                    state.last_stage = None
                 return result
             return wrapper
 
@@ -663,7 +752,13 @@ def capture_records(
                 pass
             except Exception as exc:
                 if not state.error_recorded:
-                    state.events.append({'name': '__entry__', 'value': None, 'error': _format_error(exc), 'depth': 0})
+                    state.events.append({
+                        'name': '__entry__',
+                        'value': None,
+                        'error': _format_error(exc),
+                        'depth': 0,
+                        'input_sha': None,
+                    })
                     state.error_recorded = True
             finally:
                 if tracer is not None:
