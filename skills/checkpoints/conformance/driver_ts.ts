@@ -103,6 +103,7 @@ for (const line of lines) {
     checkpoint("nil_val", null);
     checkpoint("sci_val", 1e-7);
     checkpoint("big_int", 2 ** 60);
+    checkpoint("parse#1", 7);
     if (isoFlag !== "--isolated-from") confirmEntry(true);
   } else if (row.case === "err_msg") {
     checkpoint("err", null, errorText(new OrderError("  bad input  ")));

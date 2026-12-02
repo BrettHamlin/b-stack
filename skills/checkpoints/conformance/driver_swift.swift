@@ -97,6 +97,7 @@ struct ConformanceDriver {
                 rec.checkpoint("nil_val", nil)
                 rec.checkpoint("sci_val", 1e-7)
                 rec.checkpoint("big_int", 1 << 60)
+                rec.checkpoint("parse#1", 7)
                 if isolatedFrom == nil { rec.confirmEntry(true) }
             } else if caseName == "err_msg" {
                 rec.checkpoint("err", nil, error: errorText(OrderError(message: "  bad input  ")))

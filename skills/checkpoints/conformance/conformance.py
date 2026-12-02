@@ -113,6 +113,10 @@ def big_int() -> int:
     return 1 << 60
 
 
+def parse_lit() -> int:
+    return 7
+
+
 def err(msg: str):
     raise OrderError(msg)
 
@@ -134,6 +138,7 @@ def run(case: str):
         nil_val()
         sci_val()
         big_int()
+        parse_lit()
         return 'ok'
     if case == 'err_msg':
         return err('  bad input  ')

@@ -691,17 +691,55 @@ fun perturbSerialized(value: JsonValue): JsonValue = when (value) {
 
 private data class PerturbSpec(val name: String, val occ: Int?)
 
-private fun parsePerturbSpec(raw: String?): PerturbSpec? {
+private fun splitCallSuffix(name: String): Pair<String, String>? {
+    val hashIdx = name.lastIndexOf('#')
+    if (hashIdx < 0) return null
+    val occStr = name.substring(hashIdx + 1)
+    if (occStr.isNotEmpty() && occStr.all { it in '0'..'9' }) {
+        return name.substring(0, hashIdx) to occStr
+    }
+    return null
+}
+
+private fun stageBase(eventName: String, contractNames: Set<String>): String {
+    if (eventName in contractNames) return eventName
+    return splitCallSuffix(eventName)?.first ?: eventName
+}
+
+private fun validateContractNames(parsed: JsonValue, path: String): Set<String> {
+    val seen = LinkedHashSet<String>()
+    if (parsed is JsonValue.Obj) {
+        val cps = (parsed.entries["checkpoints"] as? JsonValue.Arr)?.items
+        if (cps != null) {
+            for (cp in cps) {
+                if (cp !is JsonValue.Obj) continue
+                val name = (cp.entries["name"] as? JsonValue.Str)?.value ?: continue
+                if (!seen.add(name)) {
+                    throw IllegalArgumentException("contract $path: duplicate checkpoint name \"$name\"")
+                }
+            }
+        }
+    }
+    for (name in seen.sortedWith(codePointComparator)) {
+        val split = splitCallSuffix(name)
+        if (split != null && split.first in seen) {
+            throw IllegalArgumentException(
+                "contract $path: checkpoint name \"$name\" looks like call ${split.second} of stage \"${split.first}\", " +
+                    "whose repeated calls are recorded as ${split.first}#1, ${split.first}#2, ...; rename one of them"
+            )
+        }
+    }
+    return seen
+}
+
+private fun parsePerturbSpec(raw: String?, contractNames: Set<String> = emptySet()): PerturbSpec? {
     val s = raw?.trim() ?: return null
     if (s.isEmpty()) return null
-    val hashIdx = s.lastIndexOf('#')
-    if (hashIdx > 0) {
-        val name = s.substring(0, hashIdx)
-        val occStr = s.substring(hashIdx + 1)
-        if (occStr.isNotEmpty() && occStr.all { it.isDigit() }) {
-            val occ = occStr.toIntOrNull()
-            if (occ != null && occ >= 1) return PerturbSpec(name, occ)
-        }
+    if (s in contractNames) return PerturbSpec(s, null)
+    val split = splitCallSuffix(s)
+    if (split != null && split.first.isNotEmpty()) {
+        val occ = split.second.toIntOrNull()
+        if (occ != null && occ >= 1) return PerturbSpec(split.first, occ)
     }
     return PerturbSpec(s, null)
 }
@@ -749,9 +787,10 @@ data class OldStageLookup(val ok: Boolean, val value: Any? = null, val reason: S
 class OldCapture(
     val byId: Map<String, List<Map<String, JsonValue>>>,
     private val viewOrIgnoreByName: Map<String, String> = emptyMap(),
+    private val contractNames: Set<String> = emptySet(),
 ) {
     fun get(id: String, stageName: String): OldStageLookup {
-        val base = stageName.substringBefore('#')
+        val base = stageBase(stageName, contractNames)
         val blocked = viewOrIgnoreByName[base]
         if (blocked != null) return OldStageLookup(ok = false, reason = blocked)
         val cps = byId[id] ?: return OldStageLookup(ok = false, reason = "input id not found in old capture")
@@ -782,12 +821,17 @@ fun loadOldCapture(path: String, contractPath: String? = null): OldCapture {
             ?: emptyList()
         byId[id] = cps
     }
-    val viewOrIgnore = if (contractPath != null) {
-        extractViewOrIgnore(parseJsonFile(contractPath))
+    val viewOrIgnore: Map<String, String>
+    val names: Set<String>
+    if (contractPath != null) {
+        val parsed = parseJsonFile(contractPath)
+        names = validateContractNames(parsed, contractPath)
+        viewOrIgnore = extractViewOrIgnore(parsed)
     } else {
-        CheckpointRecorder.shared.viewOrIgnoreByName
+        viewOrIgnore = CheckpointRecorder.shared.viewOrIgnoreByName
+        names = CheckpointRecorder.shared.contractNames
     }
-    return OldCapture(byId, viewOrIgnore)
+    return OldCapture(byId, viewOrIgnore, names)
 }
 
 data class CheckpointEvent(
@@ -817,6 +861,7 @@ class CheckpointRecorder {
     private val notIsolatedByName = LinkedHashMap<String, String>()
     private val ignoreByName = LinkedHashMap<String, List<String>>()
     internal var viewOrIgnoreByName: Map<String, String> = emptyMap()
+    internal var contractNames: Set<String> = emptySet()
     private val startedTargets = HashSet<String>()
     private var recordCount: Int = 0
     private var entryChecked: Int = 0
@@ -902,8 +947,10 @@ class CheckpointRecorder {
 
     fun setContract(path: String): String {
         val parsed = parseJsonFile(path)
+        val names = validateContractNames(parsed, path)
         val hash = sha256Hex(canonicalJson(parsed).toByteArray(StandardCharsets.UTF_8))
         contractHash = hash
+        contractNames = names
 
         val sharedIgnore = ArrayList<String>()
         ignoreByName.clear()
@@ -974,7 +1021,7 @@ class CheckpointRecorder {
 
     private fun activePerturb(): PerturbSpec? {
         val raw = if (hasPerturbOverride) perturbOverride else System.getenv("CHECKPOINTS_PERTURB")
-        return parsePerturbSpec(raw)
+        return parsePerturbSpec(raw, contractNames)
     }
 
     private fun resolveIsolatedReason(isolated: Boolean?, isolatedReason: String?): String {

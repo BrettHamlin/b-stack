@@ -99,6 +99,7 @@ fun main(args: Array<String>) {
                 rec.checkpoint("nil_val", null)
                 rec.checkpoint("sci_val", 1e-7)
                 rec.checkpoint("big_int", 1L shl 60)
+                rec.checkpoint("parse#1", 7)
                 if (isolatedFrom == null) rec.confirmEntry(true)
             }
             "err_msg" -> {
