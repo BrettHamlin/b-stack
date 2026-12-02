@@ -242,27 +242,14 @@ def generate_inputs(
     boundary_emitted = 0
     boundary_dropped_budget = 0
     if boundary_quota > 0 and bases:
-        base_queues = [
-            generate_boundary_mutations(base, shape, boundary_consts, tier=tier)
-            for base in bases
-        ]
-        idx_b = 0
-        active_queues = [q for q in base_queues if q]
-        while active_queues:
-            next_queues: list[list[tuple[Any, str]]] = []
-            for q in active_queues:
-                if idx_b < len(q):
-                    mut_val, _label = q[idx_b]
-                    if boundary_emitted < boundary_quota and len(chosen) < count:
-                        if add_candidate(mut_val, None, 'boundary'):
-                            boundary_emitted += 1
-                    else:
-                        if _dedupe_key(mut_val) not in seen_keys:
-                            boundary_dropped_budget += 1
-                if idx_b + 1 < len(q):
-                    next_queues.append(q)
-            active_queues = next_queues
-            idx_b += 1
+        for base in bases:
+            for mut_val, _label in generate_boundary_mutations(base, shape, boundary_consts, tier=tier):
+                if boundary_emitted < boundary_quota and len(chosen) < count:
+                    if add_candidate(mut_val, None, 'boundary'):
+                        boundary_emitted += 1
+                else:
+                    if _dedupe_key(mut_val) not in seen_keys:
+                        boundary_dropped_budget += 1
     boundary_s = round(time.monotonic() - t_boundary, 4)
 
     # Phase 2: systematic type-aware edge mutations with boundary controls on diverse clean bases.

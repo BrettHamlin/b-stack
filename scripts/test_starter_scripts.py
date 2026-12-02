@@ -10913,6 +10913,30 @@ class TestCheckpointGenerator(unittest.TestCase):
         note_muts = [val['note'] for val, lbl in muts if lbl.startswith('note:')]
         self.assertTrue(all(len(s) >= 20 for s in note_muts), note_muts)
 
+    def test_boundary_preserves_float_type_and_probes_below_sample_min_len(self) -> None:
+        from checkpoints.generator.mutate import generate_boundary_mutations
+        from checkpoints.generator.shape import infer_shape
+
+        samples = [
+            {'rate': 1.5, 'text': 'abcdef', 'items': [1, 2, 3]},
+            {'rate': 2.5, 'text': 'ghijkl', 'items': [4, 5, 6]},
+        ]
+        shape = infer_shape(samples)
+        base = {'rate': 1.5, 'text': 'abcdef', 'items': [1, 2, 3]}
+        muts = generate_boundary_mutations(base, shape, [2, 5, 2**53 + 1], tier='valid')
+
+        rate_vals = [val['rate'] for val, lbl in muts if lbl.startswith('rate:')]
+        self.assertIn(5.0, rate_vals)
+        self.assertTrue(all(type(v) is float for v in rate_vals), rate_vals)
+        # 2**53 + 1 is not exactly representable as float64 and must be skipped (while its even neighbors remain exact).
+        self.assertFalse(any(lbl == f'rate:bnd_{2**53 + 1}' for _, lbl in muts))
+
+        # Constant 5 below observed sample min_len 6 must emit len 4, 5, 6; constant 2 below list min_len 3 must emit len 1, 2, 3.
+        text_lens = {len(val['text']) for val, lbl in muts if lbl.startswith('text:len_bnd_5')}
+        self.assertEqual(text_lens, {4, 5, 6})
+        list_lens = {len(val['items']) for val, lbl in muts if lbl.startswith('items:listlen_bnd_2')}
+        self.assertEqual(list_lens, {1, 2, 3})
+
     def test_no_coverage_stderr_mentions_boundary_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
@@ -12206,7 +12230,7 @@ class SweepTests(unittest.TestCase):
     def test_sweep_catches_off_by_one_boundary_mutant(self) -> None:
         src_tpl = (
             'def parse(rec):\n'
-            '    return {{"left": rec["left"], "right": rec["right"], "n": rec["n"]}}\n\n'
+            '    return {{"left": rec["left"], "right": rec["right"]}}\n\n'
             'def bucket(p):\n'
             '    a, b = p["left"], p["right"]\n'
             '    lim = min(len(a), len(b))\n'
@@ -12221,12 +12245,12 @@ class SweepTests(unittest.TestCase):
             '        b_str = "0-15"\n'
             '    else:\n'
             '        b_str = "16+"\n'
-            '    return {{"b": b_str, "hi": p["n"] {op} 37}}\n\n'
+            '    return {{"b": b_str}}\n\n'
             'def run(rec):\n'
             '    return bucket(parse(rec))\n'
         )
         samples = ''.join(
-            json.dumps({'id': f's{i}', 'rec': {'left': f'ab{i}_x', 'right': f'ab{i}_y', 'n': i + 1}}) + '\n'
+            json.dumps({'id': f's{i}', 'rec': {'left': f'ab{i}_x', 'right': f'ab{i}_y'}}) + '\n'
             for i in range(6)
         )
         contract = json.dumps({
@@ -12252,7 +12276,8 @@ class SweepTests(unittest.TestCase):
         work = self.root / 'work'
         proc = self.sweep(repo, work)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertGreaterEqual(len(self.groups(work, 'run')), 1)
+        keys = [k for g in self.groups(work, 'run') for k in g['keys']]
+        self.assertTrue(any(k.startswith('bucket | b | changed | ') for k in keys), keys)
 
 
 if __name__ == '__main__':

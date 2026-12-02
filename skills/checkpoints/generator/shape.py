@@ -225,18 +225,24 @@ def _apply_hint(node: dict[str, Any], hint: dict[str, Any]) -> None:
     if 'list' in node:
         if 'min_len' in hint:
             node['list']['min_len'] = int(hint['min_len'])
+            node['list']['hint_min_len'] = int(hint['min_len'])
         if 'max_len' in hint:
             node['list']['max_len'] = int(hint['max_len'])
-        if hint.get('non_empty') is True and node['list']['min_len'] < 1:
-            node['list']['min_len'] = 1
+        if hint.get('non_empty') is True:
+            if node['list']['min_len'] < 1:
+                node['list']['min_len'] = 1
+            node['list']['hint_min_len'] = max(int(node['list'].get('hint_min_len', 0)), 1)
 
     if 'string' in node:
         if 'min_len' in hint:
             node['string']['min_len'] = int(hint['min_len'])
+            node['string']['hint_min_len'] = int(hint['min_len'])
         if 'max_len' in hint:
             node['string']['max_len'] = int(hint['max_len'])
-        if hint.get('non_empty') is True and node['string']['min_len'] < 1:
-            node['string']['min_len'] = 1
+        if hint.get('non_empty') is True:
+            if node['string']['min_len'] < 1:
+                node['string']['min_len'] = 1
+            node['string']['hint_min_len'] = max(int(node['string'].get('hint_min_len', 0)), 1)
 
 
 def load_hints(path: str | Path | None) -> dict[str, dict[str, Any]]:
@@ -393,7 +399,12 @@ def generate_valid(
     return None
 
 
-def matches_shape(value: Any, shape: dict[str, Any]) -> bool:
+def matches_shape(
+    value: Any,
+    shape: dict[str, Any],
+    *,
+    respect_inferred_min_len: bool = True,
+) -> bool:
     """Return True if `value` conforms to the inferred type/key/length structure of `shape`."""
     types = shape.get('types', {})
     if not types:
@@ -412,13 +423,19 @@ def matches_shape(value: Any, shape: dict[str, Any]) -> bool:
     elif tag not in types:
         return False
 
+    if tag == 'str' and not respect_inferred_min_len:
+        st = shape.get('string', {})
+        if len(value) < int(st.get('hint_min_len', 0)):
+            return False
+
     if tag == 'list':
         arr = shape.get('list', {})
-        if len(value) < int(arr.get('min_len', 0)):
+        min_l = int(arr.get('min_len', 0)) if respect_inferred_min_len else int(arr.get('hint_min_len', 0))
+        if len(value) < min_l:
             return False
         item_shape = arr.get('item')
         if item_shape:
-            return all(matches_shape(el, item_shape) for el in value)
+            return all(matches_shape(el, item_shape, respect_inferred_min_len=respect_inferred_min_len) for el in value)
         return True
 
     if tag == 'dict':
@@ -428,7 +445,7 @@ def matches_shape(value: Any, shape: dict[str, Any]) -> bool:
                 if not entry.get('optional', False):
                     return False
             else:
-                if not matches_shape(value[k], entry['shape']):
+                if not matches_shape(value[k], entry['shape'], respect_inferred_min_len=respect_inferred_min_len):
                     return False
         for k in value:
             if k not in keys_spec:

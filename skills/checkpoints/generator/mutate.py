@@ -629,12 +629,21 @@ def generate_boundary_mutations(
         k = c + delta
         tag = f'bnd_{c}' if delta == 0 else (f'bnd_{c}_plus_1' if delta > 0 else f'bnd_{c}_minus_1')
         if kind == 'numeric':
-            path, _cur, _ns = target
-            cand = _set_at_path(base, path, k)
+            path, cur, ns = target
+            if isinstance(cur, float) and not _is_int_only(cur, ns):
+                try:
+                    num_val: int | float = float(k)
+                except OverflowError:
+                    return None
+                if not math.isfinite(num_val) or int(num_val) != k:
+                    return None
+            else:
+                num_val = k
+            cand = _set_at_path(base, path, num_val)
             label = f'{_format_path(path)}:{tag}'
         elif kind == 'string_len':
             path, _cur, ns = target
-            min_len = int((ns or {}).get('string', {}).get('min_len', 0))
+            min_len = int((ns or {}).get('string', {}).get('hint_min_len', 0))
             if k < min_len or k < 0 or k > max_len_const:
                 return None
             cand = _set_at_path(base, path, 'a' * k)
@@ -644,8 +653,8 @@ def generate_boundary_mutations(
             if k < 0 or k > max_len_const:
                 return None
             min_len = max(
-                int((s1 or {}).get('string', {}).get('min_len', 0)),
-                int((s2 or {}).get('string', {}).get('min_len', 0)),
+                int((s1 or {}).get('string', {}).get('hint_min_len', 0)),
+                int((s2 or {}).get('string', {}).get('hint_min_len', 0)),
             )
             total_len = max(k + 1, min_len)
             pad = 'z' * (total_len - k - 1)
@@ -655,7 +664,7 @@ def generate_boundary_mutations(
             label = f'{_format_path(path1)},{_format_path(path2)}:diff_{tag}'
         else:  # list_len
             path, cur, ns = target
-            min_len = int((ns or {}).get('list', {}).get('min_len', 0))
+            min_len = int((ns or {}).get('list', {}).get('hint_min_len', 0))
             if k < min_len or k < 0 or k > max_list_const:
                 return None
             if k == 0:
@@ -667,7 +676,7 @@ def generate_boundary_mutations(
             cand = _set_at_path(base, path, new_list)
             label = f'{_format_path(path)}:listlen_{tag}'
 
-        if shape is not None and not matches_shape(cand, shape):
+        if shape is not None and not matches_shape(cand, shape, respect_inferred_min_len=False):
             return None
         return cand, label
 
