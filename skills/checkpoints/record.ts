@@ -183,6 +183,46 @@ export function contractSha(path: string): string {
 // checkpoint's own), applied after serialization exactly as capture_py.py does.
 let ignoreByName = new Map<string, string[]>();
 let viewOrIgnoreByName = new Map<string, string>();
+let contractNames = new Set<string>();
+
+function splitCallSuffix(name: string): { base: string; occStr: string } | null {
+  const hash = name.lastIndexOf("#");
+  if (hash < 0) return null;
+  const occStr = name.slice(hash + 1);
+  if (/^[0-9]+$/.test(occStr)) {
+    return { base: name.slice(0, hash), occStr };
+  }
+  return null;
+}
+
+function stageBase(eventName: string, names: ReadonlySet<string>): string {
+  if (names.has(eventName)) return eventName;
+  const split = splitCallSuffix(eventName);
+  return split ? split.base : eventName;
+}
+
+function validateContractNames(contract: Record<string, unknown>, contractPath?: string): Set<string> {
+  const seen = new Set<string>();
+  const cps = Array.isArray(contract.checkpoints) ? (contract.checkpoints as Array<Record<string, unknown>>) : [];
+  const label = contractPath ? `contract ${contractPath}` : "contract";
+  for (const cp of cps) {
+    if (typeof cp?.name !== "string") continue;
+    if (seen.has(cp.name)) {
+      throw new Error(`${label}: duplicate checkpoint name ${JSON.stringify(cp.name)}`);
+    }
+    seen.add(cp.name);
+  }
+  for (const name of Array.from(seen).sort(compareCodePoints)) {
+    const split = splitCallSuffix(name);
+    if (split && seen.has(split.base)) {
+      throw new Error(
+        `${label}: checkpoint name ${JSON.stringify(name)} looks like call ${split.occStr} of stage ${JSON.stringify(split.base)}, ` +
+          `whose repeated calls are recorded as ${split.base}#1, ${split.base}#2, ...; rename one of them`,
+      );
+    }
+  }
+  return seen;
+}
 
 function parseIgnorePath(pattern: string): string[] {
   const tokens: string[] = [];
@@ -253,8 +293,10 @@ function extractViewOrIgnore(contract: Record<string, unknown>): Map<string, str
 }
 
 export function setContract(path: string): string {
-  contractHash = contractSha(path);
   const contract = JSON.parse(fs.readFileSync(path, "utf8"));
+  const names = validateContractNames(contract, path);
+  contractHash = contractSha(path);
+  contractNames = names;
   const depth = contract.serialize?.max_depth;
   if (depth !== undefined) setMaxDepth(depth);
   const shared: string[] = Array.isArray(contract.ignore) ? contract.ignore : [];
@@ -483,24 +525,24 @@ export function errorText(err: unknown): string {
   return msg ? `${name}: ${msg}` : name;
 }
 
-function parsePerturbSpec(spec: string | null | undefined): { name: string; occ: number | null } | null {
+function parsePerturbSpec(
+  spec: string | null | undefined,
+  names: ReadonlySet<string> = new Set(),
+): { name: string; occ: number | null } | null {
   if (!spec || !spec.trim()) return null;
   const raw = spec.trim();
-  const hash = raw.lastIndexOf("#");
-  if (hash > 0) {
-    const name = raw.slice(0, hash);
-    const occStr = raw.slice(hash + 1);
-    if (/^\d+$/.test(occStr)) {
-      const occ = Number.parseInt(occStr, 10);
-      if (occ >= 1) return { name, occ };
-    }
+  if (names.has(raw)) return { name: raw, occ: null };
+  const split = splitCallSuffix(raw);
+  if (split && split.base.length > 0) {
+    const occ = Number.parseInt(split.occStr, 10);
+    if (occ >= 1) return { name: split.base, occ };
   }
   return { name: raw, occ: null };
 }
 
 function activePerturbSpec(): { name: string; occ: number | null } | null {
   const raw = perturbOverride !== undefined ? perturbOverride : process.env.CHECKPOINTS_PERTURB;
-  return parsePerturbSpec(raw);
+  return parsePerturbSpec(raw, contractNames);
 }
 
 export function perturbSerialized(value: unknown): unknown {
@@ -610,13 +652,17 @@ export function loadOldCapture(path: string, contractPath?: string): OldCapture 
     const rec = JSON.parse(trimmed) as CaptureRecord;
     byId.set(rec.id, Array.isArray(rec.checkpoints) ? rec.checkpoints : []);
   }
-  const viewOrIgnore = contractPath
-    ? extractViewOrIgnore(JSON.parse(fs.readFileSync(contractPath, "utf8")))
-    : viewOrIgnoreByName;
+  let viewOrIgnore = viewOrIgnoreByName;
+  let names: ReadonlySet<string> = contractNames;
+  if (contractPath) {
+    const parsed = JSON.parse(fs.readFileSync(contractPath, "utf8")) as Record<string, unknown>;
+    names = validateContractNames(parsed, contractPath);
+    viewOrIgnore = extractViewOrIgnore(parsed);
+  }
   return {
     byId,
     get(id: string, stageName: string): OldStageLookup {
-      const base = stageName.split("#", 1)[0]!;
+      const base = stageBase(stageName, names);
       const blocked = viewOrIgnore.get(base);
       if (blocked) return { ok: false, reason: blocked };
       const cps = byId.get(id);

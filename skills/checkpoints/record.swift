@@ -455,16 +455,62 @@ public func perturbSerialized(_ value: JSONValue) -> JSONValue {
     }
 }
 
-private func parsePerturbSpec(_ raw: String?) -> (name: String, occ: Int?)? {
+public enum CheckpointContractError: Error, CustomStringConvertible {
+    case invalid(String)
+
+    public var description: String {
+        switch self {
+        case .invalid(let msg): return msg
+        }
+    }
+}
+
+private func splitCallSuffix(_ name: String) -> (base: String, occStr: String)? {
+    guard let hashIdx = name.lastIndex(of: "#") else { return nil }
+    let occStr = String(name[name.index(after: hashIdx)...])
+    guard !occStr.isEmpty, occStr.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) else {
+        return nil
+    }
+    return (String(name[..<hashIdx]), occStr)
+}
+
+private func stageBase(_ eventName: String, contractNames: Set<String>) -> String {
+    if contractNames.contains(eventName) { return eventName }
+    if let split = splitCallSuffix(eventName) { return split.base }
+    return eventName
+}
+
+private func validateContractNames(_ parsed: JSONValue, path: String) throws -> Set<String> {
+    var seen: Set<String> = []
+    if case .object(let obj) = parsed, case .array(let cps) = obj["checkpoints"] {
+        for cp in cps {
+            guard case .object(let cpObj) = cp, case .string(let name) = cpObj["name"] else { continue }
+            if seen.contains(name) {
+                throw CheckpointContractError.invalid("contract \(path): duplicate checkpoint name \"\(name)\"")
+            }
+            seen.insert(name)
+        }
+    }
+    for name in seen.sorted(by: compareCodePoints) {
+        if let split = splitCallSuffix(name), seen.contains(split.base) {
+            throw CheckpointContractError.invalid(
+                "contract \(path): checkpoint name \"\(name)\" looks like call \(split.occStr) of stage \"\(split.base)\", " +
+                "whose repeated calls are recorded as \(split.base)#1, \(split.base)#2, ...; rename one of them"
+            )
+        }
+    }
+    return seen
+}
+
+private func parsePerturbSpec(_ raw: String?, contractNames: Set<String> = []) -> (name: String, occ: Int?)? {
     guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
         return nil
     }
-    if let hashIdx = s.lastIndex(of: "#"), hashIdx > s.startIndex {
-        let name = String(s[..<hashIdx])
-        let occStr = String(s[s.index(after: hashIdx)...])
-        if !occStr.isEmpty && occStr.allSatisfy({ $0.isNumber }), let occ = Int(occStr), occ >= 1 {
-            return (name, occ)
-        }
+    if contractNames.contains(s) {
+        return (s, nil)
+    }
+    if let split = splitCallSuffix(s), !split.base.isEmpty, let occ = Int(split.occStr), occ >= 1 {
+        return (split.base, occ)
     }
     return (s, nil)
 }
@@ -541,14 +587,20 @@ private func extractViewOrIgnore(_ parsed: JSONValue) -> [String: String] {
 public struct OldCapture {
     public let byId: [String: [[String: Any]]]
     private let viewOrIgnoreByName: [String: String]
+    private let contractNames: Set<String>
 
-    public init(byId: [String: [[String: Any]]], viewOrIgnoreByName: [String: String] = [:]) {
+    public init(
+        byId: [String: [[String: Any]]],
+        viewOrIgnoreByName: [String: String] = [:],
+        contractNames: Set<String> = []
+    ) {
         self.byId = byId
         self.viewOrIgnoreByName = viewOrIgnoreByName
+        self.contractNames = contractNames
     }
 
     public func get(_ id: String, _ stageName: String) -> (value: Any?, reason: String?) {
-        let base = String(stageName.split(separator: "#", maxSplits: 1).first ?? Substring(stageName))
+        let base = stageBase(stageName, contractNames: contractNames)
         if let blocked = viewOrIgnoreByName[base] {
             return (nil, blocked)
         }
@@ -588,12 +640,16 @@ public func loadOldCapture(_ path: String, contractPath: String? = nil) throws -
         }
     }
     let viewOrIgnore: [String: String]
+    let names: Set<String>
     if let cp = contractPath {
-        viewOrIgnore = extractViewOrIgnore(try parseJSONFile(cp))
+        let parsed = try parseJSONFile(cp)
+        names = try validateContractNames(parsed, path: cp)
+        viewOrIgnore = extractViewOrIgnore(parsed)
     } else {
         viewOrIgnore = CheckpointRecorder.shared.viewOrIgnoreByName
+        names = CheckpointRecorder.shared.contractNames
     }
-    return OldCapture(byId: byId, viewOrIgnoreByName: viewOrIgnore)
+    return OldCapture(byId: byId, viewOrIgnoreByName: viewOrIgnore, contractNames: names)
 }
 
 public struct CheckpointEvent {
@@ -620,6 +676,7 @@ public final class CheckpointRecorder {
     private var notIsolatedByName: [String: String] = [:]
     private var ignoreByName: [String: [String]] = [:]
     internal var viewOrIgnoreByName: [String: String] = [:]
+    internal var contractNames: Set<String> = []
     private var recordCount: Int = 0
     private var entryChecked: Int = 0
     private var entryDisagreements: [String] = []
@@ -674,9 +731,11 @@ public final class CheckpointRecorder {
     @discardableResult
     public func setContract(_ path: String) throws -> String {
         let parsed = try parseJSONFile(path)
+        let names = try validateContractNames(parsed, path: path)
         let canonical = canonicalJSON(parsed)
         let hash = sha256Hex(Data(canonical.utf8))
         contractHash = hash
+        contractNames = names
 
         var sharedIgnore: [String] = []
         ignoreByName = [:]
@@ -747,9 +806,9 @@ public final class CheckpointRecorder {
 
     private func activePerturb() -> (name: String, occ: Int?)? {
         if let override = perturbOverride {
-            return parsePerturbSpec(override)
+            return parsePerturbSpec(override, contractNames: contractNames)
         }
-        return parsePerturbSpec(ProcessInfo.processInfo.environment["CHECKPOINTS_PERTURB"])
+        return parsePerturbSpec(ProcessInfo.processInfo.environment["CHECKPOINTS_PERTURB"], contractNames: contractNames)
     }
 
     private func _recordCheckpoint<T>(

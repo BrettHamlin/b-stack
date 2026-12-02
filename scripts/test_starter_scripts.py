@@ -5205,6 +5205,240 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual((proc.returncode, cps), (2, None))
         self.assertIn("'parse#1' looks like call 1 of stage 'parse'", proc.stderr)
 
+    def test_recorders_literal_hash_stage_names_and_collisions(self) -> None:
+        """record.ts, record.swift and record.kt match exact contract names before #k suffixes,
+        refuse colliding/duplicate names on setContract, and resolve literal #k bases in loadOldCapture."""
+        contract_lit = self.root / 'lit_hash.json'
+        contract_lit.write_text(json.dumps({
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'parse#1', 'target': 'demo.parse', 'why': 'Literal #1 stage'},
+                {'name': 'total', 'target': 'demo.total', 'why': 'Downstream stage'},
+            ],
+        }), encoding='utf-8')
+        contract_rep = self.root / 'lit_rep.json'
+        contract_rep.write_text(json.dumps({
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [{'name': 'parse#1', 'target': 'demo.parse', 'why': 'Repeated literal #1'}],
+        }), encoding='utf-8')
+        contract_collide = self.root / 'lit_collide.json'
+        contract_collide.write_text(json.dumps({
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'demo.parse', 'why': 'Base stage'},
+                {'name': 'parse#1', 'target': 'demo.parse2', 'why': 'Colliding stage'},
+            ],
+        }), encoding='utf-8')
+        contract_dup = self.root / 'lit_dup.json'
+        contract_dup.write_text(json.dumps({
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'demo.a', 'why': 'First'},
+                {'name': 'parse', 'target': 'demo.b', 'why': 'Duplicate'},
+            ],
+        }), encoding='utf-8')
+        contract_ign = self.root / 'lit_ign.json'
+        contract_ign.write_text(json.dumps({
+            'entry': 'demo.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 'parse#1', 'target': 'demo.parse', 'ignore': ['x'], 'why': 'Ignored literal #1'},
+                {'name': 'total', 'target': 'demo.total', 'why': 'Plain stage'},
+            ],
+        }), encoding='utf-8')
+        inputs = self.write_jsonl('lit_in.jsonl', [{'id': 't-1', 'x': 10}])
+        old_cap = self.write_jsonl('lit_old.jsonl', [{
+            'id': 't-1',
+            'checkpoints': [
+                {'name': 'parse#1', 'value': 15, 'error': None},
+                {'name': 'parse#1#2', 'value': 25, 'error': None},
+                {'name': 'total', 'value': 30, 'error': None},
+            ],
+        }])
+
+        # 1. TypeScript
+        ts_ver = self.root / 'lit_ts_ver.ts'
+        ts_ver.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            const [,, c, inp, out] = process.argv;
+            setContract(c!); setInputs(inp!); setOutput(out!);
+            for (const line of fs.readFileSync(inp!, "utf8").split("\\n").filter(Boolean)) {{
+              const row = JSON.parse(line);
+              begin(row.id);
+              const p = checkpoint("parse#1", row.x + 5);
+              checkpoint("total", p * 2);
+              confirmEntry(true);
+              end();
+            }}
+            finish();
+        '''), encoding='utf-8')
+        ts_probe = self.root / 'lit_ts_probe.ts'
+        ts_probe.write_text(textwrap.dedent(f'''
+            import * as fs from "node:fs";
+            import {{ begin, checkpoint, end, finish, loadOldCapture, setContract, setOutput, setPerturb }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
+            function checkReject(p: string): string {{
+              try {{ setContract(p); return "OK"; }} catch (e) {{ return String(e); }}
+            }}
+            const outAll = {json.dumps(str(self.root / 'ts_rep_all.jsonl'))};
+            const outOcc = {json.dumps(str(self.root / 'ts_rep_occ.jsonl'))};
+            setContract({json.dumps(str(contract_rep))});
+            setOutput(outAll); setPerturb("parse#1"); begin("t-1"); checkpoint("parse#1", 10); checkpoint("parse#1", 20); end(); finish();
+            setOutput(outOcc); setPerturb("parse#1#2"); begin("t-1"); checkpoint("parse#1", 10); checkpoint("parse#1", 20); end(); finish();
+            const old = loadOldCapture({json.dumps(str(old_cap))}, {json.dumps(str(contract_ign))});
+            console.log(JSON.stringify({{
+              collide: checkReject({json.dumps(str(contract_collide))}),
+              dup: checkReject({json.dumps(str(contract_dup))}),
+              rep_all: JSON.parse(fs.readFileSync(outAll, "utf8").trim()).checkpoints.map((c: any) => [c.name, c.value]),
+              rep_occ: JSON.parse(fs.readFileSync(outOcc, "utf8").trim()).checkpoints.map((c: any) => [c.name, c.value]),
+              old_lit: old.get("t-1", "parse#1").ok,
+              old_lit_rep: old.get("t-1", "parse#1#2").ok,
+              old_plain: old.get("t-1", "total").ok,
+            }}));
+        '''), encoding='utf-8')
+
+        # 2. Swift
+        swift_dir = self._swift_test_cache_dir()
+        mod_cache = swift_dir / 'module-cache'
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        swift_ver_src = self.root / 'lit_swift_ver.swift'
+        swift_ver_src.write_text(textwrap.dedent('''
+            import Foundation
+            @main struct LitVer {
+              static func main() throws {
+                let a = CommandLine.arguments
+                let rec = CheckpointRecorder.shared
+                _ = try rec.setContract(a[1]); _ = try rec.setInputs(a[2]); try rec.setOutput(a[3])
+                for line in try String(contentsOfFile: a[2], encoding: .utf8).split(separator: "\\n") {
+                  let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+                  rec.begin(row["id"] as! String)
+                  let p = rec.checkpoint("parse#1", (row["x"] as! Int) + 5)
+                  _ = rec.checkpoint("total", p * 2)
+                  rec.confirmEntry(true)
+                  _ = try rec.end()
+                }
+                try rec.finish()
+              }
+            }
+        '''), encoding='utf-8')
+        swift_ver_bin = self.root / 'lit_swift_ver'
+        subprocess.run(['swiftc', '-module-cache-path', str(mod_cache), str(CHECKPOINTS / 'record.swift'), str(swift_ver_src), '-o', str(swift_ver_bin)], check=True)
+        swift_probe_src = self.root / 'lit_swift_probe.swift'
+        swift_probe_src.write_text(textwrap.dedent(f'''
+            import Foundation
+            @main struct LitProbe {{
+              static func main() throws {{
+                let rec = CheckpointRecorder.shared
+                func checkReject(_ p: String) -> String {{
+                  do {{ _ = try rec.setContract(p); return "OK" }} catch {{ return "\\(error)" }}
+                }}
+                let outAll = {json.dumps(str(self.root / 'sw_rep_all.jsonl'))}
+                let outOcc = {json.dumps(str(self.root / 'sw_rep_occ.jsonl'))}
+                _ = try rec.setContract({json.dumps(str(contract_rep))})
+                try rec.setOutput(outAll); rec.setPerturb("parse#1"); rec.begin("t-1"); _ = rec.checkpoint("parse#1", 10); _ = rec.checkpoint("parse#1", 20); _ = try rec.end(); try rec.finish()
+                try rec.setOutput(outOcc); rec.setPerturb("parse#1#2"); rec.begin("t-1"); _ = rec.checkpoint("parse#1", 10); _ = rec.checkpoint("parse#1", 20); _ = try rec.end(); try rec.finish()
+                let old = try loadOldCapture({json.dumps(str(old_cap))}, contractPath: {json.dumps(str(contract_ign))})
+                func pairs(_ path: String) throws -> [[Any]] {{
+                  let obj = try JSONSerialization.jsonObject(with: Data(try String(contentsOfFile: path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines).utf8)) as! [String: Any]
+                  return (obj["checkpoints"] as! [[String: Any]]).map {{ [$0["name"]!, $0["value"]!] }}
+                }}
+                let res: [String: Any] = [
+                  "collide": checkReject({json.dumps(str(contract_collide))}),
+                  "dup": checkReject({json.dumps(str(contract_dup))}),
+                  "rep_all": try pairs(outAll),
+                  "rep_occ": try pairs(outOcc),
+                  "old_lit": old.get("t-1", "parse#1").reason == nil,
+                  "old_lit_rep": old.get("t-1", "parse#1#2").reason == nil,
+                  "old_plain": old.get("t-1", "total").reason == nil,
+                ]
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: res))
+              }}
+            }}
+        '''), encoding='utf-8')
+        swift_probe_bin = self.root / 'lit_swift_probe'
+        subprocess.run(['swiftc', '-module-cache-path', str(mod_cache), str(CHECKPOINTS / 'record.swift'), str(swift_probe_src), '-o', str(swift_probe_bin)], check=True)
+
+        # 3. Kotlin
+        sys.path.insert(0, str(CHECKPOINTS))
+        try:
+            import kotlin_tools
+        finally:
+            sys.path.remove(str(CHECKPOINTS))
+        kt_ver_src = self.root / 'lit_kt_ver.kt'
+        kt_ver_src.write_text(textwrap.dedent('''
+            import java.io.File
+            import java.nio.charset.StandardCharsets
+            fun main(args: Array<String>) {
+              val rec = CheckpointRecorder.shared
+              rec.setContract(args[0]); rec.setInputs(args[1]); rec.setOutput(args[2])
+              for (line in File(args[1]).readLines(StandardCharsets.UTF_8).filter { it.isNotBlank() }) {
+                val row = parseJson(line).asObject()
+                rec.begin(row["id"]!!.asString())
+                val p = rec.checkpoint("parse#1", (row["x"] as JsonValue.IntVal).value.toInt() + 5)
+                rec.checkpoint("total", p * 2)
+                rec.confirmEntry(true)
+                rec.end()
+              }
+              rec.finish()
+            }
+        '''), encoding='utf-8')
+        kt_ver_jar = self.root / 'lit_kt_ver.jar'
+        kotlin_tools.compile_kotlin([CHECKPOINTS / 'record.kt', kt_ver_src], kt_ver_jar)
+        kt_probe_src = self.root / 'lit_kt_probe.kt'
+        kt_probe_src.write_text(textwrap.dedent(f'''
+            import java.io.File
+            import java.nio.charset.StandardCharsets
+            fun main() {{
+              val rec = CheckpointRecorder.shared
+              fun checkReject(p: String): String = try {{ rec.setContract(p); "OK" }} catch (e: Exception) {{ e.message ?: e.toString() }}
+              val outAll = {json.dumps(str(self.root / 'kt_rep_all.jsonl'))}
+              val outOcc = {json.dumps(str(self.root / 'kt_rep_occ.jsonl'))}
+              rec.setContract({json.dumps(str(contract_rep))})
+              rec.setOutput(outAll); rec.setPerturb("parse#1"); rec.begin("t-1"); rec.checkpoint("parse#1", 10); rec.checkpoint("parse#1", 20); rec.end(); rec.finish()
+              rec.setOutput(outOcc); rec.setPerturb("parse#1#2"); rec.begin("t-1"); rec.checkpoint("parse#1", 10); rec.checkpoint("parse#1", 20); rec.end(); rec.finish()
+              val old = loadOldCapture({json.dumps(str(old_cap))}, {json.dumps(str(contract_ign))})
+              fun pairs(path: String): JsonValue {{
+                val obj = parseJson(File(path).readText(StandardCharsets.UTF_8).trim()) as JsonValue.Obj
+                val arr = (obj.entries["checkpoints"] as JsonValue.Arr).items.map {{ cp ->
+                  val o = (cp as JsonValue.Obj).entries
+                  JsonValue.Arr(listOf(o["name"]!!, o["value"]!!))
+                }}
+                return JsonValue.Arr(arr)
+              }}
+              val res = JsonValue.Obj(mapOf(
+                "collide" to JsonValue.Str(checkReject({json.dumps(str(contract_collide))})),
+                "dup" to JsonValue.Str(checkReject({json.dumps(str(contract_dup))})),
+                "rep_all" to pairs(outAll),
+                "rep_occ" to pairs(outOcc),
+                "old_lit" to JsonValue.Bool(old.get("t-1", "parse#1").ok),
+                "old_lit_rep" to JsonValue.Bool(old.get("t-1", "parse#1#2").ok),
+                "old_plain" to JsonValue.Bool(old.get("t-1", "total").ok),
+              ))
+              println(canonicalJson(res))
+            }}
+        '''), encoding='utf-8')
+        kt_probe_jar = self.root / 'lit_kt_probe.jar'
+        kotlin_tools.compile_kotlin([CHECKPOINTS / 'record.kt', kt_probe_src], kt_probe_jar)
+
+        for label, ver_cmd, probe_cmd in [
+            ('record.ts', f'{pinned_node()} {ts_ver} {{contract}} {{inputs}} {{out}}', [pinned_node(), str(ts_probe)]),
+            ('record.swift', f'{swift_ver_bin} {{contract}} {{inputs}} {{out}}', [str(swift_probe_bin)]),
+            ('record.kt', f'{kotlin_tools.java_bin()} -jar {kt_ver_jar} {{contract}} {{inputs}} {{out}}', [str(kotlin_tools.java_bin()), '-jar', str(kt_probe_jar)]),
+        ]:
+            with self.subTest(recorder=label):
+                ver = self.run_tool('verify.py', str(contract_lit), str(inputs), '--cmd', ver_cmd, '--json')
+                self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+                statuses = {c['name']: (c['status'], c['perturbation']) for c in json.loads(ver.stdout)['checkpoints']}
+                self.assertEqual(statuses, {'parse#1': ('OK', 'live'), 'total': ('OK', 'live')})
+
+                pr = subprocess.run(probe_cmd, capture_output=True, text=True)
+                self.assertEqual(pr.returncode, 0, pr.stderr)
+                out = json.loads(pr.stdout)
+                self.assertIn('looks like call 1 of stage', out['collide'])
+                self.assertIn('duplicate checkpoint name', out['dup'])
+                self.assertEqual(out['rep_all'], [['parse#1#1', 11], ['parse#1#2', 21]])
+                self.assertEqual(out['rep_occ'], [['parse#1#1', 10], ['parse#1#2', 21]])
+                self.assertEqual((out['old_lit'], out['old_lit_rep'], out['old_plain']), (False, False, True))
+
     def test_record_ts_matches_python_error_names_and_contract_max_depth(self) -> None:
         # A JS subclass keeps name "Error" unless set, so errorText uses the class name like Python's type name.
         # setContract reads serialize.max_depth, so both sides cut nesting off at the same depth.
