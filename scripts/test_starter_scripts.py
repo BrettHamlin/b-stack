@@ -5869,8 +5869,13 @@ class CheckpointsTests(unittest.TestCase):
                                     '--unverified', '--no-coverage', '--isolated-from', str(flat_old), '-o', str(iso_out))
                 self.assertEqual(iso.returncode, 0, iso.stderr)
                 iso_rec = json.loads(iso_out.read_text(encoding='utf-8').strip())
-                self.assertEqual([(c['name'], c['value'], c['isolated']) for c in iso_rec['checkpoints']],
-                                 [('parse', 12, False), ('total', 33, True)])
+                self.assertEqual(
+                    [(c['name'], c['value'], c['isolated'], c.get('isolated_reason')) for c in iso_rec['checkpoints']],
+                    [
+                        ('parse', 12, False, 'no earlier checkpoint'),
+                        ('total', 36, False, "old capture has no input_sha, so it cannot show this stage's input was the previous stage's output"),
+                    ],
+                )
                 # And capture_py.py --isolated-from refuses the nested record from this recorder!
                 nest_old = self.root / f'nest_old_{label}.jsonl'
                 nest_old.write_text(json.dumps(recs['err_then_nest'], sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
