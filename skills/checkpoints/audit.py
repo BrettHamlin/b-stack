@@ -536,24 +536,27 @@ def audit_run(
                         f'old-side coverage not recorded ({cov_unaudited["tool"]} on {label}); measure and report it in the hand-back',
                     )
 
-    # Validate input_sha format on old_path (all or none, each 64-hex or null)
-    try:
-        old_in_sha_state, old_in_sha_err = _input_sha_state(old_path) if old_path.is_file() else ('none', None)
-    except _MalformedFile as exc:
-        old_in_sha_state, old_in_sha_err = 'invalid', str(exc)
-    if old_in_sha_err:
-        add('input_sha', 'FAIL', old_in_sha_err)
+    # Validate input_sha format (all or none, each 64-hex or null, only with depth) and markers on both captures.
+    for cap_p in (old_path, new_path):
+        if not cap_p.is_file():
+            continue
+        try:
+            _, in_sha_err = _input_sha_state(cap_p)
+            mk_err = _marker_problem(cap_p)
+        except _MalformedFile as exc:
+            in_sha_err, mk_err = str(exc), None
+        if in_sha_err:
+            add('input_sha', 'FAIL', in_sha_err)
+            break
+        if mk_err:
+            add('isolated', 'FAIL', mk_err)
+            break
 
     # An isolated-stage sweep has no entry check of its own (its stages get the old side's input), so it
     # only passes next to a normal sweep that does: --main points at that run, which must pass in full,
     # without being isolated itself, on the same contract and inputs.
-    try:
-        marker_problem = _marker_problem(new_path) if saw_isolated else None
-    except _MalformedFile as exc:
-        marker_problem = str(exc)
-    if marker_problem:
-        add('isolated', 'FAIL', marker_problem)
-    elif saw_isolated:
+    already_failed_marker = any(c['name'] == 'isolated' and c['status'] == 'FAIL' for c in checks)
+    if not already_failed_marker and saw_isolated:
         try:
             glue_err, glue_unchecked = _isolated_glue_problem(old_path, new_path)
         except _MalformedFile as exc:
@@ -583,8 +586,8 @@ def audit_run(
             else:
                 add('isolated', 'PASS', f'normal sweep at {main_paths["new_path"].parent} passes, with its entry check, on the same contract and inputs')
             if glue_unchecked:
-                add('glue_check', 'NOTE', 'old capture has no input_sha, so glue between stages was not checked')
-    elif main_paths is not None:
+                add('glue_check', 'NOTE', 'old capture has no input_sha, so glue between stages was not checked; unisolated stages must still be compared on the same input in run/ or directed/')
+    elif not already_failed_marker and main_paths is not None:
         add('isolated', 'FAIL', '--main passed, but new capture sidecar does not have isolated: true')
 
     # 5. Capture inputs must match each other AND the verify stamp's inputs_sha
@@ -881,6 +884,12 @@ def _input_sha_state(path: Path) -> tuple[str, str | None]:
                 continue
             present = 'input_sha' in cp
             has.append(present)
+            if present and 'depth' not in cp:
+                return (
+                    'invalid',
+                    f'{path.parent.name}/{path.name}: input {rec.get("id")!r} stage {str(cp.get("name"))!r} has '
+                    'input_sha without depth (input_sha is only allowed with depth)',
+                )
             if present and not is_valid_input_sha(cp.get('input_sha')):
                 return (
                     'invalid',
@@ -893,7 +902,7 @@ def _input_sha_state(path: Path) -> tuple[str, str | None]:
         return (
             'mixed',
             f'some events in {path.parent.name}/{path.name} have "input_sha" and some do not, so it is malformed: '
-            'write input_sha on every event or on none. Capture the old side again',
+            'write input_sha on every event or on none. Capture again with the current recorder',
         )
     return ('all', None) if all(has) else ('none', None)
 
@@ -906,13 +915,19 @@ def _isolated_glue_problem(old_path: Path, new_path: Path) -> tuple[str | None, 
     state, err = _input_sha_state(old_path)
     if err:
         return err, False
+    new_recs = _jsonl(new_path)
     if state == 'none':
-        return None, True
+        any_fed = any(
+            isinstance(cp, dict) and cp.get('isolated') is True
+            for rec in new_recs
+            for cp in (rec.get('checkpoints') or [])
+        )
+        return None, any_fed
     old_by_id: dict[Any, list[dict[str, Any]]] = {
         rec.get('id'): [cp for cp in (rec.get('checkpoints') or []) if isinstance(cp, dict)]
         for rec in _jsonl(old_path)
     }
-    for rec in _jsonl(new_path):
+    for rec in new_recs:
         old_cps = old_by_id.get(rec.get('id'), [])
         for cp in rec.get('checkpoints') or []:
             if not isinstance(cp, dict) or cp.get('isolated') is not True:
@@ -933,7 +948,9 @@ def _isolated_glue_problem(old_path: Path, new_path: Path) -> tuple[str | None, 
                 return (
                     f'input {rec.get("id")!r} stage {str(name)!r} is marked isolated: true, '
                     f'but old input_sha ({old_in_sha!r}) does not match previous stage value digest '
-                    f'({prev_val_sha[:12]}...): glue between stages invalidates feeding',
+                    f'({prev_val_sha[:12]}...): glue between stages invalidates feeding. '
+                    'Recapture isolated/ with the current capture_py.py, or leave this stage unisolated and compare '
+                    'it on the same input in run/ or directed/',
                     False,
                 )
     return None, False

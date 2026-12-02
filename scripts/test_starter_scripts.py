@@ -5206,13 +5206,58 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(r_fg.returncode, 1)
         self.assertIn('glue between stages invalidates feeding', r_fg.stdout)
 
-        # 5. Old capture with depth and no input_sha passes with a NOTE that glue was not checked.
+        # 5. Old capture with depth and no input_sha: no NOTE when nothing was fed, NOTE when a stage is fed.
         w_none = build_handback('none', flat_src, mutate_old='none')
+        r_none_unfed = self.run_tool('audit.py', '--handback', str(w_none), '--json')
+        self.assertEqual(r_none_unfed.returncode, 0, r_none_unfed.stdout)
+        self.assertFalse(any(c['name'] == 'glue_check' for c in json.loads(r_none_unfed.stdout)['checks']))
+        np = w_none / 'isolated' / 'new.jsonl'
+        recs = [json.loads(l) for l in np.read_text(encoding='utf-8').splitlines()]
+        for rec in recs:
+            rec['checkpoints'][1]['isolated'] = True
+            rec['checkpoints'][1].pop('isolated_reason', None)
+        payload = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in recs).encode('utf-8')
+        np.write_bytes(payload)
+        mp = w_none / 'isolated' / 'new.jsonl.meta.json'
+        m = json.loads(mp.read_text(encoding='utf-8'))
+        m['output_sha'] = hashlib.sha256(payload).hexdigest()
+        mp.write_text(json.dumps(m, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        finish_dir(w_none / 'isolated', split_stages=True)
         r_none = self.run_tool('audit.py', '--handback', str(w_none), '--json')
         self.assertEqual(r_none.returncode, 0, r_none.stdout)
         d_none = json.loads(r_none.stdout)
         self.assertTrue(any(c['name'] == 'glue_check' and c['status'] == 'NOTE' and 'glue' in c['detail']
                             for c in d_none['checks']))
+
+        # 6. Trailing newline on a 64-hex input_sha is rejected (fullmatch, not $).
+        sys.path.insert(0, str(ROOT / 'skills/checkpoints'))
+        try:
+            import common as cp_common
+            good_sha = 'a' * 64
+            self.assertTrue(cp_common.is_valid_input_sha(good_sha))
+            self.assertTrue(cp_common.is_valid_input_sha(None))
+            self.assertFalse(cp_common.is_valid_input_sha(good_sha + '\n'))
+            self.assertFalse(cp_common.is_valid_input_sha('A' * 64))
+        finally:
+            sys.path.pop(0)
+
+        # 7. Marker carrying input_sha on a non-isolated capture (new.jsonl in run/) is also rejected.
+        w_run_mk = build_handback('runmk', flat_src)
+        rnp = w_run_mk / 'run' / 'new.jsonl'
+        rrecs = [json.loads(l) for l in rnp.read_text(encoding='utf-8').splitlines()]
+        rrecs[0]['checkpoints'] = [
+            {'name': 'a', 'isolated': False, 'isolated_reason': 'feeding changed control flow', 'input_sha': None},
+        ]
+        rpayload = ''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in rrecs).encode('utf-8')
+        rnp.write_bytes(rpayload)
+        rmp = w_run_mk / 'run' / 'new.jsonl.meta.json'
+        rm = json.loads(rmp.read_text(encoding='utf-8'))
+        rm['output_sha'] = hashlib.sha256(rpayload).hexdigest()
+        rmp.write_text(json.dumps(rm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        finish_dir(w_run_mk / 'run')
+        r_run_mk = self.run_tool('audit.py', '--handback', str(w_run_mk), '--json')
+        self.assertEqual(r_run_mk.returncode, 1)
+        self.assertIn('input_sha', r_run_mk.stdout)
 
     def _depth_capture(self, tag: str, names: list[tuple[str, str]], new_src: str, x: int, *,
                        old_src: str | None = None, strip_depth: bool = False) -> tuple[subprocess.CompletedProcess, list | None]:

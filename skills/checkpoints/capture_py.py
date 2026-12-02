@@ -621,9 +621,6 @@ def capture_records(
                 if state.perturb_spec is not None:
                     p_name, p_occ = state.perturb_spec
                     hit = p_name == name and (p_occ is None or p_occ == state.perturb_counts[name])
-                if state.old_checkpoints is not None:
-                    raw_captured = _extract_captured(fn, capture_spec, args, kwargs, result)
-                    state.last_stage = (name, call_num, serialize(raw_captured, max_depth=state.max_depth))
                 live_hit = False
                 # An isolated sweep feeds the next stage the old value, so keep perturbations in the recording.
                 if hit and live_capable and state.old_checkpoints is None:
@@ -634,6 +631,9 @@ def capture_records(
                     viewed = apply_view(captured, view_spec)
                     serialized = serialize(viewed, max_depth=state.max_depth)
                     serialized = apply_ignore(serialized, ignore_paths)
+                    if state.old_checkpoints is not None:
+                        # Stages with view/ignore are ineligible for feeding anyway; avoid traversing raw data a view omits.
+                        state.last_stage = None if (view_spec or ignore_paths) else (name, call_num, serialized)
                     if hit and not live_hit:
                         serialized = perturb_serialized_value(serialized)
                         state.recorded_perturbs += 1
@@ -650,6 +650,8 @@ def capture_records(
                         ev['isolated'] = False
                         ev['isolated_reason'] = iso_reason
                     state.events.append(ev)
+                elif state.old_checkpoints is not None:
+                    state.last_stage = None
                 return result
             return wrapper
 
