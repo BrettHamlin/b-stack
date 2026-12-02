@@ -66,14 +66,23 @@ def _package_prefixes(contract: dict[str, Any]) -> set[str]:
     return prefixes
 
 
+def _extract_int_const(expr: ast.expr) -> int | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+        return expr.value
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.USub, ast.UAdd)):
+        if isinstance(expr.operand, ast.Constant) and isinstance(expr.operand.value, int) and not isinstance(expr.operand.value, bool):
+            return -expr.operand.value if isinstance(expr.op, ast.USub) else expr.operand.value
+    return None
+
+
 def _analyze_module_ast(
     path: Path,
-) -> tuple[set[int], dict[int, int], dict[int, set[int]], dict[int, str], list[str], list[int | float]]:
+) -> tuple[set[int], dict[int, int], dict[int, set[int]], dict[int, str], list[str], list[int | float], list[int]]:
     """Analyze a Python source file for executable lines, conditional lines, match cases, function names, and constants."""
     try:
         tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
     except (OSError, SyntaxError):
-        return set(), {}, {}, {}, [], []
+        return set(), {}, {}, {}, [], [], []
 
     exec_lines: set[int] = set()
     cond_outcomes: dict[int, int] = {}
@@ -140,6 +149,7 @@ def _analyze_module_ast(
 
     str_consts: list[str] = []
     num_consts: list[int | float] = []
+    boundary_set: set[int] = set()
     seen_s: set[str] = set()
     seen_n: set[Any] = set()
     for node in ast.walk(tree):
@@ -151,8 +161,16 @@ def _analyze_module_ast(
             elif isinstance(v, (int, float)) and not isinstance(v, bool) and v not in seen_n:
                 seen_n.add(v)
                 num_consts.append(v)
+        elif isinstance(node, ast.Compare):
+            lefts = [node.left, *node.comparators[:-1]]
+            for left_expr, op, right_expr in zip(lefts, node.ops, node.comparators):
+                if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)):
+                    for side in (left_expr, right_expr):
+                        iv = _extract_int_const(side)
+                        if iv is not None:
+                            boundary_set.add(iv)
 
-    return exec_lines, cond_outcomes, match_cases, line_to_func, str_consts, num_consts
+    return exec_lines, cond_outcomes, match_cases, line_to_func, str_consts, num_consts, sorted(boundary_set)
 
 
 class OldTracer:
@@ -173,7 +191,7 @@ class OldTracer:
         self._cond_outcomes: dict[str, dict[int, int]] = {}
         self._match_cases: dict[str, dict[int, set[int]]] = {}
         self._line_to_func: dict[str, dict[int, str]] = {}
-        self.dictionary: dict[str, list[Any]] = {'strings': [], 'numbers': []}
+        self.dictionary: dict[str, list[Any]] = {'strings': [], 'numbers': [], 'boundaries': []}
         self._refresh_modules()
 
     @classmethod
@@ -188,6 +206,7 @@ class OldTracer:
     def _refresh_modules(self) -> None:
         seen_s = set(self.dictionary['strings'])
         seen_n = set(self.dictionary['numbers'])
+        seen_b = set(self.dictionary['boundaries'])
         for mod_name, mod in list(sys.modules.items()):
             if mod is None or not _in_packages(mod_name, self.prefixes):
                 continue
@@ -197,7 +216,7 @@ class OldTracer:
                 fkey = str(p)
                 if fkey not in self._pkg_files and p.is_file():
                     self._pkg_files[fkey] = p
-                    el, co, mc, l2f, sc, nc = _analyze_module_ast(p)
+                    el, co, mc, l2f, sc, nc, bc = _analyze_module_ast(p)
                     self._exec_lines[fkey] = el
                     self._cond_outcomes[fkey] = co
                     self._match_cases[fkey] = mc
@@ -210,6 +229,8 @@ class OldTracer:
                         if n not in seen_n:
                             seen_n.add(n)
                             self.dictionary['numbers'].append(n)
+                    seen_b.update(bc)
+        self.dictionary['boundaries'] = sorted(seen_b)
 
     def _format_branch_tag(self, fkey: str, src: int, dst: int) -> str:
         fn = self._line_to_func.get(fkey, {}).get(src, Path(fkey).stem)
@@ -406,7 +427,7 @@ class CommandCoverageAdapter:
         if '{input}' not in cmd_template or '{out}' not in cmd_template:
             raise ValueError('coverage_cmd must contain both {input} and {out} placeholders')
         self.cmd_template = cmd_template
-        self.dictionary: dict[str, list[Any]] = {'strings': [], 'numbers': []}
+        self.dictionary: dict[str, list[Any]] = {'strings': [], 'numbers': [], 'boundaries': []}
 
     def run_one(self, value: Any) -> TraceResult:
         with tempfile.TemporaryDirectory() as td:

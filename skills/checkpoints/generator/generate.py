@@ -137,7 +137,7 @@ def generate_inputs(
         TraceResult,
         grow_corpus,
     )
-    from checkpoints.generator.mutate import generate_edge_mutations, mutate_random
+    from checkpoints.generator.mutate import generate_boundary_mutations, generate_edge_mutations, mutate_random
     from checkpoints.generator.shape import generate_valid, infer_shape, matches_shape
 
     t_total = time.monotonic()
@@ -199,7 +199,7 @@ def generate_inputs(
 
     chosen: list[tuple[Any, TraceResult | None, str]] = []
     seen_keys: set[str] = set()
-    phase_counts: dict[str, int] = {'seed': 0, 'coverage': 0, 'edge': 0, 'valid': 0, 'random_edge': 0, 'combo': 0}
+    phase_counts: dict[str, int] = {'seed': 0, 'coverage': 0, 'boundary': 0, 'edge': 0, 'valid': 0, 'random_edge': 0, 'combo': 0}
 
     def add_candidate(val: Any, tr: TraceResult | None, phase: str) -> bool:
         if len(chosen) >= count:
@@ -219,13 +219,42 @@ def generate_inputs(
     max_bases = max(1, min(8, count // 250 if count >= 250 else 2))
     bases = _select_clean_bases(corpus, shape, rng, max_bases=max_bases)
 
+    boundary_consts = (
+        sorted(tracer.dictionary.get('boundaries', []))
+        if (tracer is not None and use_dictionary)
+        else []
+    )
+    boundary_quota = (count // 4) if (tier != 'malformed' and boundary_consts) else 0
+
     if tier == 'malformed':
         # Keep clean bases as explicit controls so verify.py can localize every checkpoint on this batch.
         for b in bases:
             add_candidate(b, None, 'control')
     else:
+        corpus_cap = max(0, count - boundary_quota)
         for entry in corpus:
+            if len(chosen) >= corpus_cap:
+                break
             add_candidate(entry.value, entry.trace, entry.source)
+
+    # Phase 1.5: AST comparison-boundary mutations (`c`, `c+1`, `c-1`) with a reserved quota.
+    # Run exact `c` across every base before spending quota on `c+1` / `c-1` neighbors.
+    t_boundary = time.monotonic()
+    boundary_emitted = 0
+    boundary_dropped_budget = 0
+    if boundary_quota > 0 and bases:
+        for delta in (0, 1, -1):
+            for base in bases:
+                for mut_val, _label in generate_boundary_mutations(
+                    base, shape, boundary_consts, tier=tier, deltas=(delta,),
+                ):
+                    if boundary_emitted < boundary_quota and len(chosen) < count:
+                        if add_candidate(mut_val, None, 'boundary'):
+                            boundary_emitted += 1
+                    else:
+                        if _dedupe_key(mut_val) not in seen_keys:
+                            boundary_dropped_budget += 1
+    boundary_s = round(time.monotonic() - t_boundary, 4)
 
     # Phase 2: systematic type-aware edge mutations with boundary controls on diverse clean bases.
     # Round-robin across field paths per base so later fields alphabetically are never starved.
@@ -322,12 +351,19 @@ def generate_inputs(
         'seed': seed,
         'samples': len(samples),
         'phase_counts': phase_counts,
+        'boundary': {
+            'constants': boundary_consts,
+            'quota': boundary_quota,
+            'emitted': boundary_emitted,
+            'dropped_budget': boundary_dropped_budget,
+        },
         'growth': growth_dict,
         'final_coverage': final_cov,
         'dictionary_sizes': {k: len(v) for k, v in (tracer.dictionary.items() if tracer else ())},
         'timing_s': {
             'shape': shape_s,
             'growth': growth_s,
+            'boundary': boundary_s,
             'edge': edge_s,
             'fill': fill_s,
             'tag': tag_s,
@@ -614,7 +650,7 @@ def _main_generate(argv: list[str]) -> int:
     if stats['coverage_mode'] == 'none':
         reason = stats.get('coverage_fallback_reason') or 'no coverage adapter'
         print(
-            f'generate.py: no coverage growth ({reason}); fell back to shape + {args.tier} edges only (rows are untagged)',
+            f'generate.py: no coverage growth ({reason}); fell back to shape + {args.tier} edges only (rows are untagged; boundary inputs skipped)',
             file=sys.stderr,
         )
 
