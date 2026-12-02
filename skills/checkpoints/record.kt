@@ -841,6 +841,7 @@ data class CheckpointEvent(
     val isolated: Boolean? = null,
     val isolatedReason: String? = null,
     val view: Boolean? = null,
+    val depth: Int = 0,
 )
 
 class CheckpointRecorder {
@@ -871,6 +872,8 @@ class CheckpointRecorder {
     private var rowEntryConfirmedValue: Boolean? = null
     private val currentEvents = ArrayList<CheckpointEvent>()
     private val currentCallCounts = LinkedHashMap<String, Int>()
+    private var currentDepth: Int = 0
+    private var currentNested: Boolean = false
     var hasError: Boolean = false
         private set
 
@@ -998,6 +1001,8 @@ class CheckpointRecorder {
         rowEntryConfirmedValue = null
         currentEvents.clear()
         currentCallCounts.clear()
+        currentDepth = 0
+        currentNested = false
         hasError = false
     }
 
@@ -1033,6 +1038,23 @@ class CheckpointRecorder {
     }
 
     @PublishedApi
+    internal fun enterStage(): Int {
+        check(currentId != null) { "stage() called before begin(id)" }
+        val depth = currentDepth
+        if (depth > 0) currentNested = true
+        currentDepth += 1
+        return depth
+    }
+
+    @PublishedApi
+    internal fun exitStage() {
+        currentDepth -= 1
+    }
+
+    @PublishedApi
+    internal fun shouldSkipAfterError(): Boolean = !isolatedMode && hasError
+
+    @PublishedApi
     internal fun <T> recordCheckpointInternal(
         name: String,
         value: T,
@@ -1040,9 +1062,12 @@ class CheckpointRecorder {
         isolated: Boolean?,
         isolatedReason: String?,
         view: ((T) -> Any?)? = null,
+        depth: Int? = null,
         acceptLive: (Any) -> T?,
     ): T {
         check(currentId != null) { "checkpoint() called before begin(id)" }
+        val resolvedDepth = depth ?: currentDepth
+        if (resolvedDepth > 0) currentNested = true
         val unisolated = isolated == false
         val isoReason = resolveIsolatedReason(isolated, isolatedReason)
         val isoEventFlag: Boolean? = if (isolated == true) true else if (unisolated) false else null
@@ -1062,6 +1087,7 @@ class CheckpointRecorder {
                     isolated = isoEventFlag,
                     isolatedReason = if (unisolated) isoReason else null,
                     view = if (view != null) true else null,
+                    depth = resolvedDepth,
                 )
             )
             return value
@@ -1121,6 +1147,7 @@ class CheckpointRecorder {
                 isolated = isoEventFlag,
                 isolatedReason = if (unisolated) isoReason else null,
                 view = if (view != null) true else null,
+                depth = resolvedDepth,
             )
         )
         return returned
@@ -1133,6 +1160,7 @@ class CheckpointRecorder {
         isolated: Boolean?,
         isolatedReason: String?,
         hasView: Boolean,
+        depth: Int,
     ) {
         val unisolated = isolated == false
         val isoReason = resolveIsolatedReason(isolated, isolatedReason)
@@ -1150,6 +1178,7 @@ class CheckpointRecorder {
                 isolated = isoEventFlag,
                 isolatedReason = if (unisolated) isoReason else null,
                 view = if (hasView) true else null,
+                depth = depth,
             )
         )
     }
@@ -1170,8 +1199,13 @@ class CheckpointRecorder {
         noinline view: ((T) -> Any?)? = null,
         crossinline block: () -> T,
     ): T {
+        val depth = enterStage()
+        var exited = false
         return try {
             val value = block()
+            exitStage()
+            exited = true
+            if (shouldSkipAfterError()) return value
             recordCheckpointInternal(
                 name = name,
                 value = value,
@@ -1179,10 +1213,14 @@ class CheckpointRecorder {
                 isolated = isolated,
                 isolatedReason = isolatedReason,
                 view = view,
+                depth = depth,
                 acceptLive = { next -> next as? T },
             )
         } catch (err: Throwable) {
-            recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
+            if (!exited) exitStage()
+            if (!shouldSkipAfterError()) {
+                recordStageError(name, err, isolated, isolatedReason, hasView = view != null, depth = depth)
+            }
             throw err
         }
     }
@@ -1199,8 +1237,13 @@ class CheckpointRecorder {
         view: ((T) -> Any?)? = null,
         block: () -> T,
     ): T {
+        val depth = enterStage()
+        var exited = false
         return try {
             val value = block()
+            exitStage()
+            exited = true
+            if (shouldSkipAfterError()) return value
             recordCheckpointInternal(
                 name = name,
                 value = value,
@@ -1208,12 +1251,16 @@ class CheckpointRecorder {
                 isolated = isolated,
                 isolatedReason = isolatedReason,
                 view = view,
+                depth = depth,
                 acceptLive = { next ->
                     if (value != null && next.javaClass == value.javaClass) value.javaClass.cast(next) else null
                 },
             )
         } catch (err: Throwable) {
-            recordStageError(name, err, isolated, isolatedReason, hasView = view != null)
+            if (!exited) exitStage()
+            if (!shouldSkipAfterError()) {
+                recordStageError(name, err, isolated, isolatedReason, hasView = view != null, depth = depth)
+            }
             throw err
         }
     }
@@ -1352,6 +1399,7 @@ class CheckpointRecorder {
         val numbered = numberCheckpoints(currentEvents)
         val cps = numbered.map { ev ->
             val obj = LinkedHashMap<String, JsonValue>()
+            obj["depth"] = JsonValue.IntVal(ev.depth.toLong())
             obj["error"] = ev.error?.let { JsonValue.Str(it) } ?: JsonValue.Null
             if (ev.isolated == true) {
                 obj["isolated"] = JsonValue.Bool(true)
@@ -1366,12 +1414,13 @@ class CheckpointRecorder {
             }
             JsonValue.Obj(obj)
         }
-        val record = JsonValue.Obj(
-            mapOf(
-                "checkpoints" to JsonValue.Arr(cps),
-                "id" to JsonValue.Str(id),
-            )
-        )
+        val recFields = LinkedHashMap<String, JsonValue>()
+        recFields["checkpoints"] = JsonValue.Arr(cps)
+        recFields["id"] = JsonValue.Str(id)
+        if (currentNested) {
+            recFields["nested"] = JsonValue.Bool(true)
+        }
+        val record = JsonValue.Obj(recFields)
         val line = canonicalJson(record) + "\n"
         val target = outPath ?: outputPath
         recordCount += 1
@@ -1395,6 +1444,8 @@ class CheckpointRecorder {
         currentId = null
         currentEvents.clear()
         currentCallCounts.clear()
+        currentDepth = 0
+        currentNested = false
         return line
     }
 

@@ -195,7 +195,8 @@ def _read_capture(raw: bytes, label: str, what: str, depth_rule: str,
             return records, lines, depth_rule, input_sha_rule, [
                 f'{label}: {what} writes depth on some events but not others; write it on every event or none']
         depth_rule = 'all' if any(has) else 'none'
-    writer = 'capture_py.py writes depth' if label == 'python' else 'this recorder writes depth in its normal capture'
+    writer = (f'{label} writes depth' if label in ('python', 'typescript', 'swift', 'kotlin')
+              else 'this recorder writes depth in its normal capture')
     for n, cp in events:
         name = cp.get('name')
         if depth_rule == 'none':
@@ -272,10 +273,10 @@ def check_one_recorder(
             return [f'{label}: did not write {out_path}']
         actual_bytes = out_path.read_bytes()
         expected_depth = fixtures['expected_depth']
-        # capture_py.py always writes depth and input_sha; another recorder may leave either out, consistently.
+        # All four built-in recorders always write depth; capture_py.py also writes input_sha.
         _, _, depth_rule, input_sha_rule, raw_errors = _read_capture(
             actual_bytes, label, 'normal capture',
-            'all' if label == 'python' else 'decide',
+            'all' if label in ('python', 'typescript', 'swift', 'kotlin') else 'decide',
             expected_depth,
             'all' if label == 'python' else 'decide',
         )

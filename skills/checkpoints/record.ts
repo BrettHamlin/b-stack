@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 export interface CheckpointEvent {
+  depth: number;
   name: string;
   value: unknown;
   error: string | null;
@@ -20,6 +21,7 @@ export interface CheckpointOptions<T = unknown> {
 export interface CaptureRecord {
   id: string;
   checkpoints: CheckpointEvent[];
+  nested?: boolean;
 }
 
 export interface EntryCheck {
@@ -65,6 +67,8 @@ let rowEntryConfirmedValue: boolean | null = null;
 let currentEvents: CheckpointEvent[] = [];
 let currentCallCounts = new Map<string, number>();
 let currentHasError = false;
+let currentDepth = 0;
+let currentNested = false;
 
 export function setMaxDepth(depth: number): void {
   if (!Number.isInteger(depth) || depth < 1) {
@@ -499,7 +503,7 @@ function numberCheckpoints(events: CheckpointEvent[]): CheckpointEvent[] {
       seen.set(ev.name, n);
       finalName = `${ev.name}#${n}`;
     }
-    const out: CheckpointEvent = { name: finalName, value: ev.value, error: ev.error };
+    const out: CheckpointEvent = { depth: ev.depth, name: finalName, value: ev.value, error: ev.error };
     if (ev.isolated === true) {
       out.isolated = true;
     } else if (ev.isolated === false) {
@@ -612,6 +616,8 @@ export function begin(id: string): void {
   currentEvents = [];
   currentCallCounts = new Map();
   currentHasError = false;
+  currentDepth = 0;
+  currentNested = false;
 }
 
 export function hasError(): boolean {
@@ -680,11 +686,26 @@ export function loadOldCapture(path: string, contractPath?: string): OldCapture 
 }
 
 export function stage<T>(name: string, fn: () => T, opts?: CheckpointOptions<T>): T {
+  if (currentId === null) {
+    throw new Error("stage() called before begin(id)");
+  }
+  const depth = currentDepth;
+  if (depth > 0) currentNested = true;
+  currentDepth += 1;
+  let exited = false;
   try {
     const value = fn();
-    return checkpoint(name, value, null, opts);
+    currentDepth -= 1;
+    exited = true;
+    if (!isolatedMode && currentHasError) {
+      return value;
+    }
+    return recordCheckpoint(name, value, null, opts, depth);
   } catch (err) {
-    checkpoint(name, null as unknown as T, errorText(err), opts);
+    if (!exited) currentDepth -= 1;
+    if (isolatedMode || !currentHasError) {
+      recordCheckpoint(name, null as unknown as T, errorText(err), opts, depth);
+    }
     throw err;
   }
 }
@@ -695,20 +716,32 @@ export function checkpoint<T>(
   error: string | null = null,
   opts?: CheckpointOptions<T>,
 ): T {
+  const depth = currentDepth;
+  if (depth > 0) currentNested = true;
+  return recordCheckpoint(name, value, error, opts, depth);
+}
+
+function recordCheckpoint<T>(
+  name: string,
+  value: T,
+  error: string | null,
+  opts: CheckpointOptions<T> | undefined,
+  depth: number,
+): T {
   if (currentId === null) {
     throw new Error("checkpoint() called before begin(id)");
   }
-  const occ = (currentCallCounts.get(name) ?? 0) + 1;
-  currentCallCounts.set(name, occ);
   const isoFlag = opts?.isolated;
   const unisolated = isoFlag === false;
   const isoReason = opts?.isolatedReason ?? "not isolated";
-  if (unisolated && !notIsolatedByName.has(name)) {
-    notIsolatedByName.set(name, isoReason);
-  }
   if (error) {
+    const occ = (currentCallCounts.get(name) ?? 0) + 1;
+    currentCallCounts.set(name, occ);
+    if (unisolated && !notIsolatedByName.has(name)) {
+      notIsolatedByName.set(name, isoReason);
+    }
     currentHasError = true;
-    const ev: CheckpointEvent = { name, value: null, error };
+    const ev: CheckpointEvent = { depth, name, value: null, error };
     if (isoFlag === true) {
       ev.isolated = true;
     } else if (unisolated) {
@@ -720,7 +753,13 @@ export function checkpoint<T>(
   }
   const patterns = ignoreByName.get(name);
   const viewFn = opts?.view;
+  // Evaluate view() and serialize() before bumping currentCallCounts so a throw inside stage() is counted once.
   const cleanSerialized = applyIgnore(serialize(viewFn ? viewFn(value) : value, defaultMaxDepth), patterns);
+  const occ = (currentCallCounts.get(name) ?? 0) + 1;
+  currentCallCounts.set(name, occ);
+  if (unisolated && !notIsolatedByName.has(name)) {
+    notIsolatedByName.set(name, isoReason);
+  }
   let recorded = cleanSerialized;
   let returned: T = value;
   const spec = activePerturbSpec();
@@ -747,6 +786,7 @@ export function checkpoint<T>(
     }
   }
   const ev: CheckpointEvent = {
+    depth,
     name,
     value: recorded,
     error: null,
@@ -771,7 +811,7 @@ export function end(outputPath?: string): string {
   const numbered = numberCheckpoints(currentEvents);
   const record: CaptureRecord = {
     checkpoints: numbered.map((ev) => {
-      const item: Record<string, unknown> = { error: ev.error };
+      const item: Record<string, unknown> = { depth: ev.depth, error: ev.error };
       if (ev.isolated === true) {
         item.isolated = true;
       } else if (ev.isolated === false) {
@@ -787,6 +827,9 @@ export function end(outputPath?: string): string {
     }),
     id: currentId,
   };
+  if (currentNested) {
+    record.nested = true;
+  }
   const line = `${canonicalJson(record)}\n`;
   const target = outputPath ?? defaultOutputPath;
   recordCount += 1;
@@ -806,5 +849,7 @@ export function end(outputPath?: string): string {
   lastId = currentId;
   currentId = null;
   currentEvents = [];
+  currentDepth = 0;
+  currentNested = false;
   return line;
 }
