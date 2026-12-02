@@ -731,15 +731,15 @@ function recordCheckpoint<T>(
   if (currentId === null) {
     throw new Error("checkpoint() called before begin(id)");
   }
-  const occ = (currentCallCounts.get(name) ?? 0) + 1;
-  currentCallCounts.set(name, occ);
   const isoFlag = opts?.isolated;
   const unisolated = isoFlag === false;
   const isoReason = opts?.isolatedReason ?? "not isolated";
-  if (unisolated && !notIsolatedByName.has(name)) {
-    notIsolatedByName.set(name, isoReason);
-  }
   if (error) {
+    const occ = (currentCallCounts.get(name) ?? 0) + 1;
+    currentCallCounts.set(name, occ);
+    if (unisolated && !notIsolatedByName.has(name)) {
+      notIsolatedByName.set(name, isoReason);
+    }
     currentHasError = true;
     const ev: CheckpointEvent = { depth, name, value: null, error };
     if (isoFlag === true) {
@@ -753,7 +753,13 @@ function recordCheckpoint<T>(
   }
   const patterns = ignoreByName.get(name);
   const viewFn = opts?.view;
+  // Evaluate view() and serialize() before bumping currentCallCounts so a throw inside stage() is counted once.
   const cleanSerialized = applyIgnore(serialize(viewFn ? viewFn(value) : value, defaultMaxDepth), patterns);
+  const occ = (currentCallCounts.get(name) ?? 0) + 1;
+  currentCallCounts.set(name, occ);
+  if (unisolated && !notIsolatedByName.has(name)) {
+    notIsolatedByName.set(name, isoReason);
+  }
   let recorded = cleanSerialized;
   let returned: T = value;
   const spec = activePerturbSpec();
