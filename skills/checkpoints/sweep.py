@@ -98,10 +98,14 @@ for target in sys.argv[4:]:
     parts = [p for p in target.split('.') if p]
     entry = {'module_file': None, 'defined': None, 'error': 'no such module'}
     for i in range(len(parts), 0, -1):
+        mod_name = '.'.join(parts[:i])
         try:
-            obj = importlib.import_module('.'.join(parts[:i]))
-        except ImportError:
-            continue
+            obj = importlib.import_module(mod_name)
+        except ModuleNotFoundError as e:
+            if e.name == mod_name or (e.name and mod_name.startswith(e.name + '.')):
+                continue
+            entry['error'] = f'import error: {type(e).__name__}: {e}'
+            break
         except Exception as e:
             entry['error'] = f'import error: {type(e).__name__}: {e}'
             break

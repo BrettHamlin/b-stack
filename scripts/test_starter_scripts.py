@@ -12603,6 +12603,21 @@ class SweepTests(unittest.TestCase):
         self.assertIn('the new side cannot import calc.total', proc2.stderr)
         self.assertNotIn('land it in a separate PR', proc2.stderr)
 
+        # When an existing old-side module fails to import a missing dependency, surface the import error without the hint.
+        calc_init = repo / 'src/calc/__init__.py'
+        self.git(repo, 'checkout', '-q', 'main')
+        calc_init.write_text('import nonexistent_dep_xyz\n' + calc_py, encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'add missing dep on main')
+        self.git(repo, 'push', '-q', 'origin', 'main')
+        self.git(repo, 'checkout', '-q', 'feature')
+        self.git(repo, 'reset', '--hard', 'origin/main')
+        (repo / 'README').write_text('changed\n', encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'touch readme')
+        proc3 = self.sweep(repo, self.root / 'work3')
+        self.assertEqual(proc3.returncode, 2, proc3.stdout + proc3.stderr)
+        self.assertIn('import error: ModuleNotFoundError', proc3.stderr)
+        self.assertNotIn('land it in a separate PR', proc3.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
