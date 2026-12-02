@@ -12575,6 +12575,33 @@ class SweepTests(unittest.TestCase):
         keys = [k for g in self.groups(work, 'run') for k in g['keys']]
         self.assertTrue(any(k.startswith('bucket | b | changed | ') for k in keys), keys)
 
+    def test_old_side_missing_target_tells_caller_to_merge_to_base_first(self) -> None:
+        # An entry module added only on the branch cannot be imported from the merge-base; the error names origin/main.
+        repo = self.make_repo('flat')
+        (repo / 'src/new_entry.py').write_text('import calc\n\ndef run(x):\n    return calc.run(x)\n', encoding='utf-8')
+        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
+        contract['entry'] = 'new_entry.run'
+        (repo / 'checkpoints.json').write_text(json.dumps(contract, indent=2) + '\n', encoding='utf-8')
+        self.git(repo, 'add', 'src/new_entry.py', 'checkpoints.json')
+        self.git(repo, 'commit', '-qm', 'add branch-only entry')
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('the old side cannot import new_entry.run', proc.stderr)
+        self.assertIn('if this target is new on this branch, merge it to main first (the old side runs the merge-base '
+                      'with origin/main)', proc.stderr)
+        self.assertFalse(work.exists())
+
+        # When the new side itself fails to import a missing target, the old-side merge-first hint is not added.
+        self.git(repo, 'reset', '--hard', 'origin/main')
+        calc_py = (repo / 'src/calc/__init__.py').read_text(encoding='utf-8')
+        (repo / 'src/calc/__init__.py').write_text(calc_py.replace('def total(', 'def total_renamed('), encoding='utf-8')
+        self.git(repo, 'commit', '-qam', 'rename stage on branch only')
+        proc2 = self.sweep(repo, self.root / 'work2')
+        self.assertEqual(proc2.returncode, 2, proc2.stdout + proc2.stderr)
+        self.assertIn('the new side cannot import calc.total', proc2.stderr)
+        self.assertNotIn('merge it to main first', proc2.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
