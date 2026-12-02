@@ -5774,6 +5774,7 @@ class CheckpointsTests(unittest.TestCase):
             begin("nest"); stage("outer", () => {{ stage("inner", () => 5); checkpoint("leaf", 6); return 7; }}); end();
             begin("err_nest"); try {{ stage("outer", () => stage("inner", () => {{ throw new Boom("x"); }})); }} catch {{}} end();
             begin("err_then_nest"); try {{ stage("first", () => {{ throw new Boom("x"); }}); }} catch {{}} stage("outer", () => stage("inner", () => 1)); end();
+            begin("view_err"); try {{ stage("v", () => 1, {{ view: () => {{ throw new Boom("v"); }} }}); }} catch {{}} end();
             begin("after"); stage("parse", () => 3); end();
         '''), encoding='utf-8')
 
@@ -5857,6 +5858,9 @@ class CheckpointsTests(unittest.TestCase):
                     if not exp_nested:
                         self.assertNotIn('nested', r)
                     self.assertEqual([[c['name'], c['depth'], c['error']] for c in r['checkpoints']], exp_evs)
+                if label == 'record.ts':
+                    self.assertEqual([[c['name'], c['depth'], c['error']] for c in recs['view_err']['checkpoints']],
+                                     [['v', 0, 'Boom: v']])
                 # Feed the flat record from this recorder into capture_py.py --isolated-from!
                 flat_old = self.root / f'flat_old_{label}.jsonl'
                 flat_old.write_text(json.dumps(recs['flat'], sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
@@ -6478,6 +6482,24 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(chk['status'], 'FAIL')
         self.assertIn("old side recorded by 'record.ts'", chk['detail'])
         self.assertIn('Recopy the current recorder', chk['detail'])
+        # A stale depth-less run/new.jsonl is also rejected rather than treated as flat.
+        stale_new = self.root / 'ts_stale_new_nodepth'
+        shutil.copytree(work, stale_new)
+        new_p = stale_new / 'run' / 'new.jsonl'
+        nrecs = [json.loads(l) for l in new_p.read_text(encoding='utf-8').splitlines() if l]
+        for r in nrecs:
+            for cp in r['checkpoints']:
+                cp.pop('depth', None)
+        new_p.write_text(''.join(json.dumps(r, sort_keys=True, separators=(',', ':')) + '\n' for r in nrecs), encoding='utf-8')
+        nmeta_p = Path(f'{new_p}.meta.json')
+        nmeta = json.loads(nmeta_p.read_text(encoding='utf-8'))
+        nmeta['output_sha'] = hashlib.sha256(new_p.read_bytes()).hexdigest()
+        nmeta_p.write_text(json.dumps(nmeta, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        code, data, _ = self._handback(stale_new)
+        self.assertEqual(code, 1)
+        chk = next(c for c in data['checks'] if c['name'] == 'isolation')
+        self.assertEqual(chk['status'], 'FAIL')
+        self.assertIn('run/new.jsonl has no "depth"', chk['detail'])
 
     def test_handback_record_ts_old_side_with_isolation_none_on_a_flat_contract_fails(self) -> None:
         # The same record.ts old side (depth: 0) with "isolation": "none" set: run/ is flat, so the hand-back fails

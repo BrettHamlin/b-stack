@@ -692,21 +692,22 @@ export function stage<T>(name: string, fn: () => T, opts?: CheckpointOptions<T>)
   const depth = currentDepth;
   if (depth > 0) currentNested = true;
   currentDepth += 1;
-  let value: T;
+  let exited = false;
   try {
-    value = fn();
-  } catch (err) {
+    const value = fn();
     currentDepth -= 1;
+    exited = true;
+    if (!isolatedMode && currentHasError) {
+      return value;
+    }
+    return recordCheckpoint(name, value, null, opts, depth);
+  } catch (err) {
+    if (!exited) currentDepth -= 1;
     if (isolatedMode || !currentHasError) {
       recordCheckpoint(name, null as unknown as T, errorText(err), opts, depth);
     }
     throw err;
   }
-  currentDepth -= 1;
-  if (!isolatedMode && currentHasError) {
-    return value;
-  }
-  return recordCheckpoint(name, value, null, opts, depth);
 }
 
 export function checkpoint<T>(

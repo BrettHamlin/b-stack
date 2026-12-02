@@ -862,10 +862,9 @@ def _first_nested_event(run_dir: Path) -> tuple[str, Any, str] | None:
     return None
 
 
-def _old_depth_state(run_dir: Path) -> str:
-    """Whether run/old.jsonl records depth: "all" (capture_py.py writes it on every event), "none" (another
-    recorder, so no isolated sweep can be fed from it), or "mixed", which is malformed."""
-    has = [('depth' in cp) for rec in _jsonl(run_dir / 'old.jsonl') for cp in rec.get('checkpoints') or []
+def _capture_depth_state(path: Path) -> str:
+    """Whether a capture JSONL records depth: "all", "none", or "mixed" (malformed)."""
+    has = [('depth' in cp) for rec in _jsonl(path) for cp in rec.get('checkpoints') or []
            if isinstance(cp, dict) and not is_marker(cp)]
     if has and not any(has):
         return 'none'
@@ -1019,9 +1018,12 @@ def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir
         run_contract = None
     contract_names = {c['name'] for c in run_contract['checkpoints']} if run_contract else set()
     isolation_none = bool(run_contract) and run_contract.get('isolation') == 'none'
-    depth_state = _old_depth_state(run_dir)
+    depth_state = _capture_depth_state(run_dir / 'old.jsonl')
+    new_depth_state = _capture_depth_state(run_dir / 'new.jsonl')
     old_meta, _ = _read_json(meta_path(run_dir / 'old.jsonl'))
     old_tool = old_meta.get('tool') if isinstance(old_meta, dict) else None
+    new_meta, _ = _read_json(meta_path(run_dir / 'new.jsonl'))
+    new_tool = new_meta.get('tool') if isinstance(new_meta, dict) else None
     nested = _first_nested_event(run_dir)
     field_fix = ('add "isolation": "none" to checkpoints.json in run/ and directed/ (this changes the contract hash, '
                  'so run verify.py and the captures again), leave out isolated/, and make sure directed/ compares every '
@@ -1042,6 +1044,16 @@ def _handback_isolation_and_directed(add: Any, run_dir: Path, iso_dir: Path, dir
             'recorder must write depth (0 on a flat contract) on every event so the hand-back can tell whether an '
             'isolated sweep can feed its stages. Recopy the current recorder (capture_py.py, record.ts, record.swift, '
             'record.kt, or your custom recorder) and recapture the old side')
+    elif new_depth_state == 'mixed':
+        add('isolation', 'FAIL',
+            'some events in run/new.jsonl have "depth" and some do not, so it is malformed: every recorder must write '
+            'depth on every event. Recopy the recorder and recapture the new side')
+    elif new_depth_state == 'none':
+        add('isolation', 'FAIL',
+            f'run/new.jsonl has no "depth" (new side recorded by {new_tool or "an unnamed recorder"!r}): every '
+            'recorder must write depth (0 on a flat contract) on every event so the hand-back can tell whether the '
+            'new code nests stages. Recopy the current recorder (capture_py.py, record.ts, record.swift, record.kt, '
+            'or your custom recorder) and recapture the new side')
     elif isolation_none and nested is not None:
         grant = ('nested', None, 'checkpoints.json sets "isolation": "none" because its stages call each other')
     elif isolation_none:
