@@ -342,6 +342,85 @@ def run_selftest(seed: int) -> list[str]:
         if m_meta.get('tier') != 'malformed':
             errors.append(f'seed {seed}: unexpected malformed sidecar tier {m_meta.get("tier")!r}')
 
+        # 3. Planted off-by-one boundary offset (<= 15 vs < 15) on a sibling string pair at -n 200.
+        errors.extend(_check_boundary_offset_repro(tdp / 'boundary_offset', seed))
+
+    return errors
+
+
+def _first_string_diff_idx(a: str, b: str) -> int | None:
+    limit = min(len(a), len(b))
+    for i in range(limit):
+        if a[i] != b[i]:
+            return i
+    return None
+
+
+def _check_boundary_offset_repro(work_root: Path, seed: int) -> list[str]:
+    """Verify -n 200 valid generation hits exact first-diff offset 15 and catches `idx <= 15` -> `idx < 15`."""
+    errors: list[str] = []
+    old_dir = work_root / 'old_src'
+    new_dir = work_root / 'new_src'
+    old_dir.mkdir(parents=True)
+    new_dir.mkdir(parents=True)
+
+    def render(op: str) -> str:
+        return (
+            'def parse(req):\n'
+            '    return {"left": str(req["left"]), "right": str(req["right"])}\n\n'
+            'def diff_bucket(pair):\n'
+            '    a, b = pair["left"], pair["right"]\n'
+            '    limit = min(len(a), len(b))\n'
+            '    idx = limit\n'
+            '    for i in range(limit):\n'
+            '        if a[i] != b[i]:\n'
+            '            idx = i\n'
+            '            break\n'
+            '    if idx == limit:\n'
+            '        return "end"\n'
+            f'    if idx {op} 15:\n'
+            '        return "0-15"\n'
+            '    return "16+"\n\n'
+            'def run(req):\n'
+            '    return diff_bucket(parse(req))\n'
+        )
+
+    (old_dir / 'pair_app.py').write_text(render('<='), encoding='utf-8')
+    (new_dir / 'pair_app.py').write_text(render('<'), encoding='utf-8')
+
+    contract = {
+        'entry': 'pair_app.run',
+        'input': 'req',
+        'checkpoints': [
+            {'name': 'parse', 'target': 'pair_app.parse', 'why': 'extract pair'},
+            {'name': 'diff_bucket', 'target': 'pair_app.diff_bucket', 'why': 'bucket first differing offset'},
+        ],
+    }
+    contract_path = work_root / 'checkpoints.json'
+    contract_path.write_text(json.dumps(contract, indent=2), encoding='utf-8')
+
+    samples = [
+        {'id': f's{i}', 'req': {'left': f'prefix{i}_alpha', 'right': f'prefix{i}_beta'}}
+        for i in range(6)
+    ]
+    samples_path = work_root / 'samples.jsonl'
+    samples_path.write_text('\n'.join(json.dumps(s) for s in samples) + '\n', encoding='utf-8')
+
+    b_inputs, _b_sweep, b_fp, _b_meta = _run_chain(
+        work_root / 'run', contract_path, samples_path, old_dir, new_dir, 'valid', seed, count=200,
+    )
+    hit_15 = any(
+        isinstance(r.get('req'), dict)
+        and isinstance(r['req'].get('left'), str)
+        and isinstance(r['req'].get('right'), str)
+        and _first_string_diff_idx(r['req']['left'], r['req']['right']) == 15
+        for r in b_inputs
+    )
+    if not hit_15:
+        errors.append(f'seed {seed}: boundary_offset -n 200 generated no row with first-diff at exact offset 15')
+    groups = [g['key'] for g in b_fp.get('groups', [])]
+    if not any(k.startswith('diff_bucket | ') for k in groups):
+        errors.append(f'seed {seed}: boundary_offset sweep missed `idx <= 15` -> `idx < 15` mutant (groups={groups})')
     return errors
 
 

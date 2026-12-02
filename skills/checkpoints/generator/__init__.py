@@ -11,7 +11,7 @@ Components:
 from __future__ import annotations
 
 from .coverage_loop import CommandCoverageAdapter, OldTracer, TraceResult, grow_corpus
-from .mutate import generate_edge_mutations, mutate_random
+from .mutate import generate_boundary_mutations, generate_edge_mutations, mutate_random
 from .shape import generate_valid, infer_shape, load_hints
 from .shrink import ShrinkResult, shrink_input
 
@@ -20,6 +20,7 @@ __all__ = [
     'OldTracer',
     'ShrinkResult',
     'TraceResult',
+    'generate_boundary_mutations',
     'generate_edge_mutations',
     'generate_valid',
     'grow_corpus',

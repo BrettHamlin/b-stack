@@ -13,7 +13,7 @@ import math
 import random
 from typing import Any
 
-from .shape import generate_valid
+from .shape import generate_valid, matches_shape
 
 # ---------------------------------------------------------------------------
 # Generic edge tables (one place, one comment per entry).
@@ -453,6 +453,234 @@ def generate_edge_mutations(
                 for label, val in (('nonnull_str', 'x'), ('nonnull_int', 0), ('nonnull_dict', {}), ('nonnull_list', [])):
                     out.append((_set_at_path(base, path, val), f'{pstr}:{label}'))
 
+    return out
+
+
+def _is_constrained_string(node_shape: dict[str, Any] | None) -> bool:
+    """True for enum-like or pattern-constrained strings that boundary length/pair mutations should skip."""
+    if not node_shape:
+        return False
+    if 'hint_enum' in node_shape:
+        return True
+    st = node_shape.get('string')
+    if not isinstance(st, dict):
+        return False
+    if st.get('pattern') is not None:
+        return True
+    # Only treat inferred is_enum as constrained when values actually repeated across samples;
+    # small sample sets trigger shape.py's distinct <= 12 rule even for free-form strings.
+    if st.get('is_enum') and int(st.get('total', 0)) > len(st.get('samples', [])):
+        return True
+    return False
+
+
+def _set_two_paths(
+    root: Any,
+    path1: tuple[str | int, ...],
+    val1: Any,
+    path2: tuple[str | int, ...],
+    val2: Any,
+) -> Any:
+    cloned = copy.deepcopy(root)
+    for path, val in ((path1, val1), (path2, val2)):
+        cur = cloned
+        for step in path[:-1]:
+            cur = cur[step]
+        cur[path[-1]] = copy.deepcopy(val)
+    return cloned
+
+
+def _aligned_string_leaves(
+    v1: Any,
+    v2: Any,
+    s1: dict[str, Any] | None,
+    s2: dict[str, Any] | None,
+    rel: tuple[str | int, ...] = (),
+) -> list[tuple[tuple[str | int, ...], dict[str, Any] | None, dict[str, Any] | None]]:
+    """Find aligned non-constrained string leaves in two same-shaped sibling subtrees."""
+    if isinstance(v1, str) and isinstance(v2, str):
+        if _is_constrained_string(s1) or _is_constrained_string(s2):
+            return []
+        return [(rel, s1, s2)]
+    if isinstance(v1, dict) and isinstance(v2, dict):
+        keys1 = (s1 or {}).get('dict', {}).get('keys', {})
+        keys2 = (s2 or {}).get('dict', {}).get('keys', {})
+        out: list[tuple[tuple[str | int, ...], dict[str, Any] | None, dict[str, Any] | None]] = []
+        for subk in sorted(set(v1.keys()) & set(v2.keys())):
+            cs1 = keys1.get(subk, {}).get('shape') if isinstance(keys1, dict) else None
+            cs2 = keys2.get(subk, {}).get('shape') if isinstance(keys2, dict) else None
+            out.extend(_aligned_string_leaves(v1[subk], v2[subk], cs1, cs2, rel + (subk,)))
+        return out
+    if isinstance(v1, list) and isinstance(v2, list) and v1 and v2:
+        is1 = (s1 or {}).get('list', {}).get('item')
+        is2 = (s2 or {}).get('list', {}).get('item')
+        return _aligned_string_leaves(v1[0], v2[0], is1, is2, rel + (0,))
+    return []
+
+
+def _collect_boundary_targets(
+    base: Any,
+    shape: dict[str, Any] | None,
+    *,
+    max_pairs_per_dict: int = 4,
+    max_list_scan: int = 16,
+) -> dict[str, list[Any]]:
+    """Collect representative boundary targets deduplicated by schema path, in deterministic order."""
+    buckets: dict[str, list[Any]] = {
+        'numeric': [],
+        'string_pair': [],
+        'string_len': [],
+        'list_len': [],
+    }
+    seen_schema: set[tuple[str, str]] = set()
+
+    def walk(
+        value: Any,
+        node_shape: dict[str, Any] | None,
+        path: tuple[str | int, ...],
+        schema_path: str,
+    ) -> None:
+        if isinstance(value, bool):
+            return
+        if isinstance(value, (int, float)):
+            key = ('numeric', schema_path)
+            if key not in seen_schema:
+                seen_schema.add(key)
+                buckets['numeric'].append((path, value, node_shape))
+            return
+        if isinstance(value, str):
+            if not _is_constrained_string(node_shape):
+                key = ('string_len', schema_path)
+                if key not in seen_schema:
+                    seen_schema.add(key)
+                    buckets['string_len'].append((path, value, node_shape))
+            return
+        if isinstance(value, list):
+            key = ('list_len', schema_path)
+            if key not in seen_schema:
+                seen_schema.add(key)
+                buckets['list_len'].append((path, value, node_shape))
+            item_shape = (node_shape or {}).get('list', {}).get('item')
+            child_schema = f'{schema_path}[]'
+            for idx in range(min(len(value), max_list_scan)):
+                walk(value[idx], item_shape, path + (idx,), child_schema)
+            return
+        if isinstance(value, dict):
+            obj_keys = (node_shape or {}).get('dict', {}).get('keys', {})
+            keys = sorted(value.keys())
+            pair_count = 0
+            for i, k1 in enumerate(keys):
+                if pair_count >= max_pairs_per_dict:
+                    break
+                s1 = obj_keys.get(k1, {}).get('shape') if isinstance(obj_keys, dict) else None
+                for k2 in keys[i + 1:]:
+                    if pair_count >= max_pairs_per_dict:
+                        break
+                    s2 = obj_keys.get(k2, {}).get('shape') if isinstance(obj_keys, dict) else None
+                    for rel, ls1, ls2 in _aligned_string_leaves(value[k1], value[k2], s1, s2):
+                        if pair_count >= max_pairs_per_dict:
+                            break
+                        rel_str = '.'.join('[]' if isinstance(st, int) else st for st in rel)
+                        pair_schema = f'{schema_path}:({k1},{k2}):{rel_str}'
+                        pkey = ('string_pair', pair_schema)
+                        if pkey not in seen_schema:
+                            seen_schema.add(pkey)
+                            buckets['string_pair'].append((path + (k1,) + rel, path + (k2,) + rel, ls1, ls2))
+                        pair_count += 1
+            for k in keys:
+                child_shape = obj_keys.get(k, {}).get('shape') if isinstance(obj_keys, dict) else None
+                child_schema = f'{schema_path}.{k}' if schema_path else k
+                walk(value[k], child_shape, path + (k,), child_schema)
+
+    walk(base, shape, (), '')
+    return buckets
+
+
+def generate_boundary_mutations(
+    base: Any,
+    shape: dict[str, Any] | None,
+    boundary_consts: list[int],
+    *,
+    tier: str = 'valid',
+    max_len_const: int = 4096,
+    max_list_const: int = 64,
+    max_pairs_per_dict: int = 4,
+) -> list[tuple[Any, str]]:
+    """Generate type-preserving boundary mutations at `c`, `c+1`, `c-1` for AST comparison constants.
+
+    Emits `c` across all targets before `c+1` and `c-1`, round-robining across target kinds and
+    constants so every constant gets coverage even under tight budgets.
+    """
+    if tier == 'malformed':
+        return []
+    consts = sorted({c for c in boundary_consts if isinstance(c, int) and not isinstance(c, bool)})
+    if not consts:
+        return []
+
+    buckets = _collect_boundary_targets(base, shape, max_pairs_per_dict=max_pairs_per_dict)
+    max_slots = max((len(v) for v in buckets.values()), default=0)
+    if max_slots == 0:
+        return []
+
+    out: list[tuple[Any, str]] = []
+    kind_order = ('numeric', 'string_pair', 'string_len', 'list_len')
+
+    def build_one(kind: str, target: Any, c: int, delta: int) -> tuple[Any, str] | None:
+        k = c + delta
+        tag = f'bnd_{c}' if delta == 0 else (f'bnd_{c}_plus_1' if delta > 0 else f'bnd_{c}_minus_1')
+        if kind == 'numeric':
+            path, _cur, _ns = target
+            cand = _set_at_path(base, path, k)
+            label = f'{_format_path(path)}:{tag}'
+        elif kind == 'string_len':
+            path, _cur, ns = target
+            min_len = int((ns or {}).get('string', {}).get('min_len', 0))
+            if k < min_len or k < 0 or k > max_len_const:
+                return None
+            cand = _set_at_path(base, path, 'a' * k)
+            label = f'{_format_path(path)}:len_{tag}'
+        elif kind == 'string_pair':
+            path1, path2, s1, s2 = target
+            if k < 0 or k > max_len_const:
+                return None
+            min_len = max(
+                int((s1 or {}).get('string', {}).get('min_len', 0)),
+                int((s2 or {}).get('string', {}).get('min_len', 0)),
+            )
+            total_len = max(k + 1, min_len)
+            pad = 'z' * (total_len - k - 1)
+            left_s = ('a' * k) + 'x' + pad
+            right_s = ('a' * k) + 'y' + pad
+            cand = _set_two_paths(base, path1, left_s, path2, right_s)
+            label = f'{_format_path(path1)},{_format_path(path2)}:diff_{tag}'
+        else:  # list_len
+            path, cur, ns = target
+            min_len = int((ns or {}).get('list', {}).get('min_len', 0))
+            if k < min_len or k < 0 or k > max_list_const:
+                return None
+            if k == 0:
+                new_list: list[Any] = []
+            elif isinstance(cur, list) and cur:
+                new_list = [copy.deepcopy(cur[i % len(cur)]) for i in range(k)]
+            else:
+                return None
+            cand = _set_at_path(base, path, new_list)
+            label = f'{_format_path(path)}:listlen_{tag}'
+
+        if shape is not None and not matches_shape(cand, shape):
+            return None
+        return cand, label
+
+    for delta in (0, 1, -1):
+        for slot in range(max_slots):
+            for c in consts:
+                for kind in kind_order:
+                    items = buckets[kind]
+                    if slot >= len(items):
+                        continue
+                    built = build_one(kind, items[slot], c, delta)
+                    if built is not None:
+                        out.append(built)
     return out
 
 

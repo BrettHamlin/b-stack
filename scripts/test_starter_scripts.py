@@ -10781,6 +10781,160 @@ class TestCheckpointGenerator(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_boundary_constants_extracted_from_compare_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / 'bnd_ast_src'
+            src_dir.mkdir()
+            (src_dir / 'bnd_ast_mod.py').write_text(
+                'def check(x):\n'
+                '    if -6 < x <= 15:\n'
+                '        return 1\n'
+                '    if 37 == x or x != 99:\n'
+                '        return 2\n'
+                '    if x in (111, 222) or x is None or x == True or x < 3.5:\n'
+                '        return 3\n'
+                '    return 0\n',
+                encoding='utf-8',
+            )
+            contract = {
+                'entry': 'bnd_ast_mod.check',
+                'input': 'x',
+                'checkpoints': [{'name': 'check', 'target': 'bnd_ast_mod.check', 'why': 'check'}],
+            }
+            sys.path.insert(0, str(src_dir))
+            try:
+                from checkpoints.generator.coverage_loop import OldTracer
+                tracer = OldTracer.from_contract(contract)
+                self.assertEqual(tracer.dictionary['boundaries'], [-6, 15, 37, 99])
+            finally:
+                if str(src_dir) in sys.path:
+                    sys.path.remove(str(src_dir))
+                sys.modules.pop('bnd_ast_mod', None)
+
+    def test_boundary_phase_generates_numeric_length_and_pair_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / 'bnd_gen_src'
+            src_dir.mkdir()
+            (src_dir / 'bnd_gen_mod.py').write_text(
+                'def step(rec):\n'
+                '    score = 0\n'
+                '    if rec["n"] <= 37:\n'
+                '        score += 1\n'
+                '    if len(rec["s"]) <= 19:\n'
+                '        score += 2\n'
+                '    if len(rec["items"]) <= 7:\n'
+                '        score += 4\n'
+                '    a, b = rec["a"]["text"], rec["b"]["text"]\n'
+                '    lim = min(len(a), len(b))\n'
+                '    idx = lim\n'
+                '    for i in range(lim):\n'
+                '        if a[i] != b[i]:\n'
+                '            idx = i\n'
+                '            break\n'
+                '    if idx < lim and idx <= 15:\n'
+                '        score += 8\n'
+                '    return score\n',
+                encoding='utf-8',
+            )
+            contract = {
+                'entry': 'bnd_gen_mod.step',
+                'input': 'rec',
+                'checkpoints': [{'name': 'step', 'target': 'bnd_gen_mod.step', 'why': 'step'}],
+            }
+            samples = [
+                {
+                    'n': i + 1,
+                    's': f'val_{i}_unique',
+                    'items': [1, 2],
+                    'a': {'text': f'left text {i} alpha'},
+                    'b': {'text': f'right text {i} beta'},
+                }
+                for i in range(6)
+            ]
+            sys.path.insert(0, str(src_dir))
+            try:
+                from checkpoints.generator.generate import generate_inputs
+                from checkpoints.generator.shape import infer_shape, matches_shape
+
+                shape = infer_shape(samples)
+                recs1, stats1 = generate_inputs(contract, samples, count=200, seed=1, tier='valid')
+                recs2, _ = generate_inputs(contract, samples, count=200, seed=1, tier='valid')
+                self.assertEqual(recs1, recs2)
+                self.assertGreater(stats1['phase_counts'].get('boundary', 0), 0)
+                self.assertEqual(stats1['boundary']['constants'], [7, 15, 19, 37])
+                self.assertIn('dropped_budget', stats1['boundary'])
+                self.assertEqual(stats1['boundary']['quota'], 50)
+
+                vals = [r['rec'] for r in recs1]
+                bnd_start = stats1['phase_counts']['seed'] + stats1['phase_counts']['coverage']
+                bnd_end = bnd_start + stats1['phase_counts']['boundary']
+                for v in vals[bnd_start:bnd_end]:
+                    self.assertTrue(matches_shape(v, shape))
+                self.assertTrue(any(v['n'] == 37 for v in vals), 'missing numeric boundary 37')
+                self.assertTrue(any(len(v['s']) == 19 for v in vals), 'missing string length boundary 19')
+                self.assertTrue(any(len(v['items']) == 7 for v in vals), 'missing list length boundary 7')
+
+                def diff_idx(x: str, y: str) -> int | None:
+                    lim = min(len(x), len(y))
+                    for i in range(lim):
+                        if x[i] != y[i]:
+                            return i
+                    return None
+
+                self.assertTrue(
+                    any(diff_idx(v['a']['text'], v['b']['text']) == 15 for v in vals),
+                    'missing nested sibling string-pair diff at exact offset 15',
+                )
+            finally:
+                if str(src_dir) in sys.path:
+                    sys.path.remove(str(src_dir))
+                sys.modules.pop('bnd_gen_mod', None)
+
+    def test_boundary_phase_skips_enum_and_pattern_strings(self) -> None:
+        from checkpoints.generator.mutate import generate_boundary_mutations
+        from checkpoints.generator.shape import infer_shape
+
+        samples = [
+            {'code': 'CA', 'sku': 'SKU001', 'note': 'hello world one'},
+            {'code': 'NY', 'sku': 'SKU002', 'note': 'another note two'},
+            {'code': 'CA', 'sku': 'SKU003', 'note': 'third note here'},
+            {'code': 'NY', 'sku': 'SKU004', 'note': 'fourth note text'},
+        ]
+        hints = {
+            'code': {'enum': ['CA', 'NY']},
+            'note': {'min_len': 20},
+        }
+        shape = infer_shape(samples, hints=hints)
+        base = {'code': 'CA', 'sku': 'SKU001', 'note': 'a' * 20}
+        muts = generate_boundary_mutations(base, shape, [15], tier='valid')
+        labels = [lbl for _, lbl in muts]
+        self.assertFalse(any(lbl.startswith('code:') or 'code,' in lbl for lbl in labels), labels)
+        self.assertFalse(any(lbl.startswith('sku:') or 'sku,' in lbl for lbl in labels), labels)
+        note_muts = [val['note'] for val, lbl in muts if lbl.startswith('note:')]
+        self.assertTrue(all(len(s) >= 20 for s in note_muts), note_muts)
+
+    def test_no_coverage_stderr_mentions_boundary_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            contract_path = tdp / 'nocov_contract.json'
+            samples_path = tdp / 'nocov_samples.jsonl'
+            out_path = tdp / 'nocov_out.jsonl'
+            contract_path.write_text(json.dumps({
+                'entry': 'missing_mod.run',
+                'input': 'x',
+                'checkpoints': [{'name': 's', 'target': 'missing_mod.s', 'why': 's'}],
+            }), encoding='utf-8')
+            samples_path.write_text('{"id":"s1","x":1}\n{"id":"s2","x":2}\n', encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_cli), str(contract_path),
+                 '--samples', str(samples_path), '--no-coverage', '-n', '20', '-o', str(out_path)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('boundary inputs skipped', proc.stderr)
+            meta = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
+            self.assertEqual(meta['phase_counts'].get('boundary'), 0)
+
 
 class AnswerKeyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -12048,6 +12202,57 @@ class SweepTests(unittest.TestCase):
         self.assertIn("the last line records the sweep with full-send's merge gate from tstack "
                       '(skills/full-send/scripts/gate)', out)
         self.assertIn('if the gate refuses, fix what it names and sweep again', out)
+
+    def test_sweep_catches_off_by_one_boundary_mutant(self) -> None:
+        src_tpl = (
+            'def parse(rec):\n'
+            '    return {{"left": rec["left"], "right": rec["right"], "n": rec["n"]}}\n\n'
+            'def bucket(p):\n'
+            '    a, b = p["left"], p["right"]\n'
+            '    lim = min(len(a), len(b))\n'
+            '    idx = lim\n'
+            '    for i in range(lim):\n'
+            '        if a[i] != b[i]:\n'
+            '            idx = i\n'
+            '            break\n'
+            '    if idx == lim:\n'
+            '        b_str = "end"\n'
+            '    elif idx {op} 15:\n'
+            '        b_str = "0-15"\n'
+            '    else:\n'
+            '        b_str = "16+"\n'
+            '    return {{"b": b_str, "hi": p["n"] {op} 37}}\n\n'
+            'def run(rec):\n'
+            '    return bucket(parse(rec))\n'
+        )
+        samples = ''.join(
+            json.dumps({'id': f's{i}', 'rec': {'left': f'ab{i}_x', 'right': f'ab{i}_y', 'n': i + 1}}) + '\n'
+            for i in range(6)
+        )
+        contract = json.dumps({
+            'entry': 'calc.run',
+            'input': 'rec',
+            'sweep_samples': 'samples.jsonl',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'calc.parse', 'why': 'extract fields'},
+                {'name': 'bucket', 'target': 'calc.bucket', 'why': 'classify boundary'},
+            ],
+        }, indent=2) + '\n'
+        repo = self.make_repo(
+            'flat',
+            files={
+                'src/calc/__init__.py': src_tpl.format(op='<='),
+                'checkpoints.json': contract,
+                'samples.jsonl': samples,
+            },
+            feature_files={
+                'src/calc/__init__.py': src_tpl.format(op='<'),
+            },
+        )
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertGreaterEqual(len(self.groups(work, 'run')), 1)
 
 
 if __name__ == '__main__':
