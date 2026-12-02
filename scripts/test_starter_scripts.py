@@ -10937,6 +10937,68 @@ class TestCheckpointGenerator(unittest.TestCase):
         list_lens = {len(val['items']) for val, lbl in muts if lbl.startswith('items:listlen_bnd_2')}
         self.assertEqual(list_lens, {1, 2, 3})
 
+    def test_boundary_phase_runs_exact_c_across_bases_before_neighbors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / 'bnd_multi_base'
+            src_dir.mkdir()
+            (src_dir / 'bnd_multi_mod.py').write_text(
+                'def classify(rec):\n'
+                '    a, b = rec["left"], rec["right"]\n'
+                '    if isinstance(a, int) and isinstance(b, int):\n'
+                '        if a <= 1 or a <= 2 or a <= 3 or a <= 4 or a <= 5:\n'
+                '            return 1\n'
+                '        if a <= 6 or a <= 7 or a <= 8 or a <= 9 or a <= 10:\n'
+                '            return 2\n'
+                '        return 0\n'
+                '    if isinstance(a, str) and isinstance(b, str):\n'
+                '        lim = min(len(a), len(b))\n'
+                '        idx = lim\n'
+                '        for i in range(lim):\n'
+                '            if a[i] != b[i]:\n'
+                '                idx = i\n'
+                '                break\n'
+                '        return "near" if idx < lim and idx <= 15 else "far"\n'
+                '    return "other"\n',
+                encoding='utf-8',
+            )
+            contract = {
+                'entry': 'bnd_multi_mod.classify',
+                'input': 'rec',
+                'checkpoints': [{'name': 'classify', 'target': 'bnd_multi_mod.classify', 'why': 'classify'}],
+            }
+            # Base 0 is numeric-only (2 fields x 11 constants x 3 deltas = 66 > quota=50);
+            # string pairs appear only on the string-typed sample.
+            samples = [
+                {'left': 20, 'right': 30},
+                {'left': 'alpha one', 'right': 'beta two'},
+            ]
+            sys.path.insert(0, str(src_dir))
+            try:
+                from checkpoints.generator.generate import generate_inputs
+                recs, stats = generate_inputs(contract, samples, count=200, seed=1, tier='valid')
+                self.assertEqual(stats['boundary']['quota'], 50)
+
+                def diff_idx(x: str, y: str) -> int | None:
+                    lim = min(len(x), len(y))
+                    for i in range(lim):
+                        if x[i] != y[i]:
+                            return i
+                    return None
+
+                self.assertTrue(
+                    any(
+                        isinstance(r['rec']['left'], str)
+                        and isinstance(r['rec']['right'], str)
+                        and diff_idx(r['rec']['left'], r['rec']['right']) == 15
+                        for r in recs
+                    ),
+                    'missing exact offset-15 pair on second base before neighbors spent quota',
+                )
+            finally:
+                if str(src_dir) in sys.path:
+                    sys.path.remove(str(src_dir))
+                sys.modules.pop('bnd_multi_mod', None)
+
     def test_no_coverage_stderr_mentions_boundary_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)

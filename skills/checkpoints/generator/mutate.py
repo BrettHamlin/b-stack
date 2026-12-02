@@ -602,6 +602,7 @@ def generate_boundary_mutations(
     boundary_consts: list[int],
     *,
     tier: str = 'valid',
+    deltas: tuple[int, ...] = (0, 1, -1),
     max_len_const: int = 4096,
     max_list_const: int = 64,
     max_pairs_per_dict: int = 4,
@@ -680,7 +681,7 @@ def generate_boundary_mutations(
             return None
         return cand, label
 
-    for delta in (0, 1, -1):
+    for delta in deltas:
         for slot in range(max_slots):
             for c in consts:
                 for kind in kind_order:

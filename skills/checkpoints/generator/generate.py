@@ -238,18 +238,22 @@ def generate_inputs(
             add_candidate(entry.value, entry.trace, entry.source)
 
     # Phase 1.5: AST comparison-boundary mutations (`c`, `c+1`, `c-1`) with a reserved quota.
+    # Run exact `c` across every base before spending quota on `c+1` / `c-1` neighbors.
     t_boundary = time.monotonic()
     boundary_emitted = 0
     boundary_dropped_budget = 0
     if boundary_quota > 0 and bases:
-        for base in bases:
-            for mut_val, _label in generate_boundary_mutations(base, shape, boundary_consts, tier=tier):
-                if boundary_emitted < boundary_quota and len(chosen) < count:
-                    if add_candidate(mut_val, None, 'boundary'):
-                        boundary_emitted += 1
-                else:
-                    if _dedupe_key(mut_val) not in seen_keys:
-                        boundary_dropped_budget += 1
+        for delta in (0, 1, -1):
+            for base in bases:
+                for mut_val, _label in generate_boundary_mutations(
+                    base, shape, boundary_consts, tier=tier, deltas=(delta,),
+                ):
+                    if boundary_emitted < boundary_quota and len(chosen) < count:
+                        if add_candidate(mut_val, None, 'boundary'):
+                            boundary_emitted += 1
+                    else:
+                        if _dedupe_key(mut_val) not in seen_keys:
+                            boundary_dropped_budget += 1
     boundary_s = round(time.monotonic() - t_boundary, 4)
 
     # Phase 2: systematic type-aware edge mutations with boundary controls on diverse clean bases.
