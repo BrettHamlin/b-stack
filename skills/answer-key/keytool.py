@@ -829,10 +829,10 @@ def cmd_overlap(args: argparse.Namespace) -> int:
     try:
         notes = Path(args.notes).read_text()
         orig = Path(args.original).read_text()
+        masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
     except Exception as exc:
         print(f'keytool: cannot read files: {exc}', file=sys.stderr)
         return 2
-    masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
     forbidden = [n.strip() for n in args.forbidden_names.split(',') if n.strip()] if args.forbidden_names else []
     hits = [n for n in forbidden if re.search(rf'(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])', notes)]
     raw_n, norm_n = _tokenize(notes, masks)
@@ -944,6 +944,19 @@ def _keywords_for_suffix(suffix: str) -> frozenset[str]:
     return GENERIC_KEYWORDS
 
 
+PROTOCOL_ENVELOPE_PATTERNS = (
+    re.compile(r'json\.loads\(\s*sys\.stdin\.read\(\)\s*\)'),
+    re.compile(r'json\.load\(\s*sys\.stdin\s*\)'),
+    re.compile(r'JSON\.parse\(\s*fs\.readFileSync\(\s*0\s*,\s*[\'"`]utf-?8[\'"`]\s*\)\s*\)'),
+    re.compile(r'[\'"]status[\'"]\s*:\s*[\'"]ok[\'"]\s*,\s*[\'"]results[\'"]\s*:'),
+    re.compile(r'[\'"]ok[\'"]\s*:\s*(?:True|true)\s*,\s*[\'"]value[\'"]\s*:'),
+    re.compile(r'json\.dumps\('),
+    re.compile(r'JSON\.stringify\('),
+    re.compile(r'for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+[A-Za-z_][A-Za-z0-9_]*\[[\'"]cases[\'"]\]'),
+    re.compile(r'\[[\'"]input[\'"]\]'),
+)
+
+
 def _strip_comments(text: str, suffix: str = '') -> str:
     ext = suffix.lower()
     if ext in HASH_COMMENT_EXTS:
@@ -955,16 +968,28 @@ def _strip_comments(text: str, suffix: str = '') -> str:
     return pattern.sub(lambda m: ' ' if m.group('COMMENT') is not None else m.group(0), text)
 
 
-def _tokenize_code(text: str, masks: list[str], suffix: str = '') -> tuple[list[str], list[tuple[str, bool]]]:
+def _tokenize_code(
+    text: str, masks: list[str], suffix: str = '', *, break_tag: str = '',
+) -> tuple[list[str], list[tuple[str, bool]]]:
     cleaned = _strip_comments(text, suffix)
+    break_sentinel = f'__KEYTOOL_BREAK_{break_tag}__' if break_tag else ''
+    for pat in PROTOCOL_ENVELOPE_PATTERNS:
+        cleaned = pat.sub(f' {break_sentinel} ' if break_sentinel else ' ', cleaned)
     keywords = _keywords_for_suffix(suffix)
     for m in masks:
-        cleaned = cleaned.replace(m, ' ')
+        cleaned = cleaned.replace(m, f' {break_sentinel} ' if break_sentinel else ' ')
     raw: list[str] = []
     norm: list[tuple[str, bool]] = []
+    break_idx = 0
     for m in CODE_TOKEN_RE.finditer(cleaned):
         kind = m.lastgroup
         val = m.group()
+        if break_sentinel and val == break_sentinel:
+            tok = f'\x00{break_tag}:{break_idx}'
+            break_idx += 1
+            raw.append(tok)
+            norm.append((tok, False))
+            continue
         raw.append(val)
         if kind in ('STR', 'NUM'):
             norm.append(('LIT', False))
@@ -990,15 +1015,15 @@ def check_oracle_copy(
     mask_list = masks or []
     forbidden_list = forbidden or []
     oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]]]] = []
-    for op in oracle_files:
-        raw_o, norm_o = _tokenize_code(op.read_text(), mask_list, op.suffix)
+    for idx, op in enumerate(oracle_files):
+        raw_o, norm_o = _tokenize_code(op.read_text(), mask_list, op.suffix, break_tag=f'O{idx}')
         oracle_tokens.append((op, raw_o, norm_o))
 
     matches: list[dict[str, Any]] = []
     any_flagged = False
-    for cp in candidate_files:
+    for idx, cp in enumerate(candidate_files):
         cand_text = cp.read_text()
-        raw_c, norm_c = _tokenize_code(cand_text, mask_list, cp.suffix)
+        raw_c, norm_c = _tokenize_code(cand_text, mask_list, cp.suffix, break_tag=f'C{idx}')
         hits = [
             n for n in forbidden_list
             if re.search(rf'(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])', cand_text)
@@ -1149,15 +1174,20 @@ class LocalGradeBackend:
             raise ValueError('empty --input-gen command')
         argv = argv + ['--seed', seed, '--attempt', str(attempt)]
         try:
-            proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError('input-gen timed out') from exc
         except OSError as exc:
             raise RuntimeError(f'input-gen failed to start: {exc}') from exc
+        stderr_text = proc.stderr.decode('utf-8', errors='replace')
         if proc.returncode != 0:
-            raise RuntimeError(f'input-gen failed (exit {proc.returncode}): {proc.stderr.strip()}')
+            raise RuntimeError(f'input-gen failed (exit {proc.returncode}): {stderr_text.strip()}')
         try:
-            parsed = json.loads(proc.stdout)
+            stdout_text = proc.stdout.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f'input-gen stdout is not valid UTF-8: {exc}') from exc
+        try:
+            parsed = json.loads(stdout_text)
         except Exception as exc:
             raise RuntimeError(f'input-gen returned invalid JSON: {exc}') from exc
         return parsed if isinstance(parsed, dict) else {'cases': parsed}
@@ -1165,12 +1195,12 @@ class LocalGradeBackend:
     def run_json_cmd(
         self, cmd: str, cases: list[dict], *, timeout: int, cwd: Path | None = None, canary: str = ''
     ) -> RunOutcome:
-        payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]})
+        payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
         argv = shlex.split(cmd)
         if not argv:
             return RunOutcome(status='protocol_error', results=None, error='empty command')
         try:
-            proc = subprocess.run(argv, input=payload, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(argv, input=payload, cwd=cwd, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             partial_out = _decode_partial(exc.stdout)
             partial_err = _decode_partial(exc.stderr)
@@ -1183,17 +1213,23 @@ class LocalGradeBackend:
             )
         except OSError as exc:
             return RunOutcome(status='crash', results=None, error=f'failed to start command: {exc}')
-        leaked = bool(canary and (canary in proc.stdout or canary in proc.stderr))
+        stderr_text = proc.stderr.decode('utf-8', errors='replace')
+        stdout_lossy = proc.stdout.decode('utf-8', errors='replace')
+        leaked = bool(canary and (canary in stdout_lossy or canary in stderr_text))
         if leaked:
             return RunOutcome(status='canary_leak', results=None, canary_leaked=True, error='canary leaked')
         if proc.returncode != 0:
             return RunOutcome(
                 status='crash',
                 results=None,
-                error=f'exit {proc.returncode}: {proc.stderr.strip()[:200]}',
+                error=f'exit {proc.returncode}: {stderr_text.strip()[:200]}',
             )
         try:
-            resp = json.loads(proc.stdout)
+            stdout_text = proc.stdout.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            return RunOutcome(status='protocol_error', results=None, error=f'stdout is not valid UTF-8: {exc}')
+        try:
+            resp = json.loads(stdout_text)
         except Exception as exc:
             return RunOutcome(status='protocol_error', results=None, error=f'invalid JSON: {exc}')
         results = resp.get('results') if isinstance(resp, dict) else None
@@ -1218,12 +1254,24 @@ def _extract_oracle_values(label: str, outcome: RunOutcome) -> tuple[list[Any] |
     return vals, ''
 
 
+COMMIT_SHA_RE = re.compile(r'^[0-9a-fA-F]{40}$')
+
+
+def _resolve_candidate_path(fp: str, repo_path: Path | None) -> Path:
+    p = Path(fp)
+    if repo_path is not None and not p.is_absolute():
+        return (repo_path / p).resolve()
+    return p.resolve()
+
+
 def _lock_commit_and_files(
     backend: GradeBackend,
     repo_arg: str,
     commit_sha_arg: str,
     allow_dirty: bool,
     files_arg: list[str],
+    *,
+    require_commit: bool = True,
 ) -> tuple[str | None, Path | None, dict[str, str]]:
     """Record commit SHA and hash candidate files BEFORE drawing inputs."""
     repo_path: Path | None = Path(repo_arg).resolve() if repo_arg else None
@@ -1239,10 +1287,16 @@ def _lock_commit_and_files(
             commit_sha = head_sha
         if not allow_dirty and not backend.check_clean_tree(repo_path):
             raise ValueError('working tree is dirty; commit changes before drawing inputs (or pass --allow-dirty)')
+    elif commit_sha is not None:
+        if not COMMIT_SHA_RE.match(commit_sha):
+            raise ValueError(f'--commit-sha without --repo must be a full 40-hex commit SHA (got {commit_sha!r})')
+        commit_sha = commit_sha.lower()
+    elif require_commit:
+        raise ValueError('--repo or a 40-hex --commit-sha is required before drawing inputs')
 
     graded_files: dict[str, str] = {}
     for fp in files_arg:
-        p = Path(fp).resolve()
+        p = _resolve_candidate_path(fp, repo_path)
         if not p.is_file():
             raise ValueError(f'file not found: {p}')
         graded_files[str(p)] = _sha256_file(p)
@@ -1387,8 +1441,21 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             print(f'keytool: cannot read resolutions: {exc}', file=sys.stderr)
             return 2
 
+    # Step 1: Lock commit SHA and hash candidate files (resolved against --repo) BEFORE drawing inputs.
+    hash_files = list(dict.fromkeys([*(args.files or []), *(args.candidate_files or [])]))
+    try:
+        commit_sha, repo_path, graded_files = _lock_commit_and_files(
+            be, args.repo, args.commit_sha, args.allow_dirty, hash_files,
+            require_commit=not args.check_oracles_only,
+        )
+    except ValueError as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+
     oracle_file_paths: list[Path] = [Path(p) for p in (args.oracle_files or [])]
-    copy_cand_paths: list[Path] = [Path(p) for p in (args.candidate_files or args.files or [])]
+    copy_cand_paths: list[Path] = [
+        _resolve_candidate_path(p, repo_path) for p in (args.candidate_files or args.files or [])
+    ]
     if oracle_file_paths:
         if not copy_cand_paths:
             print('keytool: --oracle-files requires --candidate-files or --files', file=sys.stderr)
@@ -1402,20 +1469,6 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             print(f'keytool: oracle file not found: {op}', file=sys.stderr)
             return 2
         oracle_hashes[str(op.resolve())] = _sha256_file(op)
-    for cp in copy_cand_paths:
-        if not cp.is_file():
-            print(f'keytool: candidate file not found: {cp}', file=sys.stderr)
-            return 2
-
-    # Step 1: Lock commit SHA and hash files BEFORE drawing inputs.
-    hash_files = list(dict.fromkeys([*(args.files or []), *(args.candidate_files or [])]))
-    try:
-        commit_sha, repo_path, graded_files = _lock_commit_and_files(
-            be, args.repo, args.commit_sha, args.allow_dirty, hash_files,
-        )
-    except ValueError as exc:
-        print(f'keytool: {exc}', file=sys.stderr)
-        return 2
 
     req_rules = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
 
@@ -1630,6 +1683,7 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
     try:
         commit_sha, repo_path, graded_files = _lock_commit_and_files(
             be, args.repo, args.commit_sha, args.allow_dirty, args.files or [],
+            require_commit=True,
         )
     except ValueError as exc:
         print(f'keytool: {exc}', file=sys.stderr)
@@ -1642,6 +1696,27 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
         except ValueError as exc:
             print(f'keytool: {exc}', file=sys.stderr)
             return 2
+
+    explicit_base_cwd: Path | None = Path(args.base_cwd).resolve() if args.base_cwd else None
+    if explicit_base_cwd is not None:
+        if not explicit_base_cwd.is_dir():
+            print(f'keytool: --base-cwd directory not found: {explicit_base_cwd}', file=sys.stderr)
+            return 2
+        if base_sha is not None:
+            try:
+                cwd_head = be.resolve_commit_sha(explicit_base_cwd, 'HEAD')
+                if cwd_head != base_sha:
+                    print(
+                        f'keytool: --base-cwd HEAD ({cwd_head}) does not match --base-ref {args.base_ref!r} ({base_sha})',
+                        file=sys.stderr,
+                    )
+                    return 2
+                if not be.check_clean_tree(explicit_base_cwd):
+                    print(f'keytool: --base-cwd checkout is dirty: {explicit_base_cwd}', file=sys.stderr)
+                    return 2
+            except ValueError as exc:
+                print(f'keytool: cannot verify --base-cwd against --base-ref: {exc}', file=sys.stderr)
+                return 2
 
     req_rules = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
 
@@ -1663,7 +1738,7 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
     # Step 3: Run base/old-code oracle on the drawn inputs.
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
-        base_cwd: Path | None = Path(args.base_cwd).resolve() if args.base_cwd else None
+        base_cwd: Path | None = explicit_base_cwd
         if base_cwd is None and base_sha is not None and repo_path is not None:
             tmp_ctx = tempfile.TemporaryDirectory(prefix='keytool-base-')
             base_cwd = Path(tmp_ctx.name)

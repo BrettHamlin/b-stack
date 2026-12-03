@@ -12210,6 +12210,17 @@ class AnswerKeyTests(unittest.TestCase):
             out = [{'ok': True, 'value': 999 if c['input']['x'] == 7 else c['input']['x'] * 2} for c in req['cases']]
             print(json.dumps({'status': 'ok', 'results': out}))
         '''))
+        sha = '1' * 40
+
+        # Missing --repo / --commit-sha refused for candidate grading (exit 2, never accepted with commit_sha: null)
+        no_sha = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
+        )
+        self.assertEqual(no_sha.returncode, 2)
+        self.assertIn('--commit-sha', no_sha.stderr)
 
         # Same model family rejected (exit 2)
         same = self.run_kt(
@@ -12217,6 +12228,7 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gpt-6.1-sol',
             '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
+            '--commit-sha', sha,
         )
         self.assertEqual(same.returncode, 2)
 
@@ -12227,11 +12239,12 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--disagreements-out', str(dis_out), '--json',
+            '--commit-sha', sha, '--disagreements-out', str(dis_out), '--json',
         )
         self.assertEqual(p_dis.returncode, 3, p_dis.stderr)
         rep = json.loads(dis_out.read_text())
         self.assertEqual(rep['status'], 'DISAGREEMENTS')
+        self.assertEqual(rep['commit_sha'], sha)
         self.assertEqual(rep['agreed_count'], 9)
         self.assertEqual(rep['total_count'], 10)
         self.assertEqual(len(rep['disagreements']), 1)
@@ -12250,7 +12263,7 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b_mut}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--resolutions', str(res_file), '--json',
+            '--commit-sha', sha, '--resolutions', str(res_file), '--json',
         )
         self.assertEqual(p_mut.returncode, 3)
 
@@ -12261,11 +12274,12 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--resolutions', str(res_file), '--receipt-out', str(rec), '--json',
+            '--commit-sha', sha, '--resolutions', str(res_file), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
         r = json.loads(rec.read_text())
         self.assertEqual(r['mode'], 'two_family_oracle')
+        self.assertEqual(r['commit_sha'], sha)
         self.assertEqual(r['agreed_count'], 9)
         self.assertEqual(r['resolved_disagreements'], 1)
         self.assertEqual(r['passed_count'], 10)
@@ -12277,6 +12291,7 @@ class AnswerKeyTests(unittest.TestCase):
             {'layer': 'logic', 'rule': 'R1', 'label': 'low', 'input': {'xs': [1, 2, 3], 'gate': 2}},
             {'layer': 'logic', 'rule': 'R1', 'label': 'high', 'input': {'xs': [4, 5, 6], 'gate': 4}},
         ]})
+        sha = '2' * 40
         oracle_a = self.root / 'oracle_a.py'
         oracle_a.write_text(textwrap.dedent('''\
             import json, sys
@@ -12346,7 +12361,7 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} {harness} {pasted}', '--inputs', str(inputs_file),
-            '--files', str(pasted), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--commit-sha', sha, '--files', str(pasted), '--oracle-files', str(oracle_a), str(oracle_b),
             '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_paste.returncode, 1)
@@ -12364,7 +12379,7 @@ class AnswerKeyTests(unittest.TestCase):
                 # independent-looking comment
                 acc = 0  # accumulator
                 for pos, elem in enumerate(nums):
-                    /* block comment */
+                    # block comment
                     if elem > threshold:
                         acc += (elem * 3) // 2 + pos
                     elif elem == threshold:
@@ -12372,14 +12387,14 @@ class AnswerKeyTests(unittest.TestCase):
                     else:
                         acc += elem
                 return acc
-        ''').replace('/* block comment */', '# block comment'))
+        '''))
         self.assertEqual(self.run_kt('copy-check', '--candidate', str(renamed), '--oracle', str(oracle_a)).returncode, 1)
         p_ren = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} {harness} {renamed}', '--inputs', str(inputs_file),
-            '--files', str(renamed), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--commit-sha', sha, '--files', str(renamed), '--oracle-files', str(oracle_a), str(oracle_b),
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_ren.returncode, 1)
@@ -12410,7 +12425,7 @@ class AnswerKeyTests(unittest.TestCase):
         '''))
         self.assertEqual(self.run_kt('copy-check', '--candidate', str(ts_copied), '--oracle', str(ts_oracle)).returncode, 1)
 
-        # Clean distinct implementation passes copy-check and oracle-grade
+        # Clean distinct implementation file passes copy-check and oracle-grade
         clean = self.root / 'cand_clean.py'
         clean.write_text(textwrap.dedent('''\
             def solve(seq, lim):
@@ -12428,7 +12443,7 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} {harness} {clean}', '--inputs', str(inputs_file),
-            '--files', str(clean), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--commit-sha', sha, '--files', str(clean), '--oracle-files', str(oracle_a), str(oracle_b),
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_clean.returncode, 0, p_clean.stderr)
@@ -12436,171 +12451,286 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertTrue(r_clean['accepted'])
         self.assertFalse(r_clean['copy_check']['flagged'])
 
+        # Passing control: independent standalone runner sharing only JSON protocol boilerplate passes copy-check
+        standalone_clean = self.root / 'cand_standalone_clean.py'
+        standalone_clean.write_text(textwrap.dedent('''\
+            import json, sys
+
+            def eval_independent(seq, lim):
+                hi = [(n * 3) // 2 + k for k, n in enumerate(seq) if n > lim]
+                eq = [n + 1 for n in seq if n == lim]
+                lo = [n for n in seq if n < lim]
+                return sum(hi) + sum(eq) + sum(lo)
+
+            if __name__ == '__main__':
+                req = json.loads(sys.stdin.read())
+                out = [{'ok': True, 'value': eval_independent(c['input']['xs'], c['input']['gate'])} for c in req['cases']]
+                print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        self.assertEqual(
+            self.run_kt('copy-check', '--candidate', str(standalone_clean), '--oracle', str(oracle_a), str(oracle_b)).returncode,
+            0,
+        )
+        p_std = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} {standalone_clean}', '--inputs', str(inputs_file),
+            '--commit-sha', sha, '--files', str(standalone_clean), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_std.returncode, 0, p_std.stderr)
+        self.assertTrue(json.loads(rec.read_text())['accepted'])
+
     def test_oracle_grade_v6_ts2_is_dirty_fail_before_pass_after(self) -> None:
-        """Fail-before, pass-after on V6 ts2 (out-of-scope isDirty reset on revert-to-baseline)."""
-        gen = self.root / 'gen_ts2.py'
-        gen.write_text(textwrap.dedent('''\
-            import argparse, hashlib, json, random
+        """Fail-before, pass-after on V6 ts2 (unregister then re-register field restores value but leaves isDirty true)."""
+        repo = self.root / 'ts2_repo'
+        repo.mkdir()
+        vault = self.root / 'ts2_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+        def git(*args: str) -> str:
+            p = subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        git('add', '.gitignore')
+        # Seeded generator draws fresh unregister / re-register / setValue sequences after commit SHA is locked
+        draw_log = vault / 'draw_log.jsonl'
+        gen = vault / 'gen_ts2.py'
+        gen.write_text(textwrap.dedent(f'''\
+            import argparse, hashlib, json, random, subprocess
             p = argparse.ArgumentParser()
             p.add_argument('--seed', required=True)
             p.add_argument('--attempt', type=int, required=True)
             args = p.parse_args()
-            rng = random.Random(int(hashlib.sha256(f'{args.seed}:{args.attempt}'.encode()).hexdigest()[:16], 16))
+            head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd={str(repo)!r}, text=True).strip()
+            with open({str(draw_log)!r}, 'a') as f:
+                f.write(json.dumps({{'attempt': args.attempt, 'seed': args.seed, 'head_at_draw': head}}) + '\\n')
+            rng = random.Random(int(hashlib.sha256(f'{{args.seed}}:{{args.attempt}}'.encode()).hexdigest()[:16], 16))
             words = ['alpha', 'beta', 'gamma', 'delta', 'omega']
             a, b, c = rng.sample(words, 3)
             cases = [
-                {
-                    'layer': 'state', 'rule': 'R_DIRTY_EDIT', 'label': 'edit',
-                    'input': {'initial': {'title': a, 'note': b}, 'ops': [{'op': 'set', 'k': 'title', 'v': c}]},
-                },
-                {
-                    'layer': 'state', 'rule': 'R_DIRTY_REVERT', 'label': 'revert',
-                    'input': {'initial': {'title': a, 'note': b}, 'ops': [
-                        {'op': 'set', 'k': 'title', 'v': c},
-                        {'op': 'set', 'k': 'title', 'v': a},
-                    ]},
-                },
-                {
-                    'layer': 'state', 'rule': 'R_DIRTY_SAVE', 'label': 'save',
-                    'input': {'initial': {'title': a, 'note': b}, 'ops': [
-                        {'op': 'set', 'k': 'note', 'v': c},
-                        {'op': 'save'},
-                    ]},
-                },
+                {{
+                    'layer': 'form', 'rule': 'R_DIRTY_UNREGISTER', 'label': 'unregister',
+                    'input': {{'defaultValues': {{'title': a, 'note': b}}, 'ops': [
+                        {{'op': 'unregister', 'name': 'title'}},
+                    ]}},
+                }},
+                {{
+                    'layer': 'form', 'rule': 'R_DIRTY_REREGISTER', 'label': 'reregister',
+                    'input': {{'defaultValues': {{'title': a, 'note': b}}, 'ops': [
+                        {{'op': 'unregister', 'name': 'title'}},
+                        {{'op': 'register', 'name': 'title'}},
+                    ]}},
+                }},
+                {{
+                    'layer': 'form', 'rule': 'R_DIRTY_SET_VALUE', 'label': 'setvalue',
+                    'input': {{'defaultValues': {{'title': a, 'note': b}}, 'ops': [
+                        {{'op': 'unregister', 'name': 'title'}},
+                        {{'op': 'register', 'name': 'title'}},
+                        {{'op': 'setValue', 'name': 'title', 'value': c}},
+                    ]}},
+                }},
             ]
-            print(json.dumps({'cases': cases}))
+            print(json.dumps({{'cases': cases}}))
         '''))
-        # Two distinct independent oracles from different families
-        oracle_a = self.root / 'ts2_oracle_a.py'
+        # Two independent executable oracles written from the spec (re-registering a removed field restores its
+        # default value, clears dirtyFields, and immediately recomputes isDirty against defaultValues).
+        oracle_a = vault / 'ts2_oracle_a.py'
         oracle_a.write_text(textwrap.dedent('''\
             import json, sys
 
             def eval_form(inp):
-                base = dict(inp['initial'])
-                cur = dict(inp['initial'])
+                defaults = dict(inp['defaultValues'])
+                values = dict(defaults)
+                mounted = set(defaults.keys())
                 for step in inp['ops']:
-                    if step['op'] == 'set':
-                        cur[step['k']] = step['v']
-                    elif step['op'] == 'save':
-                        base = dict(cur)
-                return {'isDirty': cur != base, 'values': cur}
+                    op = step['op']
+                    name = step['name']
+                    if op == 'unregister':
+                        mounted.discard(name)
+                        values.pop(name, None)
+                    elif op == 'register':
+                        mounted.add(name)
+                        if name in defaults and name not in values:
+                            values[name] = defaults[name]
+                    elif op == 'setValue':
+                        mounted.add(name)
+                        values[name] = step['value']
+                dirty_fields = {k: True for k in defaults if (k not in mounted or values.get(k) != defaults[k])}
+                return {'isDirty': bool(dirty_fields), 'dirtyFields': dirty_fields, 'values': values}
 
             req = json.loads(sys.stdin.read())
             print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': eval_form(c['input'])} for c in req['cases']]}))
         '''))
-        oracle_b = self.root / 'ts2_oracle_b.py'
+        oracle_b = vault / 'ts2_oracle_b.py'
         oracle_b.write_text(textwrap.dedent('''\
             import json, sys
 
             def replay(spec):
-                saved = list(spec['initial'].items())
-                table = {k: v for k, v in saved}
-                snap = dict(table)
+                base = list(spec['defaultValues'].items())
+                ref = {k: v for k, v in base}
+                cur = dict(ref)
                 for action in spec['ops']:
                     kind = action['op']
-                    if kind == 'save':
-                        snap = {k: table[k] for k in table}
-                    else:
-                        table[action['k']] = action['v']
-                changed = any(table.get(k) != snap.get(k) for k in set(table) | set(snap))
-                return {'isDirty': changed, 'values': table}
+                    field = action['name']
+                    if kind == 'unregister':
+                        if field in cur:
+                            del cur[field]
+                    elif kind == 'register':
+                        cur.setdefault(field, ref.get(field))
+                    elif kind == 'setValue':
+                        cur[field] = action['value']
+                diff_map = {}
+                for k, v in ref.items():
+                    if k not in cur or cur[k] != v:
+                        diff_map[k] = True
+                return {'isDirty': len(diff_map) > 0, 'dirtyFields': diff_map, 'values': cur}
 
             batch = json.loads(sys.stdin.read())
             print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': replay(x['input'])} for x in batch['cases']]}))
         '''))
-        harness = self.root / 'ts2_harness.py'
+        harness = vault / 'ts2_harness.py'
         harness.write_text(textwrap.dedent('''\
             import importlib.util, json, sys
-            spec = importlib.util.spec_from_file_location('ts2_impl', sys.argv[1])
+            spec = importlib.util.spec_from_file_location('form_state', 'form_state.py')
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             req = json.loads(sys.stdin.read())
-            print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': mod.evaluate(c['input'])} for c in req['cases']]}))
-        '''))
-        # Before (buggy V6 ts2): builder declared revert-to-baseline out of scope; isDirty sticks True until save
-        cand_buggy = self.root / 'ts2_buggy.py'
-        cand_buggy.write_text(textwrap.dedent('''\
-            def evaluate(inp):
-                fields = dict(inp['initial'])
-                dirty = False
-                for ev in inp['ops']:
-                    if ev['op'] == 'set':
-                        if fields.get(ev['k']) != ev['v']:
-                            dirty = True
-                        fields[ev['k']] = ev['v']
-                    elif ev['op'] == 'save':
-                        dirty = False
-                return {'isDirty': dirty, 'values': fields}
-        '''))
-        # After (fixed): tracks modified keys against committed snapshot
-        cand_fixed = self.root / 'ts2_fixed.py'
-        cand_fixed.write_text(textwrap.dedent('''\
-            def evaluate(inp):
-                committed = {k: v for k, v in inp['initial'].items()}
-                draft = {k: v for k, v in inp['initial'].items()}
-                dirty_keys = set()
-                for ev in inp['ops']:
-                    if ev['op'] == 'save':
-                        committed.update(draft)
-                        dirty_keys.clear()
-                    elif ev['op'] == 'set':
-                        k, v = ev['k'], ev['v']
-                        draft[k] = v
-                        if committed.get(k) == v:
-                            dirty_keys.discard(k)
-                        else:
-                            dirty_keys.add(k)
-                return {'isDirty': bool(dirty_keys), 'values': draft}
+            print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': mod.run_form(c['input'])} for c in req['cases']]}))
         '''))
 
-        fb = self.root / 'FEEDBACK.md'
-        rec = self.root / 'ts2_receipt.json'
-        # Fail-before: buggy candidate fails only R_DIRTY_REVERT with rule-id-only feedback
+        # Revision 1 (before / buggy V6 ts2): re-registering restores default & clears dirtyFields,
+        # but leaves isDirty=True until the next setValue (Y-d92eb7 / X-5bfb07).
+        form_file = repo / 'form_state.py'
+        form_file.write_text(textwrap.dedent('''\
+            def run_form(inp):
+                defaults = dict(inp['defaultValues'])
+                state = dict(defaults)
+                dirty_fields = {}
+                is_dirty = False
+                for ev in inp['ops']:
+                    op, name = ev['op'], ev['name']
+                    if op == 'unregister':
+                        state.pop(name, None)
+                        dirty_fields[name] = True
+                        is_dirty = True
+                    elif op == 'register':
+                        if name not in state and name in defaults:
+                            state[name] = defaults[name]
+                            dirty_fields.pop(name, None)
+                        # Bug (V6 ts2 OOS): fails to recompute is_dirty on re-register until next setValue
+                    elif op == 'setValue':
+                        state[name] = ev['value']
+                        if state[name] == defaults.get(name):
+                            dirty_fields.pop(name, None)
+                        else:
+                            dirty_fields[name] = True
+                        is_dirty = bool(dirty_fields)
+                return {'isDirty': is_dirty, 'dirtyFields': dirty_fields, 'values': state}
+        '''))
+        git('add', 'form_state.py')
+        git('commit', '-m', 'v6 ts2 before fix (OOS isDirty on re-register)')
+        before_sha = git('rev-parse', 'HEAD')
+
+        fb = vault / 'FEEDBACK.md'
+        rec = vault / 'ts2_receipt.json'
+        # Fail-before: exact before_sha recorded before draw; ONLY R_DIRTY_REREGISTER fails
         p_before = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {harness} {cand_buggy}',
+            '--runner', f'{sys.executable} {harness}',
             '--input-gen', f'{sys.executable} {gen}',
-            '--require-rules', 'R_DIRTY_EDIT,R_DIRTY_REVERT,R_DIRTY_SAVE',
-            '--files', str(cand_buggy), '--oracle-files', str(oracle_a), str(oracle_b),
-            '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+            '--repo', str(repo), '--files', 'form_state.py',
+            '--oracle-files', str(oracle_a), str(oracle_b),
+            '--require-rules', 'R_DIRTY_UNREGISTER,R_DIRTY_REREGISTER,R_DIRTY_SET_VALUE',
+            '--attempt', '1', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_before.returncode, 1)
         r_before = json.loads(rec.read_text())
         self.assertEqual(r_before['status'], 'ok')
+        self.assertEqual(r_before['commit_sha'], before_sha)
         self.assertFalse(r_before['accepted'])
-        self.assertEqual(r_before['failing_rules'], ['R_DIRTY_REVERT'])
+        self.assertEqual(r_before['failing_rules'], ['R_DIRTY_REREGISTER'])
         self.assertEqual(r_before['passed_count'], 2)
         self.assertEqual(r_before['total_count'], 3)
         self.assertEqual(len(r_before['draw_seed']), 32)
         self.assertEqual(len(r_before['inputs_sha256']), 64)
+        self.assertIn(str(form_file.resolve()), r_before['files'])
         fb_txt = fb.read_text()
-        self.assertIn('R_DIRTY_REVERT', fb_txt)
-        self.assertNotIn('R_DIRTY_EDIT', fb_txt)
+        self.assertIn('R_DIRTY_REREGISTER', fb_txt)
+        self.assertNotIn('R_DIRTY_UNREGISTER', fb_txt)
+        self.assertNotIn('R_DIRTY_SET_VALUE', fb_txt)
         self.assertNotIn('isDirty', fb_txt)
 
-        # Pass-after: fixed candidate passes on fresh inputs and passes copy check
+        # Revision 2 (after / fixed): recomputes isDirty immediately on register; committed & graded on fresh draw
+        form_file.write_text(textwrap.dedent('''\
+            def run_form(inp):
+                defaults = dict(inp['defaultValues'])
+                live = dict(defaults)
+                changed_keys = set()
+                for ev in inp['ops']:
+                    op, name = ev['op'], ev['name']
+                    if op == 'unregister':
+                        live.pop(name, None)
+                        if name in defaults:
+                            changed_keys.add(name)
+                    elif op == 'register':
+                        if name not in live and name in defaults:
+                            live[name] = defaults[name]
+                        if name in defaults and live.get(name) == defaults[name]:
+                            changed_keys.discard(name)
+                    elif op == 'setValue':
+                        live[name] = ev['value']
+                        if name in defaults and live[name] == defaults[name]:
+                            changed_keys.discard(name)
+                        else:
+                            changed_keys.add(name)
+                dirty_map = {k: True for k in changed_keys}
+                return {'isDirty': len(changed_keys) > 0, 'dirtyFields': dirty_map, 'values': live}
+        '''))
+        git('add', 'form_state.py')
+        git('commit', '-m', 'v6 ts2 fix: recompute isDirty on re-register')
+        after_sha = git('rev-parse', 'HEAD')
+        self.assertNotEqual(before_sha, after_sha)
+
+        # Pass-after: FEEDBACK.md lived in vault outside repo, so attempt 2 runs cleanly on after_sha
         p_after = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {harness} {cand_fixed}',
+            '--runner', f'{sys.executable} {harness}',
             '--input-gen', f'{sys.executable} {gen}',
-            '--require-rules', 'R_DIRTY_EDIT,R_DIRTY_REVERT,R_DIRTY_SAVE',
-            '--files', str(cand_fixed), '--oracle-files', str(oracle_a), str(oracle_b),
-            '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+            '--repo', str(repo), '--files', 'form_state.py',
+            '--oracle-files', str(oracle_a), str(oracle_b),
+            '--require-rules', 'R_DIRTY_UNREGISTER,R_DIRTY_REREGISTER,R_DIRTY_SET_VALUE',
+            '--attempt', '2', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_after.returncode, 0, p_after.stderr)
         r_after = json.loads(rec.read_text())
         self.assertTrue(r_after['accepted'])
+        self.assertEqual(r_after['commit_sha'], after_sha)
         self.assertEqual(r_after['failing_rules'], [])
         self.assertFalse(r_after['copy_check']['flagged'])
         self.assertNotEqual(r_after['draw_seed'], r_before['draw_seed'])
 
-    def test_old_code_grade_commit_then_draw_and_base_ref(self) -> None:
+        draws = [json.loads(line) for line in draw_log.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(draws), 2)
+        self.assertEqual(draws[0]['head_at_draw'], before_sha)
+        self.assertEqual(draws[1]['head_at_draw'], after_sha)
+
+    def test_old_code_grade_commit_then_draw_base_cwd_relative_files_and_non_utf8(self) -> None:
         repo = self.root / 'repo'
         repo.mkdir()
+        vault = self.root / 'vault'
+        vault.mkdir()
         git_env = {
             **os.environ,
             'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
@@ -12625,7 +12755,11 @@ class AnswerKeyTests(unittest.TestCase):
         git('commit', '-m', 'base')
         base_sha = git('rev-parse', 'HEAD')
 
-        gen = self.root / 'gen_old.py'
+        # Unrelated decoy app.py in driver cwd (self.root) to verify relative --files resolves under --repo (S6)
+        decoy_app = self.root / 'app.py'
+        decoy_app.write_text('# decoy in driver cwd\n')
+
+        gen = vault / 'gen_old.py'
         gen.write_text(textwrap.dedent('''\
             import argparse, hashlib, json, random
             p = argparse.ArgumentParser()
@@ -12668,15 +12802,26 @@ class AnswerKeyTests(unittest.TestCase):
         git('commit', '-m', 'regressed port')
         reg_sha = git('rev-parse', 'HEAD')
 
-        fb = self.root / 'OLD_FB.md'
-        rec = self.root / 'old_rec.json'
+        # S2: --base-cwd pointing at the candidate checkout (wrong SHA) with --base-ref main must be refused (exit 2)
+        p_wrong_base = self.run_kt(
+            'old-code-grade',
+            '--base-runner', f'{sys.executable} app.py',
+            '--runner', f'{sys.executable} app.py',
+            '--repo', str(repo), '--base-ref', 'main', '--base-cwd', str(repo),
+            '--input-gen', f'{sys.executable} {gen}',
+        )
+        self.assertEqual(p_wrong_base.returncode, 2)
+        self.assertIn('does not match --base-ref', p_wrong_base.stderr)
+
+        fb = vault / 'OLD_FB.md'
+        rec = vault / 'old_rec.json'
         p_reg = self.run_kt(
             'old-code-grade',
             '--base-runner', f'{sys.executable} app.py',
             '--runner', f'{sys.executable} app.py',
             '--repo', str(repo), '--base-ref', 'main',
             '--input-gen', f'{sys.executable} {gen}',
-            '--files', str(app), '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+            '--files', 'app.py', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_reg.returncode, 1)
         r_reg = json.loads(rec.read_text())
@@ -12685,8 +12830,38 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(r_reg['commit_sha'], reg_sha)
         self.assertEqual(r_reg['failing_rules'], ['R2'])
         self.assertFalse(r_reg['accepted'])
+        # S6: relative --files app.py must hash repo/app.py, NOT decoy_app in driver cwd
+        self.assertEqual(list(r_reg['files'].keys()), [str(app.resolve())])
+        self.assertNotIn(str(decoy_app.resolve()), r_reg['files'])
         self.assertIn('R2', fb.read_text())
         self.assertNotIn('R1', fb.read_text())
+
+        # S7: non-UTF-8 stderr on crash & non-UTF-8 stdout on exit 0 produce structured receipts (no UnicodeDecodeError)
+        bad_err = vault / 'bad_err.py'
+        bad_err.write_text('import sys; sys.stderr.buffer.write(b"\\xff\\xfe boom\\n"); sys.exit(1)\n')
+        p_berr = self.run_kt(
+            'old-code-grade',
+            '--base-runner', f'{sys.executable} app.py',
+            '--runner', f'{sys.executable} {bad_err}',
+            '--repo', str(repo), '--base-ref', 'main',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_berr.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['status'], 'crash')
+
+        bad_out = vault / 'bad_out.py'
+        bad_out.write_text('import sys; sys.stdout.buffer.write(b"\\xff\\xfe not utf8"); sys.exit(0)\n')
+        p_bout = self.run_kt(
+            'old-code-grade',
+            '--base-runner', f'{sys.executable} app.py',
+            '--runner', f'{sys.executable} {bad_out}',
+            '--repo', str(repo), '--base-ref', 'main',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_bout.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['status'], 'protocol_error')
 
         # Fix the port and commit -> old-code-grade passes
         app.write_text(textwrap.dedent('''\
@@ -12705,7 +12880,7 @@ class AnswerKeyTests(unittest.TestCase):
             '--runner', f'{sys.executable} app.py',
             '--repo', str(repo), '--base-ref', 'main',
             '--input-gen', f'{sys.executable} {gen}',
-            '--files', str(app), '--receipt-out', str(rec), '--json',
+            '--files', 'app.py', '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_fix.returncode, 0, p_fix.stderr)
         r_fix = json.loads(rec.read_text())
@@ -12713,6 +12888,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(r_fix['base_sha'], base_sha)
         self.assertEqual(r_fix['commit_sha'], fix_sha)
         self.assertEqual(r_fix['passed_count'], 2)
+        self.assertEqual(list(r_fix['files'].keys()), [str(app.resolve())])
 
     def test_pluggable_grade_backend_enforces_commit_before_draw(self) -> None:
         spec = importlib.util.spec_from_file_location('keytool_mod', ANSWER_KEY)
