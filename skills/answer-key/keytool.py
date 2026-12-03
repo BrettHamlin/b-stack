@@ -1,37 +1,49 @@
 #!/usr/bin/env python3
 """keytool.py: deterministic answer-key validation, two-family reconciliation, hidden grading,
-accepted-layer hash locking, and clean-room overlap checking. Standard library only.
+executable two-family & old-code oracles, oracle copy checks, accepted-layer hash locking,
+and clean-room overlap checking. Standard library only.
 
 Subcommands:
-  validate      Validate a candidate key JSON file (schema, rule coverage, label hygiene).
-  reconcile     Compare two keys from different model families; lock on agreement or emit
-                disagreements only (exit 3) until resolved via --resolutions.
-  grade         Run a candidate via a deterministic JSON runner against a locked (or freshly
-                redrawn) key; write rule-id-only feedback and a grading receipt.
-  lock-layer    Record SHA-256 hashes of an accepted layer's files (verified against a locked
-                key and passing grade receipt).
-  check-layers  Verify accepted layers' files have not changed without an amended key + receipt.
-  overlap       Scan clean-room notes against original code for verbatim/renamed copies.
+  validate        Validate a candidate key JSON file (schema, rule coverage, label hygiene).
+  reconcile       Compare two keys from different model families; lock on agreement or emit
+                  disagreements only (exit 3) until resolved via --resolutions.
+  grade           Run a candidate via a deterministic JSON runner against a locked (or freshly
+                  redrawn) key; write rule-id-only feedback and a grading receipt.
+  oracle-grade    Commit-then-draw grading against two executable oracles from different model
+                  families; exits 3 on any oracle disagreement, flags pasted oracles via copy
+                  check, and emits rule-id-only feedback + receipt.
+  old-code-grade  Commit-then-draw regression/port grading using the base commit's code as the
+                  oracle on fresh inputs; emits rule-id-only feedback + receipt.
+  copy-check      Scan candidate source files against oracle source files for verbatim or
+                  identifier-renamed copies (comment-stripped, multi-language).
+  lock-layer      Record SHA-256 hashes of an accepted layer's files (verified against a locked
+                  key and passing grade receipt).
+  check-layers    Verify accepted layers' files have not changed without an amended key + receipt.
+  overlap         Scan clean-room notes against original code for verbatim/renamed copies.
 
 Exit codes:
   0  Pass / agreed / locked / clean
-  1  Validation failed / grade failed / undeclared layer edit / overlap flagged / zero overlap
-  2  Bad arguments, missing/corrupt file, same model family, or runner/redraw protocol error
-  3  Disagreements found in `reconcile` (owner resolution required on listed rows only)
+  1  Validation failed / grade failed / copy flagged / undeclared layer edit / overlap flagged / zero overlap
+  2  Bad arguments, missing/corrupt file, same model family, dirty repo, or oracle/runner/redraw protocol error
+  3  Disagreements found in `reconcile` or `oracle-grade` (resolution required on listed rows only)
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import secrets
 import shlex
 import subprocess
 import sys
+import tarfile
+import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 FAMILIES = (
     ('anthropic', ('claude', 'opus', 'sonnet', 'haiku', 'fable')),
@@ -843,6 +855,886 @@ def cmd_overlap(args: argparse.Namespace) -> int:
     return 1 if flagged else 0
 
 
+# --- Pluggable grading backend, copy check, executable two-family & old-code oracles --------------------------
+
+PY_COMMENT_OR_STR_RE = re.compile(
+    r'"""[\s\S]*?"""'
+    r"|'''[\s\S]*?'''"
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+    r'|(?P<COMMENT>#[^\n]*)'
+)
+
+C_COMMENT_OR_STR_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+    r'|`(?:\\.|[^`\\])*`'
+    r'|(?P<COMMENT>/\*[\s\S]*?\*/|//[^\n]*)'
+)
+
+GENERIC_COMMENT_OR_STR_RE = re.compile(
+    r'"""[\s\S]*?"""'
+    r"|'''[\s\S]*?'''"
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+    r'|`(?:\\.|[^`\\])*`'
+    r'|(?P<COMMENT>/\*[\s\S]*?\*/|(?<!\S)//[^\n]*|#[^\n]*)'
+)
+
+HASH_COMMENT_EXTS = frozenset({'.py', '.pyi', '.rb', '.sh', '.bash', '.zsh', '.yml', '.yaml', '.toml', '.pl', '.r'})
+SLASH_COMMENT_EXTS = frozenset({
+    '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.swift', '.kt', '.kts',
+    '.java', '.c', '.cc', '.cpp', '.h', '.hpp', '.go', '.cs', '.dart', '.scala',
+})
+
+CODE_TOKEN_RE = re.compile(
+    r"""(?P<STR>'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)"""
+    r"""|(?P<NUM>[0-9]+(?:\.[0-9]+)?)"""
+    r"""|(?P<ID>[A-Za-z_][A-Za-z0-9_]*)"""
+    r"""|(?P<OP>===|!==|==|!=|<=|>=|=>|&&|\|\||::|\.\.|\?\.|\?\?|<<|>>|\+=|-=|\*=|/=|//|\*\*|->|:=|[+\-*/%<>=()\[\]{}.,:;@|&^~!?])"""
+)
+
+JS_TS_KEYWORDS = frozenset({
+    'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'delete',
+    'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if',
+    'implements', 'import', 'in', 'instanceof', 'interface', 'let', 'new', 'null', 'of', 'private',
+    'protected', 'public', 'readonly', 'return', 'static', 'super', 'switch', 'this', 'throw',
+    'true', 'try', 'type', 'typeof', 'undefined', 'var', 'void', 'while', 'yield',
+})
+
+RUST_KEYWORDS = frozenset({
+    'as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'else', 'enum', 'extern',
+    'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod', 'move', 'mut', 'pub',
+    'ref', 'return', 'self', 'Self', 'static', 'struct', 'super', 'trait', 'true', 'type', 'unsafe',
+    'use', 'where', 'while',
+})
+
+SWIFT_KEYWORDS = frozenset({
+    'as', 'async', 'await', 'break', 'case', 'catch', 'class', 'continue', 'default', 'defer',
+    'do', 'else', 'enum', 'extension', 'false', 'for', 'func', 'guard', 'if', 'import', 'in',
+    'init', 'let', 'nil', 'private', 'protocol', 'public', 'repeat', 'return', 'self', 'Self',
+    'static', 'struct', 'switch', 'throw', 'throws', 'true', 'try', 'var', 'where', 'while',
+})
+
+KOTLIN_KEYWORDS = frozenset({
+    'as', 'break', 'class', 'continue', 'do', 'else', 'false', 'for', 'fun', 'if', 'in',
+    'interface', 'is', 'null', 'object', 'override', 'package', 'private', 'protected', 'public',
+    'return', 'super', 'this', 'throw', 'true', 'try', 'val', 'var', 'when', 'while',
+})
+
+GENERIC_KEYWORDS = frozenset({
+    'break', 'case', 'catch', 'class', 'continue', 'default', 'do', 'else', 'enum', 'false',
+    'False', 'for', 'if', 'None', 'null', 'return', 'struct', 'switch', 'true', 'True', 'try',
+    'while',
+})
+
+
+def _keywords_for_suffix(suffix: str) -> frozenset[str]:
+    ext = suffix.lower()
+    if ext in ('.py', '.pyi'):
+        return PY_KEYWORDS
+    if ext in ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'):
+        return JS_TS_KEYWORDS
+    if ext == '.rs':
+        return RUST_KEYWORDS
+    if ext == '.swift':
+        return SWIFT_KEYWORDS
+    if ext in ('.kt', '.kts'):
+        return KOTLIN_KEYWORDS
+    return GENERIC_KEYWORDS
+
+
+def _strip_comments(text: str, suffix: str = '') -> str:
+    ext = suffix.lower()
+    if ext in HASH_COMMENT_EXTS:
+        pattern = PY_COMMENT_OR_STR_RE
+    elif ext in SLASH_COMMENT_EXTS:
+        pattern = C_COMMENT_OR_STR_RE
+    else:
+        pattern = GENERIC_COMMENT_OR_STR_RE
+    return pattern.sub(lambda m: ' ' if m.group('COMMENT') is not None else m.group(0), text)
+
+
+def _tokenize_code(text: str, masks: list[str], suffix: str = '') -> tuple[list[str], list[tuple[str, bool]]]:
+    cleaned = _strip_comments(text, suffix)
+    keywords = _keywords_for_suffix(suffix)
+    for m in masks:
+        cleaned = cleaned.replace(m, ' ')
+    raw: list[str] = []
+    norm: list[tuple[str, bool]] = []
+    for m in CODE_TOKEN_RE.finditer(cleaned):
+        kind = m.lastgroup
+        val = m.group()
+        raw.append(val)
+        if kind in ('STR', 'NUM'):
+            norm.append(('LIT', False))
+        elif kind == 'ID':
+            norm.append((val if val in keywords else 'ID', False))
+        else:
+            norm.append((val, True))
+    return raw, norm
+
+
+def check_oracle_copy(
+    candidate_files: list[Path],
+    oracle_files: list[Path],
+    *,
+    masks: list[str] | None = None,
+    forbidden: list[str] | None = None,
+    exact_limit: int = 16,
+    norm_limit: int = 28,
+) -> dict[str, Any]:
+    """Compare every candidate file against every oracle file for verbatim or renamed copies."""
+    if exact_limit < 1 or norm_limit < 1:
+        raise ValueError('exact_limit and norm_limit must be >= 1')
+    mask_list = masks or []
+    forbidden_list = forbidden or []
+    oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]]]] = []
+    for op in oracle_files:
+        raw_o, norm_o = _tokenize_code(op.read_text(), mask_list, op.suffix)
+        oracle_tokens.append((op, raw_o, norm_o))
+
+    matches: list[dict[str, Any]] = []
+    any_flagged = False
+    for cp in candidate_files:
+        cand_text = cp.read_text()
+        raw_c, norm_c = _tokenize_code(cand_text, mask_list, cp.suffix)
+        hits = [
+            n for n in forbidden_list
+            if re.search(rf'(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])', cand_text)
+        ]
+        for op, raw_o, norm_o in oracle_tokens:
+            exact_run = _max_exact_run(raw_c, raw_o, exact_limit)
+            norm_run, norm_punct = _max_norm_run(norm_c, norm_o, norm_limit)
+            flagged = bool(hits) or exact_run >= exact_limit or norm_run >= norm_limit
+            if flagged:
+                any_flagged = True
+            matches.append({
+                'candidate': str(cp.resolve()),
+                'oracle': str(op.resolve()),
+                'exact_run': exact_run,
+                'norm_run': norm_run,
+                'norm_punct': norm_punct,
+                'forbidden_hits': hits,
+                'flagged': flagged,
+            })
+
+    return {
+        'flagged': any_flagged,
+        'exact_limit': exact_limit,
+        'norm_limit': norm_limit,
+        'checked_pairs': len(matches),
+        'matches': matches,
+    }
+
+
+def validate_input_cases(data: Any, required_rules: list[str] | None = None) -> list[str]:
+    """Validate drawn input cases (no expected field required)."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ['inputs must be a JSON object']
+    cases = data.get('cases')
+    if not isinstance(cases, list) or not cases:
+        return ['cases must be a non-empty list']
+
+    seen_rules: set[str] = set()
+    seen_inputs: dict[tuple[str, str], str] = {}
+    for i, c in enumerate(cases):
+        if not isinstance(c, dict):
+            errors.append(f'case {i}: must be a JSON object')
+            continue
+        layer = c.get('layer')
+        rule = c.get('rule')
+        if not isinstance(layer, str) or not layer.strip():
+            errors.append(f'case {i}: missing non-empty string layer')
+        if not isinstance(rule, str) or not rule.strip():
+            errors.append(f'case {i}: missing non-empty string rule')
+        if 'input' not in c or not isinstance(c['input'], dict):
+            errors.append(f'case {i}: input must be a JSON object')
+        label = c.get('label')
+        if label is not None:
+            if not isinstance(label, str) or re.search(r'[0-9]', label):
+                errors.append(f'case {i}: label must be a string without digits (0-9)')
+        if isinstance(layer, str) and layer.strip() and isinstance(rule, str) and rule.strip() and isinstance(c.get('input'), dict):
+            seen_rules.add(rule)
+            rk = (layer, _canon(c['input']))
+            if rk in seen_inputs and seen_inputs[rk] != rule:
+                errors.append(f'case {i}: conflicting rules ({seen_inputs[rk]} vs {rule}) for identical input on {layer}')
+            seen_inputs[rk] = rule
+
+    if required_rules:
+        for r in required_rules:
+            if r not in seen_rules:
+                errors.append(f'missing required rule: {r}')
+    return errors
+
+
+def _inputs_digest(cases: list[dict]) -> str:
+    """Content digest of drawn inputs (layer, rule, canonical input)."""
+    normalized = sorted([(c['layer'], c['rule'], _canon(c['input'])) for c in cases])
+    return _sha256_bytes(_canon(normalized).encode())
+
+
+@dataclass
+class RunOutcome:
+    status: str  # 'ok' | 'crash' | 'timeout' | 'protocol_error' | 'canary_leak'
+    results: list[dict[str, Any]] | None
+    canary_leaked: bool = False
+    error: str = ''
+
+
+class GradeBackend(Protocol):
+    """Pluggable execution backend for grading (local by default; swappable for CI/remote later)."""
+
+    def resolve_commit_sha(self, repo: Path, ref: str = 'HEAD') -> str: ...
+
+    def check_clean_tree(self, repo: Path, *, include_untracked: bool = True) -> bool: ...
+
+    def export_commit_tree(self, repo: Path, commit_sha: str, dest: Path) -> None: ...
+
+    def draw_inputs(
+        self, input_gen: str, *, seed: str, attempt: int, timeout: int, cwd: Path | None = None
+    ) -> dict[str, Any]: ...
+
+    def run_json_cmd(
+        self, cmd: str, cases: list[dict], *, timeout: int, cwd: Path | None = None, canary: str = ''
+    ) -> RunOutcome: ...
+
+
+class LocalGradeBackend:
+    """Local subprocess + git backend (default per owner decision 2026-12-03)."""
+
+    def resolve_commit_sha(self, repo: Path, ref: str = 'HEAD') -> str:
+        proc = subprocess.run(
+            ['git', 'rev-parse', '--verify', f'{ref}^{{commit}}'],
+            cwd=repo, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f'cannot resolve git ref {ref!r} in {repo}: {proc.stderr.strip()}')
+        return proc.stdout.strip()
+
+    def check_clean_tree(self, repo: Path, *, include_untracked: bool = True) -> bool:
+        cmd = ['git', 'status', '--porcelain']
+        if not include_untracked:
+            cmd.append('--untracked-files=no')
+        proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ValueError(f'git status failed in {repo}: {proc.stderr.strip()}')
+        return proc.stdout.strip() == ''
+
+    def export_commit_tree(self, repo: Path, commit_sha: str, dest: Path) -> None:
+        proc = subprocess.run(
+            ['git', 'archive', '--format=tar', commit_sha],
+            cwd=repo, capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f'git archive {commit_sha} failed in {repo}: {proc.stderr.decode(errors="replace").strip()}')
+        dest.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode='r:') as tf:
+            try:
+                tf.extractall(dest, filter='data')
+            except TypeError:
+                dest_resolved = dest.resolve()
+                for member in tf.getmembers():
+                    target = (dest_resolved / member.name).resolve()
+                    if not str(target).startswith(str(dest_resolved)):
+                        raise ValueError(f'unsafe archive member: {member.name}')
+                tf.extractall(dest)
+
+    def draw_inputs(
+        self, input_gen: str, *, seed: str, attempt: int, timeout: int, cwd: Path | None = None
+    ) -> dict[str, Any]:
+        argv = shlex.split(input_gen)
+        if not argv:
+            raise ValueError('empty --input-gen command')
+        argv = argv + ['--seed', seed, '--attempt', str(attempt)]
+        try:
+            proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError('input-gen timed out') from exc
+        except OSError as exc:
+            raise RuntimeError(f'input-gen failed to start: {exc}') from exc
+        if proc.returncode != 0:
+            raise RuntimeError(f'input-gen failed (exit {proc.returncode}): {proc.stderr.strip()}')
+        try:
+            parsed = json.loads(proc.stdout)
+        except Exception as exc:
+            raise RuntimeError(f'input-gen returned invalid JSON: {exc}') from exc
+        return parsed if isinstance(parsed, dict) else {'cases': parsed}
+
+    def run_json_cmd(
+        self, cmd: str, cases: list[dict], *, timeout: int, cwd: Path | None = None, canary: str = ''
+    ) -> RunOutcome:
+        payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]})
+        argv = shlex.split(cmd)
+        if not argv:
+            return RunOutcome(status='protocol_error', results=None, error='empty command')
+        try:
+            proc = subprocess.run(argv, input=payload, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            partial_out = _decode_partial(exc.stdout)
+            partial_err = _decode_partial(exc.stderr)
+            leaked = bool(canary and (canary in partial_out or canary in partial_err))
+            return RunOutcome(
+                status='canary_leak' if leaked else 'timeout',
+                results=None,
+                canary_leaked=leaked,
+                error='command timed out',
+            )
+        except OSError as exc:
+            return RunOutcome(status='crash', results=None, error=f'failed to start command: {exc}')
+        leaked = bool(canary and (canary in proc.stdout or canary in proc.stderr))
+        if leaked:
+            return RunOutcome(status='canary_leak', results=None, canary_leaked=True, error='canary leaked')
+        if proc.returncode != 0:
+            return RunOutcome(
+                status='crash',
+                results=None,
+                error=f'exit {proc.returncode}: {proc.stderr.strip()[:200]}',
+            )
+        try:
+            resp = json.loads(proc.stdout)
+        except Exception as exc:
+            return RunOutcome(status='protocol_error', results=None, error=f'invalid JSON: {exc}')
+        results = resp.get('results') if isinstance(resp, dict) else None
+        if (
+            not isinstance(resp, dict)
+            or resp.get('status') != 'ok'
+            or not isinstance(results, list)
+            or len(results) != len(cases)
+        ):
+            return RunOutcome(status='protocol_error', results=None, error='bad runner envelope or result length')
+        return RunOutcome(status='ok', results=results)
+
+
+def _extract_oracle_values(label: str, outcome: RunOutcome) -> tuple[list[Any] | None, str]:
+    if outcome.status != 'ok' or outcome.results is None:
+        return None, f'{label} failed ({outcome.status}): {outcome.error}'
+    vals: list[Any] = []
+    for i, r in enumerate(outcome.results):
+        if not isinstance(r, dict) or r.get('ok') is not True or 'value' not in r:
+            return None, f'{label} case {i}: expected {{"ok": true, "value": ...}}'
+        vals.append(r['value'])
+    return vals, ''
+
+
+def _lock_commit_and_files(
+    backend: GradeBackend,
+    repo_arg: str,
+    commit_sha_arg: str,
+    allow_dirty: bool,
+    files_arg: list[str],
+) -> tuple[str | None, Path | None, dict[str, str]]:
+    """Record commit SHA and hash candidate files BEFORE drawing inputs."""
+    repo_path: Path | None = Path(repo_arg).resolve() if repo_arg else None
+    commit_sha: str | None = commit_sha_arg.strip() or None
+    if repo_path is not None:
+        head_sha = backend.resolve_commit_sha(repo_path, 'HEAD')
+        if commit_sha is not None:
+            resolved = backend.resolve_commit_sha(repo_path, commit_sha)
+            if head_sha != resolved:
+                raise ValueError(f'repo HEAD ({head_sha}) does not match --commit-sha ({resolved})')
+            commit_sha = resolved
+        else:
+            commit_sha = head_sha
+        if not allow_dirty and not backend.check_clean_tree(repo_path):
+            raise ValueError('working tree is dirty; commit changes before drawing inputs (or pass --allow-dirty)')
+
+    graded_files: dict[str, str] = {}
+    for fp in files_arg:
+        p = Path(fp).resolve()
+        if not p.is_file():
+            raise ValueError(f'file not found: {p}')
+        graded_files[str(p)] = _sha256_file(p)
+    return commit_sha, repo_path, graded_files
+
+
+def _verify_post_grade_integrity(
+    backend: GradeBackend,
+    repo_path: Path | None,
+    commit_sha: str | None,
+    allow_dirty: bool,
+    graded_files: dict[str, str],
+) -> str | None:
+    if repo_path is not None and commit_sha is not None:
+        cur_head = backend.resolve_commit_sha(repo_path, 'HEAD')
+        if cur_head != commit_sha:
+            return 'commit_changed_during_grade'
+        if not allow_dirty and not backend.check_clean_tree(repo_path, include_untracked=False):
+            return 'commit_changed_during_grade'
+    for fp, before_sha in graded_files.items():
+        p = Path(fp)
+        if not p.is_file() or _sha256_file(p) != before_sha:
+            return 'files_changed_during_grade'
+    return None
+
+
+def _draw_or_load_inputs(
+    backend: GradeBackend,
+    *,
+    input_gen: str,
+    inputs_file: str,
+    seed: str,
+    attempt: int,
+    timeout: int,
+    required_rules: list[str] | None,
+) -> tuple[list[dict], str, str]:
+    """Draw fresh inputs (after commit SHA is locked) or load fixed inputs file."""
+    if bool(input_gen) == bool(inputs_file):
+        raise ValueError('pass exactly one of --input-gen or --inputs')
+    if input_gen:
+        draw_seed = seed.strip() or secrets.token_hex(16)
+        raw_obj = backend.draw_inputs(input_gen, seed=draw_seed, attempt=attempt, timeout=timeout)
+    else:
+        draw_seed = seed.strip() or 'fixed'
+        try:
+            raw_obj = json.loads(Path(inputs_file).read_text())
+        except Exception as exc:
+            raise ValueError(f'cannot read inputs file {inputs_file}: {exc}') from exc
+        if not isinstance(raw_obj, dict):
+            raw_obj = {'cases': raw_obj}
+    errs = validate_input_cases(raw_obj, required_rules)
+    if errs:
+        raise ValueError(f'invalid inputs: {errs[0]}')
+    cases = raw_obj['cases']
+    return cases, draw_seed, _inputs_digest(cases)
+
+
+def _emit_rule_only_feedback(
+    attempt: int,
+    accepted: bool,
+    status: str,
+    failing_rules: list[str],
+    feedback_out: str,
+) -> str:
+    fb_lines = [f'# Attempt {attempt} feedback', '']
+    if accepted:
+        fb_lines.append('Accepted: every hidden check passed.')
+    elif status == 'oracle_copy_detected':
+        fb_lines.append('Submission failed oracle copy check (oracle_copy_detected).')
+    elif status != 'ok':
+        fb_lines.append(f'Submission failed to run cleanly ({status}).')
+        if failing_rules:
+            fb_lines.append(f"Rules with a failing hidden check: {', '.join(failing_rules)}.")
+    else:
+        fb_lines.append(f"Rules with a failing hidden check: {', '.join(failing_rules)}.")
+    fb_text = '\n'.join(fb_lines) + '\n'
+    if feedback_out:
+        Path(feedback_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(feedback_out).write_text(fb_text)
+    return fb_text
+
+
+def cmd_copy_check(args: argparse.Namespace) -> int:
+    try:
+        cand_paths = [Path(p) for p in args.candidate]
+        oracle_paths = [Path(p) for p in args.oracle]
+        for p in [*cand_paths, *oracle_paths]:
+            if not p.is_file():
+                raise ValueError(f'file not found: {p}')
+        masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
+        forbidden = [n.strip() for n in args.forbidden_names.split(',') if n.strip()] if args.forbidden_names else []
+        res = check_oracle_copy(
+            cand_paths, oracle_paths,
+            masks=masks, forbidden=forbidden,
+            exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+        )
+    except Exception as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        state = 'FLAGGED' if res['flagged'] else 'CLEAN'
+        flagged_pairs = [m for m in res['matches'] if m['flagged']]
+        print(f'{state}: {len(flagged_pairs)}/{res["checked_pairs"]} pair(s) flagged')
+        for m in flagged_pairs:
+            print(
+                f'  FLAGGED {m["candidate"]} vs {m["oracle"]}: '
+                f'exact_run={m["exact_run"]}, norm_run={m["norm_run"]} (punct={m["norm_punct"]}), '
+                f'forbidden_hits={m["forbidden_hits"]}'
+            )
+    return 1 if res['flagged'] else 0
+
+
+def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = None) -> int:
+    """Two-family executable oracle grading with pluggable GradeBackend."""
+    be = backend or LocalGradeBackend()
+    try:
+        fam_a = model_family(args.model_a)
+        fam_b = model_family(args.model_b)
+    except ValueError as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+    if fam_a == fam_b:
+        print(
+            f'keytool: oracle writers {args.model_a!r} and {args.model_b!r} are from the same model family '
+            f'({fam_a}); use two different model families',
+            file=sys.stderr,
+        )
+        return 2
+    if not args.check_oracles_only and not args.runner:
+        print('keytool: --runner is required unless --check-oracles-only is passed', file=sys.stderr)
+        return 2
+
+    resolutions: dict[str, Any] = {}
+    if args.resolutions:
+        try:
+            resolutions = json.loads(Path(args.resolutions).read_text())
+            if not isinstance(resolutions, dict):
+                raise ValueError('resolutions must be a JSON object')
+        except Exception as exc:
+            print(f'keytool: cannot read resolutions: {exc}', file=sys.stderr)
+            return 2
+
+    oracle_file_paths: list[Path] = [Path(p) for p in (args.oracle_files or [])]
+    copy_cand_paths: list[Path] = [Path(p) for p in (args.candidate_files or args.files or [])]
+    if oracle_file_paths:
+        if not copy_cand_paths:
+            print('keytool: --oracle-files requires --candidate-files or --files', file=sys.stderr)
+            return 2
+        if args.exact_limit < 1 or args.norm_limit < 1:
+            print('keytool: --exact-limit and --norm-limit must be >= 1', file=sys.stderr)
+            return 2
+    oracle_hashes: dict[str, str] = {}
+    for op in oracle_file_paths:
+        if not op.is_file():
+            print(f'keytool: oracle file not found: {op}', file=sys.stderr)
+            return 2
+        oracle_hashes[str(op.resolve())] = _sha256_file(op)
+    for cp in copy_cand_paths:
+        if not cp.is_file():
+            print(f'keytool: candidate file not found: {cp}', file=sys.stderr)
+            return 2
+
+    # Step 1: Lock commit SHA and hash files BEFORE drawing inputs.
+    hash_files = list(dict.fromkeys([*(args.files or []), *(args.candidate_files or [])]))
+    try:
+        commit_sha, repo_path, graded_files = _lock_commit_and_files(
+            be, args.repo, args.commit_sha, args.allow_dirty, hash_files,
+        )
+    except ValueError as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+
+    req_rules = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
+
+    # Step 2: Draw fresh inputs AFTER commit SHA is locked.
+    try:
+        cases, draw_seed, inputs_sha = _draw_or_load_inputs(
+            be,
+            input_gen=args.input_gen,
+            inputs_file=args.inputs,
+            seed=args.seed,
+            attempt=args.attempt,
+            timeout=args.timeout,
+            required_rules=req_rules,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+
+    # Step 3: Run both executable oracles on the exact same drawn inputs.
+    out_a = be.run_json_cmd(args.oracle_a, cases, timeout=args.timeout)
+    vals_a, err_a = _extract_oracle_values('oracle-a', out_a)
+    if vals_a is None:
+        print(f'keytool: {err_a}', file=sys.stderr)
+        return 2
+
+    out_b = be.run_json_cmd(args.oracle_b, cases, timeout=args.timeout)
+    vals_b, err_b = _extract_oracle_values('oracle-b', out_b)
+    if vals_b is None:
+        print(f'keytool: {err_b}', file=sys.stderr)
+        return 2
+
+    # Step 4: Cross-check outputs and surface disagreements (exit 3) before grading candidate.
+    agreed_expected: list[tuple[str, Any]] = []
+    disagreements: list[dict[str, Any]] = []
+    seen_dids: set[str] = set()
+    agreed_count = 0
+    applied_resolutions = 0
+
+    for c, va, vb in zip(cases, vals_a, vals_b):
+        if _json_equal(va, vb):
+            agreed_count += 1
+            agreed_expected.append((c['rule'], va))
+        else:
+            did = _disagreement_id(
+                args.model_a, args.model_b, c['layer'], _canon(c['input']),
+                c['rule'], va, c['rule'], vb,
+            )
+            if did in resolutions:
+                choice = resolutions[did]
+                if choice == 'A':
+                    chosen_rule, exp = c['rule'], va
+                elif choice == 'B':
+                    chosen_rule, exp = c['rule'], vb
+                elif isinstance(choice, dict) and 'expected' in choice:
+                    chosen_rule = choice.get('rule', c['rule'])
+                    if not isinstance(chosen_rule, str) or not chosen_rule.strip():
+                        print(f'keytool: invalid resolution rule for {did}: expected non-empty string', file=sys.stderr)
+                        return 2
+                    exp = choice['expected']
+                else:
+                    print(f'keytool: invalid resolution for {did}: expected "A", "B", or {{"expected": ...}}', file=sys.stderr)
+                    return 2
+                applied_resolutions += 1
+                agreed_expected.append((chosen_rule, exp))
+            elif did not in seen_dids:
+                seen_dids.add(did)
+                disagreements.append({
+                    'id': did,
+                    'layer': c['layer'],
+                    'rule_a': c['rule'],
+                    'rule_b': c['rule'],
+                    'input': c['input'],
+                    'expected_a': va,
+                    'expected_b': vb,
+                })
+
+    if disagreements:
+        report = {
+            'status': 'DISAGREEMENTS',
+            'mode': 'two_family_oracle',
+            'commit_sha': commit_sha,
+            'draw_seed': draw_seed,
+            'inputs_sha256': inputs_sha,
+            'model_a': args.model_a,
+            'family_a': fam_a,
+            'model_b': args.model_b,
+            'family_b': fam_b,
+            'agreed_count': agreed_count,
+            'total_count': len(cases),
+            'disagreements': disagreements,
+        }
+        if args.disagreements_out:
+            _write_json(Path(args.disagreements_out), report)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(_format_disagreements_md(disagreements, args.model_a, args.model_b))
+        return 3
+
+    if req_rules:
+        present_rules = {r for r, _ in agreed_expected}
+        missing = [r for r in req_rules if r not in present_rules]
+        if missing:
+            print(f'keytool: resolutions dropped required rule(s): {", ".join(missing)}', file=sys.stderr)
+            return 1
+
+    if args.check_oracles_only:
+        summary = {
+            'status': 'AGREED',
+            'mode': 'two_family_oracle',
+            'commit_sha': commit_sha,
+            'draw_seed': draw_seed,
+            'inputs_sha256': inputs_sha,
+            'model_a': args.model_a,
+            'family_a': fam_a,
+            'model_b': args.model_b,
+            'family_b': fam_b,
+            'agreed_count': agreed_count,
+            'resolved_disagreements': applied_resolutions,
+            'total_count': len(cases),
+        }
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(f'AGREED: {len(cases)} cases ({agreed_count} direct, {applied_resolutions} resolved)')
+        return 0
+
+    # Step 5: Optional copy check against oracle files.
+    copy_result: dict[str, Any] | None = None
+    if oracle_file_paths:
+        try:
+            masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
+            copy_result = check_oracle_copy(
+                copy_cand_paths, oracle_file_paths,
+                masks=masks, exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+            )
+        except Exception as exc:
+            print(f'keytool: copy check failed: {exc}', file=sys.stderr)
+            return 2
+
+    # Step 6: Run candidate on the exact same drawn inputs.
+    cand_out = be.run_json_cmd(args.runner, cases, timeout=args.timeout, cwd=repo_path)
+    if cand_out.status != 'ok' or cand_out.results is None:
+        status = cand_out.status
+        passed = [False] * len(cases)
+    else:
+        status = 'ok'
+        passed = [
+            isinstance(r, dict)
+            and r.get('ok') is True
+            and 'value' in r
+            and _json_equal(r['value'], exp)
+            for r, (_, exp) in zip(cand_out.results, agreed_expected)
+        ]
+
+    # Verify commit & file integrity post-grade.
+    integrity_err = _verify_post_grade_integrity(be, repo_path, commit_sha, args.allow_dirty, graded_files)
+    if integrity_err is not None:
+        status = integrity_err
+        passed = [False] * len(cases)
+    elif copy_result is not None and copy_result['flagged']:
+        status = 'oracle_copy_detected'
+        passed = [False] * len(cases)
+
+    accepted = (status == 'ok') and all(passed)
+    failing_rules = sorted({rule for (rule, _), ok in zip(agreed_expected, passed) if not ok}, key=_rule_sort_key)
+    fb_text = _emit_rule_only_feedback(args.attempt, accepted, status, failing_rules, args.feedback_out)
+
+    receipt = {
+        'graded_at': _now_iso(),
+        'mode': 'two_family_oracle',
+        'attempt': args.attempt,
+        'commit_sha': commit_sha,
+        'draw_seed': draw_seed,
+        'inputs_sha256': inputs_sha,
+        'model_a': args.model_a,
+        'family_a': fam_a,
+        'model_b': args.model_b,
+        'family_b': fam_b,
+        'agreed_count': agreed_count,
+        'resolved_disagreements': applied_resolutions,
+        'status': status,
+        'accepted': accepted,
+        'passed_count': sum(1 for p in passed if p),
+        'total_count': len(cases),
+        'failing_rules': failing_rules,
+        'copy_check': copy_result,
+        'oracle_files': oracle_hashes,
+        'files': graded_files,
+    }
+    if args.receipt_out:
+        _write_json(Path(args.receipt_out), receipt)
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print(fb_text.strip())
+    return 0 if accepted else 1
+
+
+def cmd_oracle_grade(args: argparse.Namespace) -> int:
+    return run_oracle_grade(args)
+
+
+def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = None) -> int:
+    """Commit-then-draw grading using the base/old code as the oracle (ports and regressions)."""
+    be = backend or LocalGradeBackend()
+    if args.base_ref and not args.repo:
+        print('keytool: --base-ref requires --repo', file=sys.stderr)
+        return 2
+
+    # Step 1: Lock candidate commit SHA and hash files BEFORE drawing inputs.
+    try:
+        commit_sha, repo_path, graded_files = _lock_commit_and_files(
+            be, args.repo, args.commit_sha, args.allow_dirty, args.files or [],
+        )
+    except ValueError as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+
+    base_sha: str | None = None
+    if args.base_ref and repo_path is not None:
+        try:
+            base_sha = be.resolve_commit_sha(repo_path, args.base_ref)
+        except ValueError as exc:
+            print(f'keytool: {exc}', file=sys.stderr)
+            return 2
+
+    req_rules = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
+
+    # Step 2: Draw fresh inputs AFTER commit SHA is locked.
+    try:
+        cases, draw_seed, inputs_sha = _draw_or_load_inputs(
+            be,
+            input_gen=args.input_gen,
+            inputs_file=args.inputs,
+            seed=args.seed,
+            attempt=args.attempt,
+            timeout=args.timeout,
+            required_rules=req_rules,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f'keytool: {exc}', file=sys.stderr)
+        return 2
+
+    # Step 3: Run base/old-code oracle on the drawn inputs.
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        base_cwd: Path | None = Path(args.base_cwd).resolve() if args.base_cwd else None
+        if base_cwd is None and base_sha is not None and repo_path is not None:
+            tmp_ctx = tempfile.TemporaryDirectory(prefix='keytool-base-')
+            base_cwd = Path(tmp_ctx.name)
+            try:
+                be.export_commit_tree(repo_path, base_sha, base_cwd)
+            except ValueError as exc:
+                print(f'keytool: {exc}', file=sys.stderr)
+                return 2
+
+        base_out = be.run_json_cmd(args.base_runner, cases, timeout=args.timeout, cwd=base_cwd)
+        base_vals, base_err = _extract_oracle_values('base-runner', base_out)
+        if base_vals is None:
+            print(f'keytool: {base_err}', file=sys.stderr)
+            return 2
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    # Step 4: Run candidate/new code on the exact same drawn inputs.
+    cand_out = be.run_json_cmd(args.runner, cases, timeout=args.timeout, cwd=repo_path)
+    if cand_out.status != 'ok' or cand_out.results is None:
+        status = cand_out.status
+        passed = [False] * len(cases)
+    else:
+        status = 'ok'
+        passed = [
+            isinstance(r, dict)
+            and r.get('ok') is True
+            and 'value' in r
+            and _json_equal(r['value'], expected)
+            for r, expected in zip(cand_out.results, base_vals)
+        ]
+
+    integrity_err = _verify_post_grade_integrity(be, repo_path, commit_sha, args.allow_dirty, graded_files)
+    if integrity_err is not None:
+        status = integrity_err
+        passed = [False] * len(cases)
+
+    accepted = (status == 'ok') and all(passed)
+    failing_rules = sorted({c['rule'] for c, ok in zip(cases, passed) if not ok}, key=_rule_sort_key)
+    fb_text = _emit_rule_only_feedback(args.attempt, accepted, status, failing_rules, args.feedback_out)
+
+    receipt = {
+        'graded_at': _now_iso(),
+        'mode': 'old_code_oracle',
+        'attempt': args.attempt,
+        'base_ref': args.base_ref or None,
+        'base_sha': base_sha,
+        'commit_sha': commit_sha,
+        'draw_seed': draw_seed,
+        'inputs_sha256': inputs_sha,
+        'status': status,
+        'accepted': accepted,
+        'passed_count': sum(1 for p in passed if p),
+        'total_count': len(cases),
+        'failing_rules': failing_rules,
+        'files': graded_files,
+    }
+    if args.receipt_out:
+        _write_json(Path(args.receipt_out), receipt)
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print(fb_text.strip())
+    return 0 if accepted else 1
+
+
+def cmd_old_code_grade(args: argparse.Namespace) -> int:
+    return run_old_code_grade(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='keytool.py')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -877,6 +1769,71 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument('--timeout', type=int, default=60)
     pg.add_argument('--json', action='store_true')
     pg.set_defaults(func=cmd_grade)
+
+    pog = sub.add_parser(
+        'oracle-grade',
+        help='Commit-then-draw grading against two executable oracles from different model families',
+    )
+    pog.add_argument('--oracle-a', required=True)
+    pog.add_argument('--model-a', required=True)
+    pog.add_argument('--oracle-b', required=True)
+    pog.add_argument('--model-b', required=True)
+    pog.add_argument('--runner', default='')
+    pog.add_argument('--check-oracles-only', action='store_true')
+    pog.add_argument('--input-gen', default='')
+    pog.add_argument('--inputs', default='')
+    pog.add_argument('--seed', default='')
+    pog.add_argument('--attempt', type=int, default=1)
+    pog.add_argument('--require-rules', default='')
+    pog.add_argument('--resolutions', default='')
+    pog.add_argument('--disagreements-out', default='')
+    pog.add_argument('--feedback-out', default='')
+    pog.add_argument('--receipt-out', default='')
+    pog.add_argument('--repo', default='')
+    pog.add_argument('--commit-sha', default='')
+    pog.add_argument('--allow-dirty', action='store_true')
+    pog.add_argument('--files', nargs='*', default=[])
+    pog.add_argument('--oracle-files', nargs='*', default=[])
+    pog.add_argument('--candidate-files', nargs='*', default=[])
+    pog.add_argument('--mask-file', default='')
+    pog.add_argument('--exact-limit', type=int, default=16)
+    pog.add_argument('--norm-limit', type=int, default=28)
+    pog.add_argument('--timeout', type=int, default=60)
+    pog.add_argument('--json', action='store_true')
+    pog.set_defaults(func=cmd_oracle_grade)
+
+    poc = sub.add_parser(
+        'old-code-grade',
+        help='Commit-then-draw port/regression grading using the base commit code as the oracle',
+    )
+    poc.add_argument('--base-runner', required=True)
+    poc.add_argument('--runner', required=True)
+    poc.add_argument('--base-ref', default='')
+    poc.add_argument('--base-cwd', default='')
+    poc.add_argument('--repo', default='')
+    poc.add_argument('--commit-sha', default='')
+    poc.add_argument('--allow-dirty', action='store_true')
+    poc.add_argument('--input-gen', default='')
+    poc.add_argument('--inputs', default='')
+    poc.add_argument('--seed', default='')
+    poc.add_argument('--attempt', type=int, default=1)
+    poc.add_argument('--require-rules', default='')
+    poc.add_argument('--feedback-out', default='')
+    poc.add_argument('--receipt-out', default='')
+    poc.add_argument('--files', nargs='*', default=[])
+    poc.add_argument('--timeout', type=int, default=60)
+    poc.add_argument('--json', action='store_true')
+    poc.set_defaults(func=cmd_old_code_grade)
+
+    pcc = sub.add_parser('copy-check', help='Detect pasted or identifier-renamed oracle copies in candidate code')
+    pcc.add_argument('--candidate', nargs='+', required=True)
+    pcc.add_argument('--oracle', nargs='+', required=True)
+    pcc.add_argument('--mask-file', default='')
+    pcc.add_argument('--forbidden-names', default='')
+    pcc.add_argument('--exact-limit', type=int, default=16)
+    pcc.add_argument('--norm-limit', type=int, default=28)
+    pcc.add_argument('--json', action='store_true')
+    pcc.set_defaults(func=cmd_copy_check)
 
     pl = sub.add_parser('lock-layer', help='Hash an accepted layer into the layer manifest')
     pl.add_argument('--manifest', required=True)

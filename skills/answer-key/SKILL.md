@@ -1,11 +1,11 @@
 ---
 name: answer-key
-description: Author and run a hidden, code-evaluated answer key before building new behavior. Two models from different families write keys independently, code surfaces only disagreements to the owner, code grades the builder with rule-id-only feedback (redrawn inputs when a generator exists), and accepted layers are hash-locked so changes require an amended key.
+description: Author and run a hidden, code-evaluated answer key or executable oracle before building new behavior. Two models from different families write static keys or executable oracles independently (or the base commit serves as an old-code oracle for ports/regressions), code surfaces only disagreements, code grades the committed SHA on freshly drawn inputs with rule-id-only feedback and oracle copy detection, and accepted layers are hash-locked so changes require an amended key.
 ---
 
 # Answer key
 
-A builder that writes its own tests after the code can teach to its own test. This skill separates the spec from the build: two independent models write expected results before any production code exists, code reconciles them (showing the owner only where they disagree), code grades the builder against the hidden key, and the builder only hears which rules failed.
+A builder that writes its own tests after the code can teach to its own test. This skill separates the spec from the build: two independent models write expected results (or executable oracles) from the user's request before any production code exists — or the base commit serves as the old-code oracle for ports and regressions — code reconciles them (surfacing only disagreements), code grades the builder on freshly drawn inputs after locking the commit SHA, and the builder only hears which rules failed.
 
 ## When to use
 
@@ -132,3 +132,57 @@ python3 <this skill's folder>/keytool.py overlap \
 - **Exit 0 (`CLEAN`):** no configured overlap or forbidden-name match found; proceed to Agent B.
 - **Exit 1 (`FLAGGED`):** rewrite `NOTES.md` in prose without copying code or private names.
 - **Exit 2:** missing file or invalid threshold (`< 1`).
+
+## 6. Executable two-family oracles (`oracle-grade`) and copy check (`copy-check`)
+
+Instead of a static table of expected outputs, two independent writers from **different model families** each author an **executable oracle** (a script speaking the same JSON runner protocol: stdin `{"cases": [{"layer", "input"}, ...]}` → stdout `{"status": "ok", "results": [{"ok": true, "value": ...}, ...]}`) from the user's request verbatim. No static expected-values file is stored; expected outputs are computed at grading time on freshly drawn inputs after locking the builder's commit SHA (**commit-then-draw**):
+
+```sh
+python3 <this skill's folder>/keytool.py oracle-grade \
+  --oracle-a "<oracle-a command>" --model-a <model-a> \
+  --oracle-b "<oracle-b command>" --model-b <model-b> \
+  --runner "<candidate JSON runner command>" \
+  --input-gen "<input generator command>" \
+  --repo <git-repo-path> \
+  --files <candidate source files...> \
+  --oracle-files <oracle source files...> \
+  --disagreements-out "$VAULT/disagreements.json" \
+  --feedback-out FEEDBACK.md \
+  --receipt-out "$VAULT/oracle-grade-receipt.json" \
+  [--resolutions resolutions.json] [--require-rules R1,R2,...] [--seed <hex>] [--attempt <n>] [--timeout 60] [--json]
+```
+
+- **Commit-then-draw:** when `--repo` is given, `oracle-grade` locks `HEAD` (verifying it matches `--commit-sha` if also supplied, and rejecting a dirty tree unless `--allow-dirty` is passed) and hashes `--files` **before** drawing inputs via `<input-gen> --seed <fresh-hex> --attempt <n>` (or reading fixed `--inputs <file>`). If `HEAD` moves or tracked/hashed files change during grading, grading fails (`commit_changed_during_grade` / `files_changed_during_grade`).
+- **Input generator protocol:** `<input-gen> --seed <hex> --attempt <n>` prints `{"cases": [{"layer", "rule", "label"?, "input"}, ...]}` (no `expected` field; optional `label` must contain no digits). Pass `--inputs <file>` instead of `--input-gen` to replay a fixed input batch.
+- **Disagreements (exit 3):** both executable oracles run on the exact same drawn inputs. If they disagree on any input (strict JSON equality), `oracle-grade` prints a markdown disagreement table (and writes `--disagreements-out` if set) with deterministic `D-xxxxxxxxxx` IDs bound to the exact writers, rules, input, and values, and exits **3** without accepting the candidate. Supply `--resolutions resolutions.json` (`{"D-xxxxxxxxxx": "A" | "B" | {"expected": ..., "rule": "<optional>"}}`) to resolve listed rows.
+- **Copy check:** when `--oracle-files` is supplied (with `--candidate-files` or `--files`), `oracle-grade` scans every candidate/oracle file pair after language-aware comment stripping (`#` for Python/shell/YAML/etc., `//` and `/* ... */` for TS/JS/Rust/Swift/Kotlin/C-family) for verbatim (`--exact-limit`, default `16`) and identifier-renamed (`--norm-limit`, default `28`) token runs. A match fails grading with `status: "oracle_copy_detected"` (exit 1) without leaking oracle code into `FEEDBACK.md`. Run standalone with:
+
+```sh
+python3 <this skill's folder>/keytool.py copy-check \
+  --candidate <candidate files...> --oracle <oracle files...> \
+  [--mask-file api_masks.txt] [--forbidden-names name1,name2] \
+  [--exact-limit 16] [--norm-limit 28] [--json]
+```
+
+- **Exit codes:** `0` accepted (or `AGREED` with `--check-oracles-only`), `1` candidate failed or `oracle_copy_detected`, `2` bad arguments / same or unknown model family / dirty repo / broken oracle or input generator, `3` oracle disagreements requiring resolution.
+- **Pluggable backend:** `keytool.py` routes command execution and git checks through `GradeBackend` (defaulting to `LocalGradeBackend`), so local grading runs in the driver today and CI or remote backends can plug in later without changing oracle logic.
+
+## 7. Old-code oracle for ports and regressions (`old-code-grade`)
+
+For ports, refactors, and regressions where the base commit's behavior is the oracle, no model-written oracle is needed:
+
+```sh
+python3 <this skill's folder>/keytool.py old-code-grade \
+  --base-runner "<old-code JSON runner command>" \
+  --runner "<new-code JSON runner command>" \
+  --repo <git-repo-path> --base-ref <base-git-ref> \
+  --input-gen "<input generator command>" \
+  --files <candidate source files...> \
+  --feedback-out FEEDBACK.md \
+  --receipt-out "$VAULT/old-code-receipt.json" \
+  [--base-cwd <dir>] [--require-rules R1,R2,...] [--seed <hex>] [--attempt <n>] [--timeout 60] [--json]
+```
+
+- Locks the candidate commit SHA (and resolves `base_sha`) **before** drawing fresh inputs.
+- When `--base-ref` is passed without `--base-cwd`, exports `<base-ref>` into a clean temporary directory via `git archive` and runs `--base-runner` there, leaving the repo's worktrees untouched.
+- Compares candidate outputs against base outputs with strict JSON equality, emits **rule-id-only** feedback (`FEEDBACK.md`), and exits `0` when all match, `1` on any old-vs-new difference or runner failure, or `2` on invalid arguments / dirty repo / broken base oracle or input generator.
