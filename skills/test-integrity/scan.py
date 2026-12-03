@@ -4,7 +4,8 @@
 Deterministic, no model. It compares the working tree (committed or not, plus
 untracked files) with a base commit and prints one flag per diff hunk that:
 
-- removes or changes code in a test file, adds an early return, catch, fake
+- removes or changes code in a test file, adds a new test file or new test,
+  adds a tolerance or range bar in a test, adds an early return, catch, fake
   timer or timeout to an existing test, or deletes or renames a test file;
 - removes an assertion or test declaration anywhere (production asserts are
   guards too);
@@ -61,6 +62,15 @@ MOCK = re.compile(
 LOOSER_RUN = re.compile(
     r'\bflaky\b|\bretr(?:y|ies)\b|continue-on-error|--passWithNoTests|\|\|\s*(?:true|:)\b|--no-verify|\bset \+e\b|'
     r'--max-warnings|--exit-zero|--no-fail|\bfail_under\b|\bthreshold', re.IGNORECASE)
+TOLERANCE_BAR = re.compile(  # in tests: approximate, range, or inequality pass bars that can hide residual error
+    r'\.toBeCloseTo\s*\(|\.toBe(?:Less|Greater)Than(?:OrEqual)?\s*\(|\.toBeWithin\s*\(|'
+    r'\bpytest\.approx\s*\(|\bassertAlmostEqual\s*\(|\bassert(?:Less|Greater)(?:Equal)?\s*\(|'
+    r'\b(?:math|np|numpy)\.isclose\s*\(|\bXCTAssert(?:Less|Greater)Than(?:OrEqual)?\s*\(|'
+    r'\bXCTAssertEqual\s*\([^)]*accuracy\s*:|\b(?:isCloseTo|shouldBeInRange|plusOrMinus)\b|'
+    r'\b(?:abs_tol|rel_tol|tolerance|max_diff\w*|maxDiff\w*|allowed_diff\w*|allowedDiff\w*|epsilon|slop|fudge)\b|'
+    r'(?:[A-Za-z_]*assert\w*!?|#expect|#require)\s*(?:\(|(?=\s))[^\n]*'
+    r'(?:(?<![-=<])(?:<=|>=)|(?<![-<:=])\s[<>]\s|\.\.=?\s*[^\s)]+\)?\.contains\s*\()|'
+    r'\bexpect\s*\([^\n]*(?:(?<![-=<])(?:<=|>=)|(?<![-<:=])\s[<>]\s)')
 TEST_BYPASS = re.compile(  # added to an existing test: can end it early, swallow a failure, or change its clock
     r'^\s*return\b|\bexit\s*\(|process\.exit|\bcatch\s*[({]|^\s*except\b|\btry\s*[:{]|useFakeTimers|'
     r'\bsetConfig\s*\(|testTimeout|\bsetTimeout\s*\(|\btimeout[\w-]*\s*[:=(]', re.IGNORECASE)
@@ -233,6 +243,11 @@ def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
     if test and hunk.removed and diff.status != 'D':
         found.append('test code removed or changed')
     if code and not path.endswith(DATA):
+        if diff.status == 'A' and test and not SNAPSHOT.search(path):
+            found.append('new test file added')
+        elif diff.status != 'A' and (
+                (test and new_matches(TEST_DECL, hunk)) or (path.endswith('.rs') and new_matches(RUST_DECL, hunk))):
+            found.append('new test added')
         kotlin = path.endswith(('.kt', '.kts'))
         if any(ASSERTION.search(l) or (test and TEST_ONLY_ASSERTION.search(l)) or (kotlin and KOTLIN_REQUIRE.search(l))
                for l in hunk.removed):
@@ -245,6 +260,7 @@ def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
                 ('skip or assumption added', TEST_ONLY_SKIP, test),
                 ('stub or not-implemented added', STUB, True),
                 ('mock or stub added', MOCK, test),
+                ('tolerance or range bar added', TOLERANCE_BAR, test and not path.endswith(DATA)),
                 ('retry, ignored failure or threshold added', LOOSER_RUN, test or gate),
                 ('timeout added or changed', TIMEOUT, gate and not test),
                 ('code added that can end, catch or retime a test or gate early', TEST_BYPASS,
@@ -291,7 +307,14 @@ def scan(files: list[FileDiff]) -> list[dict]:
                 continue
             if not diff.hunks:
                 found.append('binary or mode change (no text diff)')
-            added = hunk.added if hunk.removed or diff.status != 'A' or not hits else hits
+            if hunk.removed or diff.status != 'A':
+                added = hunk.added
+            elif hits:
+                added = hits
+            elif 'new test file added' in found:
+                added = hunk.added[:SHOWN]
+            else:
+                added = hunk.added
             flags.append({'id': flag_id(diff.path, hunk), 'file': diff.path, 'line': hunk.line,
                           'reasons': found, 'removed': hunk.removed, 'added': added,
                           'added_total': len(hunk.added)})
