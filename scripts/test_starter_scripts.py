@@ -12272,6 +12272,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_dis.returncode, 3, p_dis.stderr)
         rep = json.loads(dis_out.read_text())
         self.assertEqual(rep['status'], 'DISAGREEMENTS')
+        self.assertEqual(rep['attempt'], 2)
         self.assertEqual(rep['commit_sha'], sha)
         self.assertEqual(rep['agreed_count'], 9)
         self.assertEqual(rep['total_count'], 10)
@@ -12279,6 +12280,21 @@ class AnswerKeyTests(unittest.TestCase):
         draw_seed = rep['draw_seed']
         self.assertEqual(len(draw_seed), 32)
         self.assertIn(f'--seed {draw_seed} --attempt 2', p_dis.stdout)
+
+        # S8: seed containing spaces is shell-quoted in Markdown and attempt is recorded in JSON
+        p_sp = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} cand.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--seed', 'batch two', '--attempt', '4',
+            '--disagreements-out', str(vault / 'dis_space.json'),
+        )
+        self.assertEqual(p_sp.returncode, 3, p_sp.stderr)
+        self.assertIn("--seed 'batch two' --attempt 4", p_sp.stdout)
+        rep_sp = json.loads((vault / 'dis_space.json').read_text())
+        self.assertEqual(rep_sp['attempt'], 4)
+        self.assertEqual(rep_sp['draw_seed'], 'batch two')
         row = rep['disagreements'][0]
         self.assertEqual(row['input'], {'x': 7})
         self.assertEqual(row['expected_a'], 14)
@@ -12560,6 +12576,47 @@ class AnswerKeyTests(unittest.TestCase):
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_3f_copy.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
+
+        # 6. S5: compact 18-token verbatim oracle implementation copy MUST be caught at default --exact-limit 16
+        oa_18 = vault / 'oa_18.py'
+        oa_18.write_text(textwrap.dedent('''\
+            import json, sys
+            def score(x, y):
+                return (x * 3 + y * 2) // 2 + 1
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': score(c['input']['a'], c['input']['b'])} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        ob_18 = vault / 'ob_18.py'
+        ob_18.write_text(textwrap.dedent('''\
+            import json, sys
+            def calc(p):
+                return sum([p['a'], p['a'], p['a'], p['b'], p['b']]) // 2 + 1
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': calc(c['input'])} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        std_file.write_text(textwrap.dedent('''\
+            import json, sys
+            def score(x, y):
+                return (x * 3 + y * 2) // 2 + 1
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': score(c['input']['a'], c['input']['b'])} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        git('add', 'standalone.py')
+        git('commit', '-m', 'verbatim 18-token copy')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_18)).returncode, 1)
+        p_18_copy = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa_18}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob_18}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen_3f}',
+            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_18), str(ob_18),
+            '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_18_copy.returncode, 1)
         self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
 
         # Passing control: independent standalone runner sharing only JSON protocol boilerplate passes copy-check

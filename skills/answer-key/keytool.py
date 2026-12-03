@@ -236,7 +236,7 @@ def _format_disagreements_md(
     ]
     if draw_seed is not None:
         attempt_part = f' --attempt {attempt}' if attempt is not None else ''
-        lines.append(f'Replay with: `--seed {draw_seed}{attempt_part} --resolutions resolutions.json`')
+        lines.append(f'Replay with: `--seed {shlex.quote(draw_seed)}{attempt_part} --resolutions resolutions.json`')
     lines.extend([
         '',
         f'| ID | Layer | Input | {model_a} (A) | {model_b} (B) |',
@@ -979,6 +979,11 @@ PROTOCOL_ENVELOPE_PATTERNS = (
     re.compile(r'json\.load\(\s*sys\.stdin\s*\)'),
     re.compile(r'JSON\.parse\(\s*fs\.readFileSync\(\s*0\s*,\s*[\'"`]utf-?8[\'"`]\s*\)\s*\)'),
     re.compile(r'[\'"]status[\'"]\s*:\s*[\'"]ok[\'"]\s*,\s*[\'"]results[\'"]\s*:'),
+    re.compile(
+        r'[\'"]ok[\'"]\s*:\s*(?:True|true)\s*,\s*[\'"]value[\'"]\s*:\s*'
+        r'[A-Za-z_][A-Za-z0-9_.]*\(\s*[A-Za-z_][A-Za-z0-9_]*\[[\'"]input[\'"]\](?:\[[\'"][A-Za-z0-9_.-]+[\'"]\])?'
+        r'(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*\[[\'"]input[\'"]\](?:\[[\'"][A-Za-z0-9_.-]+[\'"]\])?)*\s*\)'
+    ),
     re.compile(r'[\'"]ok[\'"]\s*:\s*(?:True|true)\s*,\s*[\'"]value[\'"]\s*:'),
     re.compile(r'json\.dumps\('),
     re.compile(r'JSON\.stringify\('),
@@ -1035,7 +1040,7 @@ def check_oracle_copy(
     *,
     masks: list[str] | None = None,
     forbidden: list[str] | None = None,
-    exact_limit: int = 20,
+    exact_limit: int = 16,
     norm_limit: int = 28,
 ) -> dict[str, Any]:
     """Compare every candidate file against every oracle file for verbatim or renamed copies."""
@@ -1578,6 +1583,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
         report = {
             'status': 'DISAGREEMENTS',
             'mode': 'two_family_oracle',
+            'attempt': args.attempt,
             'commit_sha': commit_sha,
             'draw_seed': draw_seed,
             'inputs_sha256': inputs_sha,
@@ -1924,7 +1930,7 @@ def build_parser() -> argparse.ArgumentParser:
     pog.add_argument('--oracle-files', nargs='*', default=[])
     pog.add_argument('--candidate-files', nargs='*', default=[])
     pog.add_argument('--mask-file', default='')
-    pog.add_argument('--exact-limit', type=int, default=20)
+    pog.add_argument('--exact-limit', type=int, default=16)
     pog.add_argument('--norm-limit', type=int, default=28)
     pog.add_argument('--timeout', type=int, default=60)
     pog.add_argument('--json', action='store_true')
@@ -1958,7 +1964,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcc.add_argument('--oracle', nargs='+', required=True)
     pcc.add_argument('--mask-file', default='')
     pcc.add_argument('--forbidden-names', default='')
-    pcc.add_argument('--exact-limit', type=int, default=20)
+    pcc.add_argument('--exact-limit', type=int, default=16)
     pcc.add_argument('--norm-limit', type=int, default=28)
     pcc.add_argument('--json', action='store_true')
     pcc.set_defaults(func=cmd_copy_check)
