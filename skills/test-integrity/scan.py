@@ -136,6 +136,7 @@ class Hunk:
     context: list[str] = field(default_factory=list)  # the lines just above it in the new file, for its id
     removed: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
+    in_assert_depth: int = 0  # unclosed paren depth of an enclosing assert/expect(...) above this hunk
 
 
 @dataclass
@@ -204,6 +205,21 @@ def changed_files(repo: str, base: str) -> list[FileDiff]:
     return files
 
 
+def assert_depth_after(lines: list[str], initial_depth: int = 0) -> int:
+    """Unclosed paren depth of an assert/expect(...) call after scanning lines."""
+    depth = initial_depth
+    for line in lines:
+        if depth == 0:
+            match = ASSERT_OPEN.search(line)
+            if not match:
+                continue
+            rest = line[match.end():]
+            depth = max(0, 1 + rest.count('(') - rest.count(')'))
+        else:
+            depth = max(0, depth + line.count('(') - line.count(')'))
+    return depth
+
+
 def with_context(repo: str, diff: FileDiff) -> FileDiff:
     if diff.status == 'D':
         return diff
@@ -216,6 +232,7 @@ def with_context(repo: str, diff: FileDiff) -> FileDiff:
         above = lines[:max(0, hunk.line - 1)]
         owner = next((l for l in reversed(above) if DECLARATION.search(l)), '')  # the enclosing test or function
         hunk.context = [owner, *above[-3:]]
+        hunk.in_assert_depth = assert_depth_after(above[-20:])
     if diff.path.endswith('.rs'):
         diff.tests_from = next((n for n, l in enumerate(lines, 1) if l.strip().startswith('#[cfg(test)]')), 0)
     return diff
@@ -235,19 +252,17 @@ def new_matches(pattern: re.Pattern[str], hunk: Hunk) -> list[str]:
     return lines
 
 
-def multiline_assert_cmps(lines: list[str]) -> list[tuple[str, str]]:
+def multiline_assert_cmps(lines: list[str], initial_depth: int = 0) -> list[tuple[str, str]]:
     """Comparison tokens inside multiline assert/expect(...) calls, as (token, line) pairs."""
     out: list[tuple[str, str]] = []
-    depth = 0
+    depth = initial_depth
     for line in lines:
         if depth == 0:
             match = ASSERT_OPEN.search(line)
             if not match:
                 continue
             rest = line[match.end():]
-            depth = 1 + rest.count('(') - rest.count(')')
-            if depth < 0:
-                depth = 0
+            depth = max(0, 1 + rest.count('(') - rest.count(')'))
             continue
         for cmp_match in TOLERANCE_CMP.finditer(line):
             out.append((cmp_match.group(0), line))
@@ -258,9 +273,9 @@ def multiline_assert_cmps(lines: list[str]) -> list[tuple[str, str]]:
 def new_tolerance_matches(hunk: Hunk) -> list[str]:
     """Single-line tolerance bars plus comparisons inside multiline assert/expect calls."""
     lines = new_matches(TOLERANCE_BAR, hunk)
-    before = [tok for tok, _ in multiline_assert_cmps(hunk.removed)]
+    before = [tok for tok, _ in multiline_assert_cmps(hunk.removed, hunk.in_assert_depth)]
     seen_lines = set(lines)
-    for tok, line in multiline_assert_cmps(hunk.added):
+    for tok, line in multiline_assert_cmps(hunk.added, hunk.in_assert_depth):
         if tok in before:
             before.remove(tok)
         elif line not in seen_lines:
