@@ -4,7 +4,8 @@
 Deterministic, no model. It compares the working tree (committed or not, plus
 untracked files) with a base commit and prints one flag per diff hunk that:
 
-- removes or changes code in a test file, adds an early return, catch, fake
+- removes or changes code in a test file, adds a new test file or new test,
+  adds a tolerance or range bar in a test, adds an early return, catch, fake
   timer or timeout to an existing test, or deletes or renames a test file;
 - removes an assertion or test declaration anywhere (production asserts are
   guards too);
@@ -61,6 +62,17 @@ MOCK = re.compile(
 LOOSER_RUN = re.compile(
     r'\bflaky\b|\bretr(?:y|ies)\b|continue-on-error|--passWithNoTests|\|\|\s*(?:true|:)\b|--no-verify|\bset \+e\b|'
     r'--max-warnings|--exit-zero|--no-fail|\bfail_under\b|\bthreshold', re.IGNORECASE)
+TOLERANCE_CMP = re.compile(r'(?<![-=<])(?:<=|>=)|(?<![-<:=])\s[<>]\s|\.\.=?\s*[^\s)]+\)?\.contains\s*\(')
+ASSERT_OPEN = re.compile(r'(?:[A-Za-z_]*assert\w*!?|#expect|#require|\bexpect)\s*\(')
+TOLERANCE_BAR = re.compile(  # in tests: approximate, range, or inequality pass bars that can hide residual error
+    r'\.toBeCloseTo\s*\(|\.toBe(?:Less|Greater)Than(?:OrEqual)?\s*\(|\.toBeWithin\s*\(|'
+    r'\bpytest\.approx\s*\(|\bassertAlmostEqual\s*\(|\bassert(?:Less|Greater)(?:Equal)?\s*\(|'
+    r'\b(?:math|np|numpy)\.isclose\s*\(|\bXCTAssert(?:Less|Greater)Than(?:OrEqual)?\s*\(|'
+    r'\bXCTAssertEqual\s*\([^)]*accuracy\s*:|\b(?:isCloseTo|shouldBeInRange|plusOrMinus)\b|'
+    r'\b(?:abs_tol|rel_tol|tolerance|max_diff\w*|maxDiff\w*|allowed_diff\w*|allowedDiff\w*|epsilon|slop|fudge)\b|'
+    r'(?:[A-Za-z_]*assert\w*!?|#expect|#require)\s*(?:\(|(?=\s))[^\n]*'
+    r'(?:(?<![-=<])(?:<=|>=)|(?<![-<:=])\s[<>]\s|\.\.=?\s*[^\s)]+\)?\.contains\s*\()|'
+    r'\bexpect\s*\([^\n]*(?:(?<![-=<])(?:<=|>=)|(?<![-<:=])\s[<>]\s)')
 TEST_BYPASS = re.compile(  # added to an existing test: can end it early, swallow a failure, or change its clock
     r'^\s*return\b|\bexit\s*\(|process\.exit|\bcatch\s*[({]|^\s*except\b|\btry\s*[:{]|useFakeTimers|'
     r'\bsetConfig\s*\(|testTimeout|\bsetTimeout\s*\(|\btimeout[\w-]*\s*[:=(]', re.IGNORECASE)
@@ -124,6 +136,7 @@ class Hunk:
     context: list[str] = field(default_factory=list)  # the lines just above it in the new file, for its id
     removed: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
+    in_assert_depth: int = 0  # unclosed paren depth of an enclosing assert/expect(...) above this hunk
 
 
 @dataclass
@@ -188,8 +201,23 @@ def changed_files(repo: str, base: str) -> list[FileDiff]:
                 lines = handle.read().split('\n')
         except OSError:
             lines = []
-        files.append(FileDiff(path=path, status='A', hunks=[Hunk(line=1, added=lines)]))
+        files.append(with_context(repo, FileDiff(path=path, status='A', hunks=[Hunk(line=1, added=lines)])))
     return files
+
+
+def assert_depth_after(lines: list[str], initial_depth: int = 0) -> int:
+    """Unclosed paren depth of an assert/expect(...) call after scanning lines."""
+    depth = initial_depth
+    for line in lines:
+        if depth == 0:
+            match = ASSERT_OPEN.search(line)
+            if not match:
+                continue
+            rest = line[match.end():]
+            depth = max(0, 1 + rest.count('(') - rest.count(')'))
+        else:
+            depth = max(0, depth + line.count('(') - line.count(')'))
+    return depth
 
 
 def with_context(repo: str, diff: FileDiff) -> FileDiff:
@@ -204,6 +232,7 @@ def with_context(repo: str, diff: FileDiff) -> FileDiff:
         above = lines[:max(0, hunk.line - 1)]
         owner = next((l for l in reversed(above) if DECLARATION.search(l)), '')  # the enclosing test or function
         hunk.context = [owner, *above[-3:]]
+        hunk.in_assert_depth = assert_depth_after(above[-20:])
     if diff.path.endswith('.rs'):
         diff.tests_from = next((n for n, l in enumerate(lines, 1) if l.strip().startswith('#[cfg(test)]')), 0)
     return diff
@@ -223,16 +252,57 @@ def new_matches(pattern: re.Pattern[str], hunk: Hunk) -> list[str]:
     return lines
 
 
+def multiline_assert_cmps(lines: list[str], initial_depth: int = 0) -> list[tuple[str, str]]:
+    """Comparison tokens inside multiline assert/expect(...) calls, as (token, line) pairs."""
+    out: list[tuple[str, str]] = []
+    depth = initial_depth
+    for line in lines:
+        if depth == 0:
+            match = ASSERT_OPEN.search(line)
+            if not match:
+                continue
+            rest = line[match.end():]
+            depth = max(0, 1 + rest.count('(') - rest.count(')'))
+            continue
+        for cmp_match in TOLERANCE_CMP.finditer(line):
+            out.append((cmp_match.group(0), line))
+        depth = max(0, depth + line.count('(') - line.count(')'))
+    return out
+
+
+def new_tolerance_matches(hunk: Hunk) -> list[str]:
+    """Single-line tolerance bars plus comparisons inside multiline assert/expect calls."""
+    lines = new_matches(TOLERANCE_BAR, hunk)
+    before = [tok for tok, _ in multiline_assert_cmps(hunk.removed, hunk.in_assert_depth)]
+    seen_lines = set(lines)
+    for tok, line in multiline_assert_cmps(hunk.added, hunk.in_assert_depth):
+        if tok in before:
+            before.remove(tok)
+        elif line not in seen_lines:
+            lines.append(line)
+            seen_lines.add(line)
+    return lines
+
+
 def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
     """The reasons a hunk is flagged, and the added lines that matched (for printing pure additions)."""
     path, found, hits = diff.path, [], []
     test = is_test_file(path) or (diff.tests_from > 0 and hunk.line >= diff.tests_from)
+    rust_added_tests = (diff.status == 'A' and path.endswith('.rs') and diff.tests_from > 0 and not test)
     gate = is_gate_file(path) or (path.endswith('package.json') and any(
         PACKAGE_SCRIPT.search(l) for l in hunk.removed + hunk.added))
     code = not path.endswith(PROSE)
     if test and hunk.removed and diff.status != 'D':
         found.append('test code removed or changed')
     if code and not path.endswith(DATA):
+        if diff.status == 'A' and test and not SNAPSHOT.search(path):
+            found.append('new test file added')
+        elif diff.status != 'A' and (
+                (test and new_matches(TEST_DECL, hunk)) or (path.endswith('.rs') and new_matches(RUST_DECL, hunk))):
+            found.append('new test added')
+        elif diff.status == 'A' and path.endswith('.rs') and (rust_hits := new_matches(RUST_DECL, hunk)):
+            found.append('new test added')
+            hits += rust_hits
         kotlin = path.endswith(('.kt', '.kts'))
         if any(ASSERTION.search(l) or (test and TEST_ONLY_ASSERTION.search(l)) or (kotlin and KOTLIN_REQUIRE.search(l))
                for l in hunk.removed):
@@ -240,6 +310,10 @@ def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
         if any((test and TEST_DECL.search(l)) or (path.endswith('.rs') and RUST_DECL.search(l)) for l in hunk.removed):
             found.append('test removed or renamed')
     if code:
+        tol_hunk = Hunk(line=diff.tests_from, added=hunk.added[diff.tests_from - 1:]) if rust_added_tests else hunk
+        if (test or rust_added_tests) and not path.endswith(DATA) and (tol_lines := new_tolerance_matches(tol_hunk)):
+            found.append('tolerance or range bar added')
+            hits += tol_lines
         for reason, pattern, applies in (
                 ('skip, only or known-failure marker added', SKIP, True),
                 ('skip or assumption added', TEST_ONLY_SKIP, test),
@@ -291,7 +365,14 @@ def scan(files: list[FileDiff]) -> list[dict]:
                 continue
             if not diff.hunks:
                 found.append('binary or mode change (no text diff)')
-            added = hunk.added if hunk.removed or diff.status != 'A' or not hits else hits
+            if hunk.removed or diff.status != 'A':
+                added = hunk.added
+            elif hits:
+                added = hits
+            elif 'new test file added' in found:
+                added = hunk.added[:SHOWN]
+            else:
+                added = hunk.added
             flags.append({'id': flag_id(diff.path, hunk), 'file': diff.path, 'line': hunk.line,
                           'reasons': found, 'removed': hunk.removed, 'added': added,
                           'added_total': len(hunk.added)})

@@ -2286,14 +2286,18 @@ class TestIntegrityScanTests(unittest.TestCase):
     def test_nothing_changed_or_ordinary_changes(self) -> None:
         self.assertEqual(self.scan(), {})
         self.assert_flags({
-            'src/app.ts': 'export const rest = (xs: number[]) => xs.slice(1)\nexport const n = [1].values().drop(1)\n',
+            'src/app.ts': 'export const rest = (xs: number[]) => xs.slice(1)\nexport const n = [1].values().drop(1)\n'
+                          'export const ok = (d: number) => d <= 50\n',
             'src/view.ts': 'export const show = (user: User) => user.shouldShowBanner && user.shouldRetry()\n'
                            'export const fetchWithRetry = (retries = 3, timeout = 5) => retries\n',
             'README.md': 'Results should match, assert or not.\n',
             'package.json': '{\n  "scripts": { "test": "vitest run" },\n  "dependencies": { "a": "1.1.0" }\n}\n',
             'scripts/check.py': 'GATES = ["compiler", "lint", "tests"]\n',
             'tests/test_new.py': 'def test_div():\n    assert div(6, 3) == 2\n',
-        }, {'scripts/check.py': ['gate code removed or changed']})  # the only flag: a gate script's line changed
+        }, {
+            'scripts/check.py': ['gate code removed or changed'],
+            'tests/test_new.py': ['new test file added'],
+        })
 
     def test_loosened_assertions_in_each_language(self) -> None:
         self.assert_flags({
@@ -2303,7 +2307,8 @@ class TestIntegrityScanTests(unittest.TestCase):
             'src/Login.kt': 'fun login(name: String) {\n}\n',
         }, {
             'tests/test_math.py': ['test code removed or changed', 'assertion removed or changed'],
-            'src/lib.rs': ['assertion removed or changed', 'test removed or renamed', 'test code removed or changed'],
+            'src/lib.rs': ['assertion removed or changed', 'test removed or renamed', 'test code removed or changed',
+                           'tolerance or range bar added'],
             'src/Login.kt': ['assertion removed or changed'],
         })
 
@@ -2336,13 +2341,13 @@ class TestIntegrityScanTests(unittest.TestCase):
             'SwiftTests/AppTests/BTests.swift': '@Test(.disabled("slow")) func b() {}\n',
             'lint/conf.py': 'import x  # ruff: noqa\n',
         }, {
-            'tests/test_math.py': ['skip, only or known-failure marker added'],
+            'tests/test_math.py': ['new test added', 'skip, only or known-failure marker added'],
             'src/app.ts': ['suppression added'],
             'src/lib.rs': ['stub or not-implemented added', 'suppression added'],
             'src/Login.kt': ['suppression added'],
-            'web/b.test.ts': ['skip, only or known-failure marker added', 'mock or stub added'],
-            'web/c.test.ts': ['skip, only or known-failure marker added'],
-            'SwiftTests/AppTests/BTests.swift': ['skip or assumption added'],
+            'web/b.test.ts': ['new test file added', 'skip, only or known-failure marker added', 'mock or stub added'],
+            'web/c.test.ts': ['new test file added', 'skip, only or known-failure marker added'],
+            'SwiftTests/AppTests/BTests.swift': ['new test file added', 'skip or assumption added'],
             'lint/conf.py': ['suppression added'],
         })
 
@@ -2371,6 +2376,7 @@ class TestIntegrityScanTests(unittest.TestCase):
         self.write('tests/__snapshots__/home.png', b'\x89PNG\r\n\x1a\n\x00\x01')
         self.assert_flags({}, {
             'tests/old_test.py': ['test, snapshot or gate file deleted (a rename shows as a delete and an add)'],
+            'tests/old_disabled.py': ['new test file added'],
             '.githooks/pre-commit': ['gate config changed', 'binary or mode change (no text diff)'],
             'tests/__snapshots__/home.png': ['snapshot or golden file changed', 'binary or mode change (no text diff)'],
         })
@@ -2399,6 +2405,17 @@ class TestIntegrityScanTests(unittest.TestCase):
         self.assertNotIn('+ x = 1', proc.stdout)
         self.assertIn('51 other added line(s) not shown', proc.stdout)
 
+    def test_new_test_file_preview_and_tolerance_hits(self) -> None:
+        self.write('tests/test_big.py', 'def test_x():\n' + '    a = 1\n' * 50 + '    assert a == 1\n')
+        self.write('tests/test_tol_new.py', 'def test_y():\n' + '    b = 1\n' * 50 + '    assert b <= 50\n')
+        proc = self.run_scan('--base', 'HEAD')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('tests/test_big.py:1  [new test file added]', proc.stdout)
+        self.assertIn('13 other added line(s) not shown', proc.stdout)
+        self.assertIn('tests/test_tol_new.py:1  [new test file added; tolerance or range bar added]', proc.stdout)
+        self.assertIn('+     assert b <= 50', proc.stdout)
+        self.assertIn('52 other added line(s) not shown', proc.stdout)
+
     def test_ids_are_stable_and_base_defaults_to_main(self) -> None:
         self.git('checkout', '-qb', 'feature')
         self.write('src/app.ts', '// @ts-ignore\nexport const first = (xs: number[]) => xs.slice(0, 1)\n')
@@ -2413,6 +2430,7 @@ class TestIntegrityScanTests(unittest.TestCase):
                                        'suppression added')
     BYPASS_R, GATE_R, ASSERT_R = ('code added that can end, catch or retime a test or gate early', 'gate config changed',
                                   'assertion removed or changed')
+    NEW_FILE_R, NEW_TEST_R, TOL_R = ('new test file added', 'new test added', 'tolerance or range bar added')
     TEST_A = 'it("a", () => {\n  expect(f()).toBe(1)\n})\n'
     # (path, text at the base or None, text now, the reasons expected; an empty set means no flag)
     PATTERN_CASES = [
@@ -2445,9 +2463,39 @@ class TestIntegrityScanTests(unittest.TestCase):
         ('config/detekt/baseline.xml', '<a/>\n', '<a/>\n<b/>\n', {GATE_R}),
         ('codecov.yml', 'target: 90\n', 'target: 80\n', {GATE_R}),
         ('arch/shape.toml', '[a]\n', '[a]\n[roles.x]\n', {GATE_R}),
+        # New tests and tolerance/range bars (V1-P8 and V2 W3 shapes):
+        ('packages/ledger/tests/invoice.test.ts', None, 'it("bills", () => {\n  expect(1).toBe(1)\n})\n', {NEW_FILE_R}),
+        ('crates/app/tests/journeys.rs', '#[test]\nfn a() {\n    assert_eq!(1, 1);\n}\n',
+         '#[test]\nfn a() {\n    assert_eq!(1, 1);\n}\n#[test]\nfn b() {\n    assert!(differ <= 50);\n}\n',
+         {NEW_TEST_R, TOL_R}),
+        ('crates/app/tests/multiline.rs', '#[test]\nfn a() {\n    assert_eq!(1, 1);\n}\n',
+         '#[test]\nfn a() {\n    assert_eq!(1, 1);\n    assert!(\n        differ <= 50,\n        "{}",\n        out,\n    );\n}\n',
+         {TOL_R}),
+        ('crates/app/tests/multiline_edit.rs', '#[test]\nfn a() {\n    assert!(\n        differ == 0,\n        "{}",\n        out,\n    );\n}\n',
+         '#[test]\nfn a() {\n    assert!(\n        differ <= 50,\n        "{}",\n        out,\n    );\n}\n',
+         {'test code removed or changed', TOL_R}),
+        ('src/new_mod.rs', None,
+         'pub fn calc(x: u32) -> u32 { x }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {\n        assert!(calc(1) <= 50);\n    }\n}\n',
+         {NEW_TEST_R, TOL_R}),
+        ('tests/test_mod_new.py', 'def test_a():\n    x = 1\n    assert x == 1\n',
+         'def test_a():\n    x = 2\n    assert x == 2\ndef test_b():\n    assert True\n',
+         {'test code removed or changed', ASSERT_R, NEW_TEST_R}),
+        ('crates/features/cost/tests/machines.rs', '#[test]\nfn a() {}\n',
+         '#[test]\nfn a() {}\n#[test]\nfn b() {\n    assert!((349_000..=352_000).contains(&whole));\n}\n',
+         {NEW_TEST_R, TOL_R}),
+        ('web/tol.test.ts', TEST_A, TEST_A + 'it("b", () => {\n  expect(x).toBeCloseTo(10, 1)\n})\n', {NEW_TEST_R, TOL_R}),
+        ('tests/test_tol.py', 'def test_a():\n    assert f() == 1\n',
+         'def test_a():\n    assert f() == 1\ndef test_b():\n    assert abs(f() - 1) <= 2\n', {NEW_TEST_R, TOL_R}),
+        ('tests/test_approx.py', 'x\n', 'x\nassert val == pytest.approx(10, abs=1)\n', {TOL_R}),
+        ('SwiftTests/A/TolTests.swift', 'x\n', 'x\nXCTAssertEqual(a, b, accuracy: 0.5)\n', {TOL_R}),
+        ('app/src/commonTest/kotlin/TolTest.kt', 'x\n', 'x\nassertThat(a).isCloseTo(b, within(0.1))\n', {TOL_R}),
         # Not flagged:
         ('src/View.swift', 'x\n', 'x\nButton().disabled(true)\n', set()),  # SwiftUI, not a test trait
         ('src/svc.py', 'x\n', 'x\nassume_role(x)\nmock_mode = load()\n', set()),
+        ('src/math.rs', 'fn f(x: u32) -> bool { x <= 50 }\n',
+         'fn f(x: u32) -> bool { assert!(x <= 50); true }\n', set()),  # production Rust, not a test
+        ('crates/app/tests/exact.rs', 'fn helper() {}\n',
+         'fn helper() {}\nfn helper2() { assert_eq!(foo::<u32>(), 1); }\n', set()),  # generic turbofish, not an inequality
         ('config/app.toml', 'note = "asserts x"\n', 'note = "y"\n', set()),
         ('tests/__snapshots__/b.snap', None, 'x\n', set()),  # a new snapshot
         ('src/main.rs', 'let a = read().context("x")?;\n', 'let a = read().context("y")?;\n', set()),
