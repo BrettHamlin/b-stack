@@ -62,6 +62,8 @@ MOCK = re.compile(
 LOOSER_RUN = re.compile(
     r'\bflaky\b|\bretr(?:y|ies)\b|continue-on-error|--passWithNoTests|\|\|\s*(?:true|:)\b|--no-verify|\bset \+e\b|'
     r'--max-warnings|--exit-zero|--no-fail|\bfail_under\b|\bthreshold', re.IGNORECASE)
+TOLERANCE_CMP = re.compile(r'(?<![-=<])(?:<=|>=)|(?<![-<:=])\s[<>]\s|\.\.=?\s*[^\s)]+\)?\.contains\s*\(')
+ASSERT_OPEN = re.compile(r'(?:[A-Za-z_]*assert\w*!?|#expect|#require|\bexpect)\s*\(')
 TOLERANCE_BAR = re.compile(  # in tests: approximate, range, or inequality pass bars that can hide residual error
     r'\.toBeCloseTo\s*\(|\.toBe(?:Less|Greater)Than(?:OrEqual)?\s*\(|\.toBeWithin\s*\(|'
     r'\bpytest\.approx\s*\(|\bassertAlmostEqual\s*\(|\bassert(?:Less|Greater)(?:Equal)?\s*\(|'
@@ -198,7 +200,7 @@ def changed_files(repo: str, base: str) -> list[FileDiff]:
                 lines = handle.read().split('\n')
         except OSError:
             lines = []
-        files.append(FileDiff(path=path, status='A', hunks=[Hunk(line=1, added=lines)]))
+        files.append(with_context(repo, FileDiff(path=path, status='A', hunks=[Hunk(line=1, added=lines)])))
     return files
 
 
@@ -233,10 +235,45 @@ def new_matches(pattern: re.Pattern[str], hunk: Hunk) -> list[str]:
     return lines
 
 
+def multiline_assert_cmps(lines: list[str]) -> list[tuple[str, str]]:
+    """Comparison tokens inside multiline assert/expect(...) calls, as (token, line) pairs."""
+    out: list[tuple[str, str]] = []
+    depth = 0
+    for line in lines:
+        if depth == 0:
+            match = ASSERT_OPEN.search(line)
+            if not match:
+                continue
+            rest = line[match.end():]
+            depth = 1 + rest.count('(') - rest.count(')')
+            if depth < 0:
+                depth = 0
+            continue
+        for cmp_match in TOLERANCE_CMP.finditer(line):
+            out.append((cmp_match.group(0), line))
+        depth = max(0, depth + line.count('(') - line.count(')'))
+    return out
+
+
+def new_tolerance_matches(hunk: Hunk) -> list[str]:
+    """Single-line tolerance bars plus comparisons inside multiline assert/expect calls."""
+    lines = new_matches(TOLERANCE_BAR, hunk)
+    before = [tok for tok, _ in multiline_assert_cmps(hunk.removed)]
+    seen_lines = set(lines)
+    for tok, line in multiline_assert_cmps(hunk.added):
+        if tok in before:
+            before.remove(tok)
+        elif line not in seen_lines:
+            lines.append(line)
+            seen_lines.add(line)
+    return lines
+
+
 def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
     """The reasons a hunk is flagged, and the added lines that matched (for printing pure additions)."""
     path, found, hits = diff.path, [], []
     test = is_test_file(path) or (diff.tests_from > 0 and hunk.line >= diff.tests_from)
+    rust_added_tests = (diff.status == 'A' and path.endswith('.rs') and diff.tests_from > 0 and not test)
     gate = is_gate_file(path) or (path.endswith('package.json') and any(
         PACKAGE_SCRIPT.search(l) for l in hunk.removed + hunk.added))
     code = not path.endswith(PROSE)
@@ -248,6 +285,9 @@ def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
         elif diff.status != 'A' and (
                 (test and new_matches(TEST_DECL, hunk)) or (path.endswith('.rs') and new_matches(RUST_DECL, hunk))):
             found.append('new test added')
+        elif diff.status == 'A' and path.endswith('.rs') and (rust_hits := new_matches(RUST_DECL, hunk)):
+            found.append('new test added')
+            hits += rust_hits
         kotlin = path.endswith(('.kt', '.kts'))
         if any(ASSERTION.search(l) or (test and TEST_ONLY_ASSERTION.search(l)) or (kotlin and KOTLIN_REQUIRE.search(l))
                for l in hunk.removed):
@@ -255,12 +295,15 @@ def reasons(diff: FileDiff, hunk: Hunk) -> tuple[list[str], list[str]]:
         if any((test and TEST_DECL.search(l)) or (path.endswith('.rs') and RUST_DECL.search(l)) for l in hunk.removed):
             found.append('test removed or renamed')
     if code:
+        tol_hunk = Hunk(line=diff.tests_from, added=hunk.added[diff.tests_from - 1:]) if rust_added_tests else hunk
+        if (test or rust_added_tests) and not path.endswith(DATA) and (tol_lines := new_tolerance_matches(tol_hunk)):
+            found.append('tolerance or range bar added')
+            hits += tol_lines
         for reason, pattern, applies in (
                 ('skip, only or known-failure marker added', SKIP, True),
                 ('skip or assumption added', TEST_ONLY_SKIP, test),
                 ('stub or not-implemented added', STUB, True),
                 ('mock or stub added', MOCK, test),
-                ('tolerance or range bar added', TOLERANCE_BAR, test and not path.endswith(DATA)),
                 ('retry, ignored failure or threshold added', LOOSER_RUN, test or gate),
                 ('timeout added or changed', TIMEOUT, gate and not test),
                 ('code added that can end, catch or retime a test or gate early', TEST_BYPASS,
