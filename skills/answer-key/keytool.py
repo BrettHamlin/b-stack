@@ -220,16 +220,28 @@ def _disagreement_id(model_a: str, model_b: str, layer: str, inp_canon: str,
     return 'D-' + _sha256_bytes(_canon(payload).encode())[:10]
 
 
-def _format_disagreements_md(disagreements: list[dict], model_a: str, model_b: str) -> str:
+def _format_disagreements_md(
+    disagreements: list[dict],
+    model_a: str,
+    model_b: str,
+    *,
+    draw_seed: str | None = None,
+    attempt: int | None = None,
+) -> str:
     lines = [
         f'# Answer-Key Disagreements ({len(disagreements)})',
         '',
         f'Two key writers (`{model_a}` and `{model_b}`) agreed on every other overlapping case and disagreed on the rows below.',
         'Resolve each ID with `"A"`, `"B"`, or `{"expected": <value>, "rule": "<optional>"}`.',
+    ]
+    if draw_seed is not None:
+        attempt_part = f' --attempt {attempt}' if attempt is not None else ''
+        lines.append(f'Replay with: `--seed {draw_seed}{attempt_part} --resolutions resolutions.json`')
+    lines.extend([
         '',
         f'| ID | Layer | Input | {model_a} (A) | {model_b} (B) |',
         '|---|---|---|---|---|',
-    ]
+    ])
     for d in disagreements:
         inp = _canon(d['input']).replace('|', '\\|')
         ea = f"{d['rule_a']}: {_canon(d['expected_a'])}".replace('|', '\\|')
@@ -438,11 +450,15 @@ def cmd_grade(args: argparse.Namespace) -> int:
         print(f'keytool: cannot read key {key_path}: {exc}', file=sys.stderr)
         return 2
 
-    canary = key_data.get('canary', '')
-    locked_cases = key_data.get('cases', [])
-    if not isinstance(locked_cases, list) or not locked_cases:
-        print('keytool: key has no cases', file=sys.stderr)
+    key_errs, _ = validate_key_data(key_data)
+    if key_errs:
+        print(f'keytool: invalid key {key_path}: {key_errs[0]}', file=sys.stderr)
         return 2
+    canary = key_data.get('canary', '')
+    if not isinstance(canary, str):
+        print(f'keytool: invalid canary in {key_path}', file=sys.stderr)
+        return 2
+    locked_cases = key_data['cases']
     key_sha = _sha256_file(key_path)
     required_pairs = {(c['layer'], c['rule']) for c in locked_cases}
     cases = locked_cases
@@ -450,11 +466,18 @@ def cmd_grade(args: argparse.Namespace) -> int:
     # Optional redrawn inputs per attempt (must pass schema and cover every (layer, rule) of the locked key)
     redrawn = False
     if args.redraw_cmd:
-        cmd = shlex.split(args.redraw_cmd) + ['--attempt', str(args.attempt)]
+        cmd = shlex.split(args.redraw_cmd)
+        if not cmd:
+            print('keytool: empty --redraw-cmd', file=sys.stderr)
+            return 2
+        cmd = cmd + ['--attempt', str(args.attempt)]
         try:
             rproc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
         except subprocess.TimeoutExpired:
             print('keytool: redraw-cmd timed out', file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f'keytool: redraw-cmd failed to start: {exc}', file=sys.stderr)
             return 2
         if rproc.returncode != 0:
             print(f'keytool: redraw-cmd failed (exit {rproc.returncode})', file=sys.stderr)
@@ -489,6 +512,10 @@ def cmd_grade(args: argparse.Namespace) -> int:
     graded_cases_sha = _cases_digest(cases)
     payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]})
     runner_argv = shlex.split(args.runner)
+    if not runner_argv:
+        print('keytool: empty --runner command', file=sys.stderr)
+        return 2
+    canary_leaked = False
     try:
         proc = subprocess.run(runner_argv, input=payload, capture_output=True, text=True, timeout=args.timeout)
     except subprocess.TimeoutExpired as exc:
@@ -496,6 +523,9 @@ def cmd_grade(args: argparse.Namespace) -> int:
         partial_err = _decode_partial(exc.stderr)
         canary_leaked = bool(canary and (canary in partial_out or canary in partial_err))
         status = 'canary_leak' if canary_leaked else 'timeout'
+        passed = [False] * len(cases)
+    except OSError:
+        status = 'crash'
         passed = [False] * len(cases)
     else:
         canary_leaked = bool(canary and (canary in proc.stdout or canary in proc.stderr))
@@ -953,7 +983,6 @@ PROTOCOL_ENVELOPE_PATTERNS = (
     re.compile(r'json\.dumps\('),
     re.compile(r'JSON\.stringify\('),
     re.compile(r'for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+[A-Za-z_][A-Za-z0-9_]*\[[\'"]cases[\'"]\]'),
-    re.compile(r'\[[\'"]input[\'"]\]'),
 )
 
 
@@ -1006,7 +1035,7 @@ def check_oracle_copy(
     *,
     masks: list[str] | None = None,
     forbidden: list[str] | None = None,
-    exact_limit: int = 16,
+    exact_limit: int = 20,
     norm_limit: int = 28,
 ) -> dict[str, Any]:
     """Compare every candidate file against every oracle file for verbatim or renamed copies."""
@@ -1565,7 +1594,10 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            print(_format_disagreements_md(disagreements, args.model_a, args.model_b))
+            print(_format_disagreements_md(
+                disagreements, args.model_a, args.model_b,
+                draw_seed=draw_seed, attempt=args.attempt,
+            ))
         return 3
 
     if req_rules:
@@ -1739,6 +1771,15 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
         base_cwd: Path | None = explicit_base_cwd
+        if base_cwd is not None and base_sha is not None:
+            # S2: re-verify explicit base checkout immediately before running base-runner
+            try:
+                if be.resolve_commit_sha(base_cwd, 'HEAD') != base_sha or not be.check_clean_tree(base_cwd):
+                    print(f'keytool: --base-cwd changed before base-runner execution: {base_cwd}', file=sys.stderr)
+                    return 2
+            except ValueError as exc:
+                print(f'keytool: cannot verify --base-cwd before base-runner: {exc}', file=sys.stderr)
+                return 2
         if base_cwd is None and base_sha is not None and repo_path is not None:
             tmp_ctx = tempfile.TemporaryDirectory(prefix='keytool-base-')
             base_cwd = Path(tmp_ctx.name)
@@ -1749,6 +1790,18 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
                 return 2
 
         base_out = be.run_json_cmd(args.base_runner, cases, timeout=args.timeout, cwd=base_cwd)
+        if explicit_base_cwd is not None and base_sha is not None:
+            # S2: re-verify explicit base checkout immediately after base-runner completes
+            try:
+                if (
+                    be.resolve_commit_sha(explicit_base_cwd, 'HEAD') != base_sha
+                    or not be.check_clean_tree(explicit_base_cwd, include_untracked=False)
+                ):
+                    print(f'keytool: --base-cwd changed during base-runner execution: {explicit_base_cwd}', file=sys.stderr)
+                    return 2
+            except ValueError as exc:
+                print(f'keytool: cannot verify --base-cwd after base-runner: {exc}', file=sys.stderr)
+                return 2
         base_vals, base_err = _extract_oracle_values('base-runner', base_out)
         if base_vals is None:
             print(f'keytool: {base_err}', file=sys.stderr)
@@ -1871,7 +1924,7 @@ def build_parser() -> argparse.ArgumentParser:
     pog.add_argument('--oracle-files', nargs='*', default=[])
     pog.add_argument('--candidate-files', nargs='*', default=[])
     pog.add_argument('--mask-file', default='')
-    pog.add_argument('--exact-limit', type=int, default=16)
+    pog.add_argument('--exact-limit', type=int, default=20)
     pog.add_argument('--norm-limit', type=int, default=28)
     pog.add_argument('--timeout', type=int, default=60)
     pog.add_argument('--json', action='store_true')
@@ -1905,7 +1958,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcc.add_argument('--oracle', nargs='+', required=True)
     pcc.add_argument('--mask-file', default='')
     pcc.add_argument('--forbidden-names', default='')
-    pcc.add_argument('--exact-limit', type=int, default=16)
+    pcc.add_argument('--exact-limit', type=int, default=20)
     pcc.add_argument('--norm-limit', type=int, default=28)
     pcc.add_argument('--json', action='store_true')
     pcc.set_defaults(func=cmd_copy_check)

@@ -12185,39 +12185,67 @@ class AnswerKeyTests(unittest.TestCase):
                                      '--forbidden-names', 'parse_row').returncode, 1)
 
     def test_oracle_grade_one_input_disagreement_and_family_lock(self) -> None:
-        inputs_file = self.write_json('inputs.json', {'cases': [
-            {'layer': 'logic', 'rule': 'R1', 'label': 'item', 'input': {'x': i}}
-            for i in range(10)
-        ]})
-        oracle_a = self.root / 'oracle_a.py'
-        oracle_a.write_text(textwrap.dedent('''\
-            import json, sys
-            req = json.loads(sys.stdin.read())
-            out = [{'ok': True, 'value': c['input']['x'] * 2} for c in req['cases']]
-            print(json.dumps({'status': 'ok', 'results': out}))
-        '''))
-        oracle_b = self.root / 'oracle_b.py'
-        oracle_b.write_text(textwrap.dedent('''\
-            import json, sys
-            req = json.loads(sys.stdin.read())
-            out = [{'ok': True, 'value': 999 if c['input']['x'] == 7 else c['input']['x'] * 2} for c in req['cases']]
-            print(json.dumps({'status': 'ok', 'results': out}))
-        '''))
-        cand = self.root / 'cand.py'
+        repo = self.root / 'dis_repo'
+        repo.mkdir()
+        vault = self.root / 'dis_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+        def git(*args: str) -> str:
+            p = subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        cand = repo / 'cand.py'
         cand.write_text(textwrap.dedent('''\
             import json, sys
             req = json.loads(sys.stdin.read())
             out = [{'ok': True, 'value': 999 if c['input']['x'] == 7 else c['input']['x'] * 2} for c in req['cases']]
             print(json.dumps({'status': 'ok', 'results': out}))
         '''))
-        sha = '1' * 40
+        git('add', '.gitignore', 'cand.py')
+        git('commit', '-m', 'candidate')
+        sha = git('rev-parse', 'HEAD')
+
+        gen = vault / 'gen.py'
+        gen.write_text(textwrap.dedent('''\
+            import argparse, hashlib, json, random
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', type=int, required=True)
+            a = p.parse_args()
+            rng = random.Random(int(hashlib.sha256(f'{a.seed}:{a.attempt}'.encode()).hexdigest()[:16], 16))
+            offset = rng.randint(10, 50)
+            xs = [7] + [offset + i for i in range(9)]
+            print(json.dumps({'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'item', 'input': {'x': x}} for x in xs
+            ]}))
+        '''))
+        oracle_a = vault / 'oracle_a.py'
+        oracle_a.write_text(textwrap.dedent('''\
+            import json, sys
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': c['input']['x'] * 2} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        oracle_b = vault / 'oracle_b.py'
+        oracle_b.write_text(textwrap.dedent('''\
+            import json, sys
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': 999 if c['input']['x'] == 7 else c['input']['x'] * 2} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
 
         # Missing --repo / --commit-sha refused for candidate grading (exit 2, never accepted with commit_sha: null)
         no_sha = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
+            '--runner', f'{sys.executable} {cand}', '--input-gen', f'{sys.executable} {gen}',
         )
         self.assertEqual(no_sha.returncode, 2)
         self.assertIn('--commit-sha', no_sha.stderr)
@@ -12227,19 +12255,19 @@ class AnswerKeyTests(unittest.TestCase):
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gpt-6.1-sol',
-            '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--commit-sha', sha,
+            '--runner', f'{sys.executable} cand.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo),
         )
         self.assertEqual(same.returncode, 2)
 
-        # Planted 1-of-10 input disagreement -> exit 3 with exact 1 disagreement row
-        dis_out = self.root / 'disagreements.json'
+        # Planted 1-of-10 input disagreement via commit-then-draw -> exit 3; default Markdown includes seed & attempt (S8)
+        dis_out = vault / 'disagreements.json'
         p_dis = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--disagreements-out', str(dis_out), '--json',
+            '--runner', f'{sys.executable} cand.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--attempt', '2', '--disagreements-out', str(dis_out),
         )
         self.assertEqual(p_dis.returncode, 3, p_dis.stderr)
         rep = json.loads(dis_out.read_text())
@@ -12248,6 +12276,9 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(rep['agreed_count'], 9)
         self.assertEqual(rep['total_count'], 10)
         self.assertEqual(len(rep['disagreements']), 1)
+        draw_seed = rep['draw_seed']
+        self.assertEqual(len(draw_seed), 32)
+        self.assertIn(f'--seed {draw_seed} --attempt 2', p_dis.stdout)
         row = rep['disagreements'][0]
         self.assertEqual(row['input'], {'x': 7})
         self.assertEqual(row['expected_a'], 14)
@@ -12255,31 +12286,34 @@ class AnswerKeyTests(unittest.TestCase):
         did = row['id']
         res_file = self.write_json('resolutions.json', {did: 'B'})
 
-        # Mutating oracle B invalidates the prior disagreement ID (still exit 3)
-        oracle_b_mut = self.root / 'oracle_b_mut.py'
+        # Mutating oracle B invalidates the prior disagreement ID (still exit 3 on replay)
+        oracle_b_mut = vault / 'oracle_b_mut.py'
         oracle_b_mut.write_text(oracle_b.read_text().replace('999', '777'))
         p_mut = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b_mut}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--resolutions', str(res_file), '--json',
+            '--runner', f'{sys.executable} cand.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--seed', draw_seed, '--attempt', '2',
+            '--resolutions', str(res_file), '--json',
         )
         self.assertEqual(p_mut.returncode, 3)
 
-        # Resolving the original disagreement proceeds to grade and passes (exit 0)
-        rec = self.root / 'receipt.json'
+        # Replaying with draw_seed + attempt + resolution proceeds to grade and passes (exit 0)
+        rec = vault / 'receipt.json'
         p_ok = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {cand}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--resolutions', str(res_file), '--receipt-out', str(rec), '--json',
+            '--runner', f'{sys.executable} cand.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--seed', draw_seed, '--attempt', '2',
+            '--resolutions', str(res_file), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
         r = json.loads(rec.read_text())
         self.assertEqual(r['mode'], 'two_family_oracle')
         self.assertEqual(r['commit_sha'], sha)
+        self.assertEqual(r['draw_seed'], draw_seed)
         self.assertEqual(r['agreed_count'], 9)
         self.assertEqual(r['resolved_disagreements'], 1)
         self.assertEqual(r['passed_count'], 10)
@@ -12287,12 +12321,35 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertTrue(r['accepted'])
 
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
-        inputs_file = self.write_json('inputs.json', {'cases': [
-            {'layer': 'logic', 'rule': 'R1', 'label': 'low', 'input': {'xs': [1, 2, 3], 'gate': 2}},
-            {'layer': 'logic', 'rule': 'R1', 'label': 'high', 'input': {'xs': [4, 5, 6], 'gate': 4}},
-        ]})
-        sha = '2' * 40
-        oracle_a = self.root / 'oracle_a.py'
+        repo = self.root / 'copy_repo'
+        repo.mkdir()
+        vault = self.root / 'copy_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+        def git(*args: str) -> str:
+            p = subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        gen = vault / 'gen_copy.py'
+        gen.write_text(textwrap.dedent('''\
+            import argparse, hashlib, json, random
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', type=int, required=True)
+            a = p.parse_args()
+            rng = random.Random(int(hashlib.sha256(f'{a.seed}:{a.attempt}'.encode()).hexdigest()[:16], 16))
+            print(json.dumps({'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'low', 'input': {'xs': [rng.randint(1, 3), 2, 3], 'gate': 2}},
+                {'layer': 'logic', 'rule': 'R1', 'label': 'high', 'input': {'xs': [4, rng.randint(5, 8), 6], 'gate': 4}},
+            ]}))
+        '''))
+        oracle_a = vault / 'oracle_a.py'
         oracle_a.write_text(textwrap.dedent('''\
             import json, sys
 
@@ -12312,7 +12369,7 @@ class AnswerKeyTests(unittest.TestCase):
                 out = [{'ok': True, 'value': score_series(c['input']['xs'], c['input']['gate'])} for c in req['cases']]
                 print(json.dumps({'status': 'ok', 'results': out}))
         '''))
-        oracle_b = self.root / 'oracle_b.py'
+        oracle_b = vault / 'oracle_b.py'
         oracle_b.write_text(textwrap.dedent('''\
             import json, sys
 
@@ -12328,10 +12385,10 @@ class AnswerKeyTests(unittest.TestCase):
                     {'ok': True, 'value': compute(row['input']['xs'], row['input']['gate'])} for row in data['cases']
                 ]}))
         '''))
-        harness = self.root / 'run_impl.py'
+        harness = vault / 'run_impl.py'
         harness.write_text(textwrap.dedent('''\
             import importlib.util, json, sys
-            spec = importlib.util.spec_from_file_location('cand_impl', sys.argv[1])
+            spec = importlib.util.spec_from_file_location('cand_impl', 'impl.py')
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             req = json.loads(sys.stdin.read())
@@ -12339,9 +12396,12 @@ class AnswerKeyTests(unittest.TestCase):
             print(json.dumps({'status': 'ok', 'results': out}))
         '''))
 
-        # Planted verbatim pasted oracle logic -> copy-check exit 1 and oracle-grade fails oracle_copy_detected
-        pasted = self.root / 'cand_pasted.py'
-        pasted.write_text(textwrap.dedent('''\
+        impl = repo / 'impl.py'
+        fb = vault / 'FEEDBACK.md'
+        rec = vault / 'rec_copy.json'
+
+        # 1. Planted verbatim pasted oracle logic committed -> copy-check exit 1 and oracle-grade fails oracle_copy_detected
+        impl.write_text(textwrap.dedent('''\
             def solve(items, gate):
                 total = 0
                 for idx, val in enumerate(items):
@@ -12353,28 +12413,29 @@ class AnswerKeyTests(unittest.TestCase):
                         total += val
                 return total
         '''))
-        self.assertEqual(self.run_kt('copy-check', '--candidate', str(pasted), '--oracle', str(oracle_a)).returncode, 1)
-        fb = self.root / 'FEEDBACK.md'
-        rec = self.root / 'rec_pasted.json'
+        git('add', '.gitignore', 'impl.py')
+        git('commit', '-m', 'pasted')
+        pasted_sha = git('rev-parse', 'HEAD')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(impl), '--oracle', str(oracle_a)).returncode, 1)
         p_paste = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {harness} {pasted}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--files', str(pasted), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--runner', f'{sys.executable} {harness}', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'impl.py', '--oracle-files', str(oracle_a), str(oracle_b),
             '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_paste.returncode, 1)
         r_paste = json.loads(rec.read_text())
+        self.assertEqual(r_paste['commit_sha'], pasted_sha)
         self.assertEqual(r_paste['status'], 'oracle_copy_detected')
         self.assertFalse(r_paste['accepted'])
         self.assertTrue(r_paste['copy_check']['flagged'])
         self.assertIn('oracle_copy_detected', fb.read_text())
         self.assertNotIn('score_series', fb.read_text())
 
-        # Identifier-renamed + comment-stuffed copy -> STILL caught by copy-check and oracle-grade
-        renamed = self.root / 'cand_renamed.py'
-        renamed.write_text(textwrap.dedent('''\
+        # 2. Identifier-renamed + comment-stuffed copy committed -> STILL caught by copy-check and oracle-grade
+        impl.write_text(textwrap.dedent('''\
             def solve(nums, threshold):
                 # independent-looking comment
                 acc = 0  # accumulator
@@ -12388,20 +12449,22 @@ class AnswerKeyTests(unittest.TestCase):
                         acc += elem
                 return acc
         '''))
-        self.assertEqual(self.run_kt('copy-check', '--candidate', str(renamed), '--oracle', str(oracle_a)).returncode, 1)
+        git('add', 'impl.py')
+        git('commit', '-m', 'renamed')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(impl), '--oracle', str(oracle_a)).returncode, 1)
         p_ren = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {harness} {renamed}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--files', str(renamed), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--runner', f'{sys.executable} {harness}', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'impl.py', '--oracle-files', str(oracle_a), str(oracle_b),
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_ren.returncode, 1)
         self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
 
-        # TypeScript // and /* */ comment stuffing around a renamed oracle copy is also caught
-        ts_oracle = self.root / 'oracle.ts'
+        # 3. TypeScript // and /* */ comment stuffing around a renamed oracle copy is also caught
+        ts_oracle = vault / 'oracle.ts'
         ts_oracle.write_text(textwrap.dedent('''\
             export function score(items: number[], gate: number): number {
               let total = 0;
@@ -12412,7 +12475,7 @@ class AnswerKeyTests(unittest.TestCase):
               return total;
             }
         '''))
-        ts_copied = self.root / 'cand.ts'
+        ts_copied = vault / 'cand.ts'
         ts_copied.write_text(textwrap.dedent('''\
             export function calc(xs: number[], lim: number): number {
               /* comment */ let acc = 0; // line comment
@@ -12425,35 +12488,82 @@ class AnswerKeyTests(unittest.TestCase):
         '''))
         self.assertEqual(self.run_kt('copy-check', '--candidate', str(ts_copied), '--oracle', str(ts_oracle)).returncode, 1)
 
-        # Clean distinct implementation file passes copy-check and oracle-grade
-        clean = self.root / 'cand_clean.py'
-        clean.write_text(textwrap.dedent('''\
+        # 4. Clean distinct implementation file committed -> passes copy-check and oracle-grade
+        impl.write_text(textwrap.dedent('''\
             def solve(seq, lim):
                 above = [(n * 3) // 2 + k for k, n in enumerate(seq) if n > lim]
                 equal = [n + 1 for n in seq if n == lim]
                 below = [n for n in seq if n < lim]
                 return sum(above) + sum(equal) + sum(below)
         '''))
+        git('add', 'impl.py')
+        git('commit', '-m', 'clean')
+        clean_sha = git('rev-parse', 'HEAD')
         self.assertEqual(
-            self.run_kt('copy-check', '--candidate', str(clean), '--oracle', str(oracle_a), str(oracle_b)).returncode,
+            self.run_kt('copy-check', '--candidate', str(impl), '--oracle', str(oracle_a), str(oracle_b)).returncode,
             0,
         )
         p_clean = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {harness} {clean}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--files', str(clean), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--runner', f'{sys.executable} {harness}', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'impl.py', '--oracle-files', str(oracle_a), str(oracle_b),
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_clean.returncode, 0, p_clean.stderr)
         r_clean = json.loads(rec.read_text())
         self.assertTrue(r_clean['accepted'])
+        self.assertEqual(r_clean['commit_sha'], clean_sha)
         self.assertFalse(r_clean['copy_check']['flagged'])
 
+        # 5. S5: Verbatim standalone 3-input-field oracle copy MUST be caught, while independent standalone runner passes
+        gen_3f = vault / 'gen_3f.py'
+        gen_3f.write_text(textwrap.dedent('''\
+            import argparse, json
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', type=int, required=True)
+            p.parse_args()
+            print(json.dumps({'cases': [
+                {'layer': 'logic', 'rule': 'R1', 'label': 'tri', 'input': {'a': 2, 'b': 3, 'c': 4}},
+            ]}))
+        '''))
+        oa_3f = vault / 'oa_3f.py'
+        oa_3f.write_text(textwrap.dedent('''\
+            import json, sys
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': c['input']['a'] * 3 + c['input']['b'] * 2 + c['input']['c']} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        ob_3f = vault / 'ob_3f.py'
+        ob_3f.write_text(textwrap.dedent('''\
+            import json, sys
+            def combine(d):
+                return sum([d['a'], d['a'], d['a'], d['b'], d['b'], d['c']])
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': combine(c['input'])} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        std_file = repo / 'standalone.py'
+        # Byte-for-byte copy of oa_3f committed -> FLAGGED (oracle_copy_detected)
+        std_file.write_text(oa_3f.read_text())
+        git('add', 'standalone.py')
+        git('commit', '-m', 'verbatim 3-field copy')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_3f)).returncode, 1)
+        p_3f_copy = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa_3f}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob_3f}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen_3f}',
+            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_3f), str(ob_3f),
+            '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_3f_copy.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
+
         # Passing control: independent standalone runner sharing only JSON protocol boilerplate passes copy-check
-        standalone_clean = self.root / 'cand_standalone_clean.py'
-        standalone_clean.write_text(textwrap.dedent('''\
+        std_file.write_text(textwrap.dedent('''\
             import json, sys
 
             def eval_independent(seq, lim):
@@ -12467,16 +12577,18 @@ class AnswerKeyTests(unittest.TestCase):
                 out = [{'ok': True, 'value': eval_independent(c['input']['xs'], c['input']['gate'])} for c in req['cases']]
                 print(json.dumps({'status': 'ok', 'results': out}))
         '''))
+        git('add', 'standalone.py')
+        git('commit', '-m', 'independent standalone')
         self.assertEqual(
-            self.run_kt('copy-check', '--candidate', str(standalone_clean), '--oracle', str(oracle_a), str(oracle_b)).returncode,
+            self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oracle_a), str(oracle_b)).returncode,
             0,
         )
         p_std = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} {standalone_clean}', '--inputs', str(inputs_file),
-            '--commit-sha', sha, '--files', str(standalone_clean), '--oracle-files', str(oracle_a), str(oracle_b),
+            '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oracle_a), str(oracle_b),
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_std.returncode, 0, p_std.stderr)
@@ -12812,6 +12924,33 @@ class AnswerKeyTests(unittest.TestCase):
         )
         self.assertEqual(p_wrong_base.returncode, 2)
         self.assertIn('does not match --base-ref', p_wrong_base.stderr)
+
+        # S2: switching a clean --base-cwd to the candidate commit during --input-gen must be refused (exit 2)
+        base_clone = self.root / 'base_clone'
+        subprocess.run(['git', 'clone', '--quiet', str(repo), str(base_clone)], check=True)
+        subprocess.run(['git', 'checkout', '--quiet', 'main'], cwd=base_clone, check=True)
+        gen_switch = vault / 'gen_switch_base.py'
+        gen_switch.write_text(textwrap.dedent(f'''\
+            import argparse, json, subprocess
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', type=int, required=True)
+            p.parse_args()
+            subprocess.run(['git', 'checkout', '--quiet', {reg_sha!r}], cwd={str(base_clone)!r}, check=True)
+            print(json.dumps({{'cases': [
+                {{'layer': 'core', 'rule': 'R1', 'label': 'small', 'input': {{'x': 5}}}},
+                {{'layer': 'core', 'rule': 'R2', 'label': 'large', 'input': {{'x': 25}}}},
+            ]}}))
+        '''))
+        p_switch_base = self.run_kt(
+            'old-code-grade',
+            '--base-runner', f'{sys.executable} app.py',
+            '--runner', f'{sys.executable} app.py',
+            '--repo', str(repo), '--base-ref', 'main', '--base-cwd', str(base_clone),
+            '--input-gen', f'{sys.executable} {gen_switch}',
+        )
+        self.assertEqual(p_switch_base.returncode, 2)
+        self.assertIn('changed before base-runner', p_switch_base.stderr)
 
         fb = vault / 'OLD_FB.md'
         rec = vault / 'old_rec.json'
