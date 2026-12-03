@@ -12676,9 +12676,42 @@ class AnswerKeyTests(unittest.TestCase):
             '--exact-limit', '20', '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_18_20.returncode, 0, p_18_20.stderr)
-        self.assertTrue(json.loads(rec.read_text())['accepted'])
+        self.assertIs(json.loads(rec.read_text())['accepted'], True)
 
-        # 8. Passing control: independent single-arg standalone runner sharing only fixed JSON envelope passes copy-check
+        # 8. S5: verbatim json.dumps(...) standalone copy MUST be caught (no automatic masking)
+        oa_jd = vault / 'oa_json_dumps.py'
+        oa_jd.write_text(textwrap.dedent('''\
+            import json, sys
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': json.dumps(c['input']['a'] // 2 + 3)} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        ob_jd = vault / 'ob_json_dumps.py'
+        ob_jd.write_text(textwrap.dedent('''\
+            import json, sys
+            def fmt(row):
+                half = (row['a'] - (row['a'] % 2)) // 2
+                return str(half + 3)
+            data = json.loads(sys.stdin.read())
+            res = [{'ok': True, 'value': fmt(item['input'])} for item in data['cases']]
+            print(json.dumps({'status': 'ok', 'results': res}))
+        '''))
+        std_file.write_text(oa_jd.read_text())
+        git('add', 'standalone.py')
+        git('commit', '-m', 'verbatim json.dumps copy')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_jd)).returncode, 1)
+        p_jd_copy = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa_jd}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob_jd}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen_3f}',
+            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_jd), str(ob_jd),
+            '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_jd_copy.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
+
+        # 9. Passing control: independent standalone runner sharing JSON adapter boilerplate passes with explicit --mask-file
         oa_sa = vault / 'oa_single_arg.py'
         oa_sa.write_text(textwrap.dedent('''\
             import json, sys
@@ -12732,8 +12765,21 @@ class AnswerKeyTests(unittest.TestCase):
         '''))
         git('add', 'standalone.py')
         git('commit', '-m', 'independent single-arg standalone')
+        runner_masks = vault / 'runner_masks.txt'
+        runner_masks.write_text(textwrap.dedent('''\
+            req = json.loads(sys.stdin.read())
+            print(json.dumps({'status': 'ok', 'results': out}))
+            'ok': True, 'value':
+        '''))
         self.assertEqual(
             self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_sa), str(ob_sa)).returncode,
+            1,
+        )
+        self.assertEqual(
+            self.run_kt(
+                'copy-check', '--candidate', str(std_file), '--oracle', str(oa_sa), str(ob_sa),
+                '--mask-file', str(runner_masks),
+            ).returncode,
             0,
         )
         p_std = self.run_kt(
@@ -12742,10 +12788,10 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-b', f'{sys.executable} {ob_sa}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen}',
             '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_sa), str(ob_sa),
-            '--receipt-out', str(rec), '--json',
+            '--mask-file', str(runner_masks), '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_std.returncode, 0, p_std.stderr)
-        self.assertTrue(json.loads(rec.read_text())['accepted'])
+        self.assertIs(json.loads(rec.read_text())['accepted'], True)
 
     def test_oracle_grade_v6_ts2_is_dirty_fail_before_pass_after(self) -> None:
         """Fail-before, pass-after on V6 ts2 (unregister then re-register field restores value but leaves isDirty true)."""

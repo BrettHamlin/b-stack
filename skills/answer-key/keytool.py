@@ -974,18 +974,6 @@ def _keywords_for_suffix(suffix: str) -> frozenset[str]:
     return GENERIC_KEYWORDS
 
 
-PROTOCOL_ENVELOPE_PATTERNS = (
-    re.compile(r'json\.loads\(\s*sys\.stdin\.read\(\)\s*\)'),
-    re.compile(r'json\.load\(\s*sys\.stdin\s*\)'),
-    re.compile(r'JSON\.parse\(\s*fs\.readFileSync\(\s*0\s*,\s*[\'"`]utf-?8[\'"`]\s*\)\s*\)'),
-    re.compile(r'[\'"]status[\'"]\s*:\s*[\'"]ok[\'"]\s*,\s*[\'"]results[\'"]\s*:'),
-    re.compile(r'[\'"]ok[\'"]\s*:\s*(?:True|true)\s*,\s*[\'"]value[\'"]\s*:'),
-    re.compile(r'json\.dumps\('),
-    re.compile(r'JSON\.stringify\('),
-    re.compile(r'for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+[A-Za-z_][A-Za-z0-9_]*\[[\'"]cases[\'"]\]'),
-)
-
-
 def _strip_comments(text: str, suffix: str = '') -> str:
     ext = suffix.lower()
     if ext in HASH_COMMENT_EXTS:
@@ -1002,8 +990,6 @@ def _tokenize_code(
 ) -> tuple[list[str], list[tuple[str, bool]]]:
     cleaned = _strip_comments(text, suffix)
     break_sentinel = f'__KEYTOOL_BREAK_{break_tag}__' if break_tag else ''
-    for pat in PROTOCOL_ENVELOPE_PATTERNS:
-        cleaned = pat.sub(f' {break_sentinel} ' if break_sentinel else ' ', cleaned)
     keywords = _keywords_for_suffix(suffix)
     for m in masks:
         cleaned = cleaned.replace(m, f' {break_sentinel} ' if break_sentinel else ' ')
