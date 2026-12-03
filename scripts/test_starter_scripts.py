@@ -12578,12 +12578,45 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_3f_copy.returncode, 1)
         self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
 
-        # 6. S5: compact 18-token verbatim oracle implementation copy MUST be caught at default --exact-limit 16
+        # 6. S5: verbatim max(...) - ... standalone copy MUST be caught (never masks value expressions)
+        oa_max = vault / 'oa_max.py'
+        oa_max.write_text(textwrap.dedent('''\
+            import json, sys
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': max(c['input']['a'], c['input']['b']) - c['input']['c']} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        ob_max = vault / 'ob_max.py'
+        ob_max.write_text(textwrap.dedent('''\
+            import json, sys
+            def diff_peak(d):
+                top = d['a'] if d['a'] >= d['b'] else d['b']
+                return top - d['c']
+            req = json.loads(sys.stdin.read())
+            out = [{'ok': True, 'value': diff_peak(c['input'])} for c in req['cases']]
+            print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        std_file.write_text(oa_max.read_text())
+        git('add', 'standalone.py')
+        git('commit', '-m', 'verbatim max-minus copy')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_max)).returncode, 1)
+        p_max_copy = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa_max}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob_max}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen_3f}',
+            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_max), str(ob_max),
+            '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_max_copy.returncode, 1)
+        self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
+
+        # 7. S5: isolated 18-token verbatim copy (norm_run < 28) is flagged at default limit 16 and passes at limit 20
         oa_18 = vault / 'oa_18.py'
         oa_18.write_text(textwrap.dedent('''\
             import json, sys
             def score(x, y):
-                return (x * 3 + y * 2) // 2 + 1
+                return (x * 3 + y * 2) // 2
             req = json.loads(sys.stdin.read())
             out = [{'ok': True, 'value': score(c['input']['a'], c['input']['b'])} for c in req['cases']]
             print(json.dumps({'status': 'ok', 'results': out}))
@@ -12592,38 +12625,101 @@ class AnswerKeyTests(unittest.TestCase):
         ob_18.write_text(textwrap.dedent('''\
             import json, sys
             def calc(p):
-                return sum([p['a'], p['a'], p['a'], p['b'], p['b']]) // 2 + 1
+                return sum([p['a'], p['a'], p['a'], p['b'], p['b']]) // 2
             req = json.loads(sys.stdin.read())
             out = [{'ok': True, 'value': calc(c['input'])} for c in req['cases']]
             print(json.dumps({'status': 'ok', 'results': out}))
         '''))
-        std_file.write_text(textwrap.dedent('''\
-            import json, sys
-            def score(x, y):
-                return (x * 3 + y * 2) // 2 + 1
+        harness_18 = vault / 'harness_18.py'
+        harness_18.write_text(textwrap.dedent('''\
+            import importlib.util, json, sys
+            spec = importlib.util.spec_from_file_location('impl_18', 'impl_18.py')
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
             req = json.loads(sys.stdin.read())
-            out = [{'ok': True, 'value': score(c['input']['a'], c['input']['b'])} for c in req['cases']]
+            out = [{'ok': True, 'value': mod.solve(c['input']['a'], c['input']['b'])} for c in req['cases']]
             print(json.dumps({'status': 'ok', 'results': out}))
         '''))
-        git('add', 'standalone.py')
-        git('commit', '-m', 'verbatim 18-token copy')
-        self.assertEqual(self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_18)).returncode, 1)
-        p_18_copy = self.run_kt(
+        impl_18 = repo / 'impl_18.py'
+        impl_18.write_text(textwrap.dedent('''\
+            def solve(x, y):
+                return (x * 3 + y * 2) // 2
+        '''))
+        git('add', 'impl_18.py')
+        git('commit', '-m', 'isolated 18-token copy')
+        cc_18_def = self.run_kt('copy-check', '--candidate', str(impl_18), '--oracle', str(oa_18), '--json')
+        self.assertEqual(cc_18_def.returncode, 1)
+        cc_18_data = json.loads(cc_18_def.stdout)
+        self.assertEqual(cc_18_data['exact_limit'], 16)
+        self.assertEqual(cc_18_data['matches'][0]['exact_run'], 18)
+        self.assertLess(cc_18_data['matches'][0]['norm_run'], 28)
+        cc_18_20 = self.run_kt('copy-check', '--candidate', str(impl_18), '--oracle', str(oa_18), '--exact-limit', '20', '--json')
+        self.assertEqual(cc_18_20.returncode, 0)
+        p_18_def = self.run_kt(
             'oracle-grade',
             '--oracle-a', f'{sys.executable} {oa_18}', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', f'{sys.executable} {ob_18}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen_3f}',
-            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_18), str(ob_18),
+            '--runner', f'{sys.executable} {harness_18}', '--input-gen', f'{sys.executable} {gen_3f}',
+            '--repo', str(repo), '--files', 'impl_18.py', '--oracle-files', str(oa_18), str(ob_18),
             '--receipt-out', str(rec), '--json',
         )
-        self.assertEqual(p_18_copy.returncode, 1)
-        self.assertEqual(json.loads(rec.read_text())['status'], 'oracle_copy_detected')
+        self.assertEqual(p_18_def.returncode, 1)
+        r_18_def = json.loads(rec.read_text())
+        self.assertEqual(r_18_def['status'], 'oracle_copy_detected')
+        self.assertEqual(r_18_def['copy_check']['exact_limit'], 16)
+        p_18_20 = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa_18}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob_18}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} {harness_18}', '--input-gen', f'{sys.executable} {gen_3f}',
+            '--repo', str(repo), '--files', 'impl_18.py', '--oracle-files', str(oa_18), str(ob_18),
+            '--exact-limit', '20', '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_18_20.returncode, 0, p_18_20.stderr)
+        self.assertTrue(json.loads(rec.read_text())['accepted'])
 
-        # Passing control: independent standalone runner sharing only JSON protocol boilerplate passes copy-check
+        # 8. Passing control: independent single-arg standalone runner sharing only fixed JSON envelope passes copy-check
+        oa_sa = vault / 'oa_single_arg.py'
+        oa_sa.write_text(textwrap.dedent('''\
+            import json, sys
+
+            def score_series(inp):
+                items = inp['xs']
+                gate = inp['gate']
+                total = 0
+                for idx, val in enumerate(items):
+                    if val > gate:
+                        total += (val * 3) // 2 + idx
+                    elif val == gate:
+                        total += val + 1
+                    else:
+                        total += val
+                return total
+
+            if __name__ == '__main__':
+                req = json.loads(sys.stdin.read())
+                out = [{'ok': True, 'value': score_series(c['input'])} for c in req['cases']]
+                print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
+        ob_sa = vault / 'ob_single_arg.py'
+        ob_sa.write_text(textwrap.dedent('''\
+            import json, sys
+
+            def compute(cfg):
+                xs, g = cfg['xs'], cfg['gate']
+                return sum((v * 3) // 2 + i if v > g else (v + 1 if v == g else v) for i, v in enumerate(xs))
+
+            if __name__ == '__main__':
+                data = json.loads(sys.stdin.read())
+                out = [{'ok': True, 'value': compute(row['input'])} for row in data['cases']]
+                print(json.dumps({'status': 'ok', 'results': out}))
+        '''))
         std_file.write_text(textwrap.dedent('''\
             import json, sys
 
-            def eval_independent(seq, lim):
+            def eval_independent(payload):
+                seq = payload['xs']
+                lim = payload['gate']
                 hi = [(n * 3) // 2 + k for k, n in enumerate(seq) if n > lim]
                 eq = [n + 1 for n in seq if n == lim]
                 lo = [n for n in seq if n < lim]
@@ -12631,21 +12727,21 @@ class AnswerKeyTests(unittest.TestCase):
 
             if __name__ == '__main__':
                 req = json.loads(sys.stdin.read())
-                out = [{'ok': True, 'value': eval_independent(c['input']['xs'], c['input']['gate'])} for c in req['cases']]
+                out = [{'ok': True, 'value': eval_independent(c['input'])} for c in req['cases']]
                 print(json.dumps({'status': 'ok', 'results': out}))
         '''))
         git('add', 'standalone.py')
-        git('commit', '-m', 'independent standalone')
+        git('commit', '-m', 'independent single-arg standalone')
         self.assertEqual(
-            self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oracle_a), str(oracle_b)).returncode,
+            self.run_kt('copy-check', '--candidate', str(std_file), '--oracle', str(oa_sa), str(ob_sa)).returncode,
             0,
         )
         p_std = self.run_kt(
             'oracle-grade',
-            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
-            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--oracle-a', f'{sys.executable} {oa_sa}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob_sa}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} standalone.py', '--input-gen', f'{sys.executable} {gen}',
-            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oracle_a), str(oracle_b),
+            '--repo', str(repo), '--files', 'standalone.py', '--oracle-files', str(oa_sa), str(ob_sa),
             '--receipt-out', str(rec), '--json',
         )
         self.assertEqual(p_std.returncode, 0, p_std.stderr)

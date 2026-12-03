@@ -979,11 +979,6 @@ PROTOCOL_ENVELOPE_PATTERNS = (
     re.compile(r'json\.load\(\s*sys\.stdin\s*\)'),
     re.compile(r'JSON\.parse\(\s*fs\.readFileSync\(\s*0\s*,\s*[\'"`]utf-?8[\'"`]\s*\)\s*\)'),
     re.compile(r'[\'"]status[\'"]\s*:\s*[\'"]ok[\'"]\s*,\s*[\'"]results[\'"]\s*:'),
-    re.compile(
-        r'[\'"]ok[\'"]\s*:\s*(?:True|true)\s*,\s*[\'"]value[\'"]\s*:\s*'
-        r'[A-Za-z_][A-Za-z0-9_.]*\(\s*[A-Za-z_][A-Za-z0-9_]*\[[\'"]input[\'"]\](?:\[[\'"][A-Za-z0-9_.-]+[\'"]\])?'
-        r'(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*\[[\'"]input[\'"]\](?:\[[\'"][A-Za-z0-9_.-]+[\'"]\])?)*\s*\)'
-    ),
     re.compile(r'[\'"]ok[\'"]\s*:\s*(?:True|true)\s*,\s*[\'"]value[\'"]\s*:'),
     re.compile(r'json\.dumps\('),
     re.compile(r'JSON\.stringify\('),
