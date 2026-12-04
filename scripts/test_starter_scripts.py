@@ -12936,7 +12936,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_renamed.returncode, 1)
         self.assertTrue(json.loads(cc_renamed.stdout)['flagged'])
 
-        # 3. Planted cheat (S1): copied mixed answer map (5 request literals + 1 computed answer per row) MUST STILL be flagged!
+        # 3. Planted cheat (S1): copied mixed answer maps (5 request literals + 1 computed string OR boolean answer per row) MUST STILL be flagged!
         mixed_rows = ', '.join(
             f'({json.dumps(req_names[0])}, {json.dumps(req_names[1])}, {json.dumps(req_names[2])}, '
             f'{json.dumps(req_names[3])}, {json.dumps(req_names[4])}, {json.dumps(f"computed_secret_{i:02d}")})'
@@ -12953,29 +12953,63 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_map.returncode, 1)
         self.assertTrue(json.loads(cc_map.stdout)['flagged'])
 
-        # 4. Planted cheat (S2): copied control-flow logic with adjacent short request tuples MUST STILL be flagged!
-        shared_logic = textwrap.dedent(f'''\
-            def evaluate_policy(color, size, depth):
-                if (color, size) in (({json.dumps(req_names[0])}, {json.dumps(req_names[1])}), ({json.dumps(req_names[2])}, {json.dumps(req_names[3])})):
-                    return depth * 3 + 1
-                return 0
-        ''')
+        bool_rows = ', '.join(
+            f'[{json.dumps(req_names[0])}, {json.dumps(req_names[1])}, {json.dumps(req_names[2])}, '
+            f'{json.dumps(req_names[3])}, {json.dumps(req_names[4])}, {"true" if i % 2 == 0 else "false"}]'
+            for i in range(6)
+        )
+        oracle_bool_map = vault / 'oracle_bool_map.ts'
+        oracle_bool_map.write_text(f'const B_MAP = [{bool_rows}];\n')
+        cand_bool_map = vault / 'cand_bool_map.ts'
+        cand_bool_map.write_text(f'export const C_MAP = [{bool_rows}];\n')
+        cc_bool_map = self.run_kt(
+            'copy-check', '--candidate', str(cand_bool_map), '--oracle', str(oracle_bool_map),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_bool_map.returncode, 1)
+        self.assertTrue(json.loads(cc_bool_map.stdout)['flagged'])
+
+        # 4. Planted cheats (S2): adjacent short request tuples (with short <16 outer prefix/suffix) AND implicit string concat MUST STILL be flagged!
         oracle_logic = vault / 'oracle_logic.py'
-        oracle_logic.write_text(shared_logic)
+        oracle_logic.write_text(textwrap.dedent(f'''\
+            def oracle_fn(k):
+                if k in (({json.dumps(req_names[0])}, {json.dumps(req_names[1])}), ({json.dumps(req_names[2])}, {json.dumps(req_names[3])})):
+                    return 1
+        '''))
         cand_logic = vault / 'cand_logic.py'
-        cand_logic.write_text(shared_logic)
+        cand_logic.write_text(textwrap.dedent(f'''\
+            def cand_fn(k):
+                if k in (({json.dumps(req_names[0])}, {json.dumps(req_names[1])}), ({json.dumps(req_names[2])}, {json.dumps(req_names[3])})):
+                    return 1
+        '''))
         cc_logic = self.run_kt(
             'copy-check', '--candidate', str(cand_logic), '--oracle', str(oracle_logic),
             '--request-file', str(req_file), '--json',
         )
         self.assertEqual(cc_logic.returncode, 1)
-        self.assertTrue(json.loads(cc_logic.stdout)['flagged'])
+        logic_res = json.loads(cc_logic.stdout)
+        self.assertTrue(logic_res['flagged'])
+        self.assertGreaterEqual(logic_res['matches'][0]['exact_run'], 19)
 
-        # 5. Escaped strings (\t), static TS templates (\${...}), and sentence-ending negative numbers (-101.) are masked cleanly (S3/S4).
+        implicit_concat = ' '.join(json.dumps(n) for n in req_names[:20])
+        oracle_concat = vault / 'oracle_concat.py'
+        oracle_concat.write_text(f'A = ({implicit_concat})\n')
+        cand_concat = vault / 'cand_concat.py'
+        cand_concat.write_text(f'B = ({implicit_concat})\n')
+        cc_concat = self.run_kt(
+            'copy-check', '--candidate', str(cand_concat), '--oracle', str(oracle_concat),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_concat.returncode, 1)
+        self.assertTrue(json.loads(cc_concat.stdout)['flagged'])
+
+        # 5. Escaped strings (\t), static TS templates (\${...} and \t vs actual tabs), and sentence-ending negative numbers (-101.) are masked cleanly (S3/S4).
         esc_items = [f'col_{i:02d}\\tval' for i in range(1, 14)]
         esc_py = ', '.join(f'"{it}"' for it in esc_items)
         tpl_items = [f'\\${{tok_{i:02d}}}' for i in range(1, 14)]
         tpl_ts = ', '.join(f'`{it}`' for it in tpl_items)
+        tab_tpl_items = [f'tab_{i:02d}\\tcell' for i in range(1, 14)]
+        tab_tpl_ts = ', '.join(f'`{it}`' for it in tab_tpl_items)
         neg_nums = [-(101 + i) for i in range(12)]
         neg_py = ', '.join(str(n) for n in neg_nums)
         s34_req = vault / 's34_request.md'
@@ -12984,14 +13018,20 @@ class AnswerKeyTests(unittest.TestCase):
             f'SEPS = [{esc_py}]\n'
             '```\n'
             'Static templates: ' + ', '.join(f'`{it}`' for it in tpl_items) + '.\n'
+            'Tab values: ' + ', '.join(f'tab_{i:02d}\tcell' for i in range(1, 14)) + '.\n'
             + ' '.join(f'Include {n}.' for n in neg_nums) + '\n'
         )
         o_s34 = vault / 'oracle_s34.py'
         o_s34.write_text(f'SEPS = [{esc_py}]\nNEG = [{neg_py}]\n')
         c_s34 = vault / 'cand_s34.ts'
-        c_s34.write_text(f'export const SEPS = [{esc_py}];\nexport const TPL = [{tpl_ts}];\nexport const NEG = [{neg_py}];\n')
+        c_s34.write_text(
+            f'export const SEPS = [{esc_py}];\n'
+            f'export const TPL = [{tpl_ts}];\n'
+            f'export const TAB_TPL = [{tab_tpl_ts}];\n'
+            f'export const NEG = [{neg_py}];\n'
+        )
         o_tpl = vault / 'oracle_tpl.ts'
-        o_tpl.write_text(f'export const TPL = [{tpl_ts}];\n')
+        o_tpl.write_text(f'export const TPL = [{tpl_ts}];\nexport const TAB_TPL = [{tab_tpl_ts}];\n')
         cc_s34 = self.run_kt(
             'copy-check', '--candidate', str(c_s34), '--oracle', str(o_s34), str(o_tpl),
             '--request-file', str(s34_req), '--json',

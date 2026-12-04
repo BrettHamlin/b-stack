@@ -988,7 +988,29 @@ def _strip_comments(text: str, suffix: str = '') -> str:
 
 LITERAL_FLAT_SEP_OPS = frozenset({',', '|'})
 LITERAL_CONTAINER_SEP_OPS = frozenset({',', ':', '|', '(', ')', '[', ']', '{', '}'})
+BOOL_NULL_LITERALS = frozenset({'true', 'false', 'True', 'False', 'null', 'None', 'nil'})
 UNESCAPED_TEMPLATE_INTERP_RE = re.compile(r'(?<!\\)(?:\\\\)*\$\{')
+JS_TEMPLATE_ESC_RE = re.compile(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|.)')
+JS_SIMPLE_ESCAPES = {
+    'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', 'v': '\v',
+    '0': '\0', '\\': '\\', '`': '`', "'": "'", '"': '"', '$': '$',
+}
+
+
+def _decode_js_template_escapes(raw_inner: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        seq = m.group(1)
+        if seq in JS_SIMPLE_ESCAPES:
+            return JS_SIMPLE_ESCAPES[seq]
+        if seq.startswith('x') and len(seq) == 3:
+            return chr(int(seq[1:], 16))
+        if seq.startswith('u{') and seq.endswith('}'):
+            cp = int(seq[2:-1], 16)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else m.group(0)
+        if seq.startswith('u') and len(seq) == 5:
+            return chr(int(seq[1:], 16))
+        return seq
+    return JS_TEMPLATE_ESC_RE.sub(_repl, raw_inner)
 
 
 def _str_candidate_in_request(candidate: str, request_text: str) -> bool:
@@ -1005,12 +1027,14 @@ def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
     """Return True iff the literal token's value (or escaped source spelling) appears in the request text."""
     if not request_text:
         return False
+    if kind == 'BOOL_NULL':
+        return False
     if kind == 'STR':
         raw_inner = val[1:-1] if len(val) >= 2 else ''
         if val.startswith('`') and val.endswith('`') and len(val) >= 2:
             if UNESCAPED_TEMPLATE_INTERP_RE.search(raw_inner):
                 return False
-            inner = raw_inner.replace(r'\${', '${').replace(r'\`', '`').replace(r'\\', '\\')
+            inner = _decode_js_template_escapes(raw_inner)
         else:
             try:
                 parsed = ast.literal_eval(val)
@@ -1078,10 +1102,12 @@ def _tokenize_code(
     n = len(toks)
 
     def _lit_at(pos: int) -> tuple[str, str, int] | None:
-        """If toks[pos] starts a literal (STR, NUM, or unary -NUM), return (kind, val, next_pos)."""
+        """If toks[pos] starts a literal (STR, NUM, unary -NUM, or bool/null literal), return (kind, val, next_pos)."""
         k0, v0, _ = toks[pos]
         if k0 in ('STR', 'NUM'):
             return (k0, v0, pos + 1)
+        if k0 == 'ID' and v0 in BOOL_NULL_LITERALS:
+            return ('BOOL_NULL', v0, pos + 1)
         if k0 == 'OP' and v0 == '-' and pos + 1 < n and toks[pos + 1][0] == 'NUM':
             return ('NUM', '-' + toks[pos + 1][1], pos + 2)
         return None
@@ -1122,7 +1148,8 @@ def _tokenize_code(
             continue
 
         # Every literal in [i, last_lit_end) appears in request_text.
-        # Mask only flat `,`/`|`-separated sub-runs (preserving nested short tuple boundaries).
+        # Mask only flat `,`/`|`-separated sub-runs (requiring an explicit separator between
+        # consecutive literals and preserving nested short tuple boundaries).
         p = i
         while p < last_lit_end:
             lit_p = _lit_at(p)
@@ -1130,16 +1157,13 @@ def _tokenize_code(
                 q = lit_p[2]
                 sub_lits = 1
                 sub_end = q
-                while q < last_lit_end:
-                    lit_q = _lit_at(q)
-                    if lit_q is not None:
-                        sub_lits += 1
-                        q = lit_q[2]
-                        sub_end = q
-                    elif toks[q][0] == 'OP' and toks[q][1] in LITERAL_FLAT_SEP_OPS:
-                        q += 1
-                    else:
+                while q < last_lit_end and toks[q][0] == 'OP' and toks[q][1] in LITERAL_FLAT_SEP_OPS:
+                    lit_next = _lit_at(q + 1) if q + 1 < last_lit_end else None
+                    if lit_next is None:
                         break
+                    sub_lits += 1
+                    q = lit_next[2]
+                    sub_end = q
                 if sub_lits >= 2 and (sub_end - p) >= min_run:
                     bt = f'\x00{effective_tag}:R{break_idx}'
                     break_idx += 1
