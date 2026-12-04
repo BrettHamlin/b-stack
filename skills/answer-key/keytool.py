@@ -30,6 +30,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import io
 import json
@@ -985,33 +986,118 @@ def _strip_comments(text: str, suffix: str = '') -> str:
     return pattern.sub(lambda m: ' ' if m.group('COMMENT') is not None else m.group(0), text)
 
 
+LITERAL_RUN_SEP_OPS = frozenset({',', ':', '|', '(', ')', '[', ']', '{', '}'})
+
+
+def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
+    """Return True iff the literal token's value appears in the request text."""
+    if not request_text:
+        return False
+    if kind == 'STR':
+        if val.startswith('`') and val.endswith('`') and len(val) >= 2:
+            inner = val[1:-1]
+            if '${' in inner:
+                return False
+        else:
+            try:
+                parsed = ast.literal_eval(val)
+                if not isinstance(parsed, str):
+                    return False
+                inner = parsed
+            except Exception:
+                inner = val[1:-1] if len(val) >= 2 else ''
+        if not inner:
+            return ('""' in request_text) or ("''" in request_text) or ('``' in request_text)
+        if len(inner) == 1 and inner.isalpha():
+            return any(f'{q}{inner}{q}' in request_text for q in ('"', "'", '`'))
+        pre = r'(?<![A-Za-z0-9_])' if (inner[0].isalnum() or inner[0] == '_') else ''
+        suf = r'(?![A-Za-z0-9_])' if (inner[-1].isalnum() or inner[-1] == '_') else ''
+        return re.search(pre + re.escape(inner) + suf, request_text) is not None
+    if kind == 'NUM':
+        pre = r'(?<![A-Za-z0-9_.])' if val.startswith('-') else r'(?<![A-Za-z0-9_.-])'
+        return re.search(pre + re.escape(val) + r'(?![A-Za-z0-9_.])', request_text) is not None
+    return False
+
+
 def _tokenize_code(
-    text: str, masks: list[str], suffix: str = '', *, break_tag: str = '',
+    text: str,
+    masks: list[str],
+    suffix: str = '',
+    *,
+    break_tag: str = '',
+    request_text: str = '',
+    min_request_literal_run: int = 8,
 ) -> tuple[list[str], list[tuple[str, bool]]]:
     cleaned = _strip_comments(text, suffix)
+    effective_tag = break_tag or 'B'
     break_sentinel = f'__KEYTOOL_BREAK_{break_tag}__' if break_tag else ''
     keywords = _keywords_for_suffix(suffix)
     for m in masks:
         cleaned = cleaned.replace(m, f' {break_sentinel} ' if break_sentinel else ' ')
-    raw: list[str] = []
-    norm: list[tuple[str, bool]] = []
+    toks: list[tuple[str, str, tuple[str, bool]]] = []
     break_idx = 0
     for m in CODE_TOKEN_RE.finditer(cleaned):
-        kind = m.lastgroup
+        kind = m.lastgroup or ''
         val = m.group()
         if break_sentinel and val == break_sentinel:
             tok = f'\x00{break_tag}:{break_idx}'
             break_idx += 1
-            raw.append(tok)
-            norm.append((tok, False))
+            toks.append(('BREAK', tok, (tok, False)))
             continue
-        raw.append(val)
         if kind in ('STR', 'NUM'):
-            norm.append(('LIT', False))
+            toks.append((kind, val, ('LIT', False)))
         elif kind == 'ID':
-            norm.append((val if val in keywords else 'ID', False))
+            toks.append((kind, val, (val if val in keywords else 'ID', False)))
         else:
-            norm.append((val, True))
+            toks.append((kind, val, (val, True)))
+
+    if not request_text:
+        return [val for _, val, _ in toks], [nt for _, _, nt in toks]
+
+    # Drop maximal literal-only token runs whose literals all appear in request_text
+    # before measuring exact and normalized runs. Non-request literal tables (e.g.
+    # copied answer tables or {request_key: computed_answer} maps) stay intact.
+    raw: list[str] = []
+    norm: list[tuple[str, bool]] = []
+    min_run = max(3, min_request_literal_run)
+    i = 0
+    n = len(toks)
+
+    def _req_lit_at(pos: int) -> int:
+        """If toks[pos] begins a literal present in request_text, return next index; else 0."""
+        k0, v0, _ = toks[pos]
+        if k0 in ('STR', 'NUM'):
+            return pos + 1 if _literal_in_request(k0, v0, request_text) else 0
+        if k0 == 'OP' and v0 == '-' and pos + 1 < n and toks[pos + 1][0] == 'NUM':
+            return pos + 2 if _literal_in_request('NUM', '-' + toks[pos + 1][1], request_text) else 0
+        return 0
+
+    while i < n:
+        nxt = _req_lit_at(i)
+        if nxt:
+            j = nxt
+            lit_count = 1
+            last_lit_end = nxt
+            while j < n:
+                nxt_j = _req_lit_at(j)
+                if nxt_j:
+                    lit_count += 1
+                    j = nxt_j
+                    last_lit_end = nxt_j
+                elif toks[j][0] == 'OP' and toks[j][1] in LITERAL_RUN_SEP_OPS:
+                    j += 1
+                else:
+                    break
+            if lit_count >= 2 and (last_lit_end - i) >= min_run:
+                bt = f'\x00{effective_tag}:R{break_idx}'
+                break_idx += 1
+                raw.append(bt)
+                norm.append((bt, False))
+                i = last_lit_end
+                continue
+        raw.append(toks[i][1])
+        norm.append(toks[i][2])
+        i += 1
     return raw, norm
 
 
@@ -1020,6 +1106,7 @@ def check_oracle_copy(
     oracle_files: list[Path],
     *,
     masks: list[str] | None = None,
+    request_text: str = '',
     forbidden: list[str] | None = None,
     exact_limit: int = 16,
     norm_limit: int = 28,
@@ -1029,16 +1116,23 @@ def check_oracle_copy(
         raise ValueError('exact_limit and norm_limit must be >= 1')
     mask_list = masks or []
     forbidden_list = forbidden or []
+    min_req_lit_run = max(3, min(8, exact_limit, norm_limit))
     oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]]]] = []
     for idx, op in enumerate(oracle_files):
-        raw_o, norm_o = _tokenize_code(op.read_text(), mask_list, op.suffix, break_tag=f'O{idx}')
+        raw_o, norm_o = _tokenize_code(
+            op.read_text(), mask_list, op.suffix,
+            break_tag=f'O{idx}', request_text=request_text, min_request_literal_run=min_req_lit_run,
+        )
         oracle_tokens.append((op, raw_o, norm_o))
 
     matches: list[dict[str, Any]] = []
     any_flagged = False
     for idx, cp in enumerate(candidate_files):
         cand_text = cp.read_text()
-        raw_c, norm_c = _tokenize_code(cand_text, mask_list, cp.suffix, break_tag=f'C{idx}')
+        raw_c, norm_c = _tokenize_code(
+            cand_text, mask_list, cp.suffix,
+            break_tag=f'C{idx}', request_text=request_text, min_request_literal_run=min_req_lit_run,
+        )
         hits = [
             n for n in forbidden_list
             if re.search(rf'(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])', cand_text)
@@ -1402,10 +1496,19 @@ def cmd_copy_check(args: argparse.Namespace) -> int:
             if not p.is_file():
                 raise ValueError(f'file not found: {p}')
         masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
+        request_text = ''
+        raw_req_file = getattr(args, 'request_file', None)
+        if raw_req_file is not None:
+            if not raw_req_file.strip():
+                raise ValueError('--request-file must be non-empty')
+            req_p = Path(raw_req_file)
+            if not req_p.is_file():
+                raise ValueError(f'request file not found: {req_p}')
+            request_text = req_p.read_text(encoding='utf-8')
         forbidden = [n.strip() for n in args.forbidden_names.split(',') if n.strip()] if args.forbidden_names else []
         res = check_oracle_copy(
             cand_paths, oracle_paths,
-            masks=masks, forbidden=forbidden,
+            masks=masks, request_text=request_text, forbidden=forbidden,
             exact_limit=args.exact_limit, norm_limit=args.norm_limit,
         )
     except Exception as exc:
@@ -1454,6 +1557,22 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
                 raise ValueError('resolutions must be a JSON object')
         except Exception as exc:
             print(f'keytool: cannot read resolutions: {exc}', file=sys.stderr)
+            return 2
+
+    request_text = ''
+    raw_req_file = getattr(args, 'request_file', None)
+    if raw_req_file is not None:
+        if not raw_req_file.strip():
+            print('keytool: --request-file must be non-empty', file=sys.stderr)
+            return 2
+        req_p = Path(raw_req_file)
+        if not req_p.is_file():
+            print(f'keytool: request file not found: {req_p}', file=sys.stderr)
+            return 2
+        try:
+            request_text = req_p.read_text(encoding='utf-8')
+        except Exception as exc:
+            print(f'keytool: cannot read request file {req_p}: {exc}', file=sys.stderr)
             return 2
 
     # Step 1: Lock commit SHA and hash candidate files (resolved against --repo) BEFORE drawing inputs.
@@ -1622,7 +1741,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
             copy_result = check_oracle_copy(
                 copy_cand_paths, oracle_file_paths,
-                masks=masks, exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+                masks=masks, request_text=request_text, exact_limit=args.exact_limit, norm_limit=args.norm_limit,
             )
         except Exception as exc:
             print(f'keytool: copy check failed: {exc}', file=sys.stderr)
@@ -1911,6 +2030,7 @@ def build_parser() -> argparse.ArgumentParser:
     pog.add_argument('--oracle-files', nargs='*', default=[])
     pog.add_argument('--candidate-files', nargs='*', default=[])
     pog.add_argument('--mask-file', default='')
+    pog.add_argument('--request-file', default=None, help='Request text file whose literals are excluded from copy-check literal runs')
     pog.add_argument('--exact-limit', type=int, default=16)
     pog.add_argument('--norm-limit', type=int, default=28)
     pog.add_argument('--timeout', type=int, default=60)
@@ -1944,6 +2064,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcc.add_argument('--candidate', nargs='+', required=True)
     pcc.add_argument('--oracle', nargs='+', required=True)
     pcc.add_argument('--mask-file', default='')
+    pcc.add_argument('--request-file', default=None, help='Request text file whose literals are excluded from copy-check literal runs')
     pcc.add_argument('--forbidden-names', default='')
     pcc.add_argument('--exact-limit', type=int, default=16)
     pcc.add_argument('--norm-limit', type=int, default=28)
