@@ -12907,7 +12907,8 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(rec_data['status'], 'ok')
         self.assertFalse(rec_data['copy_check']['flagged'])
 
-        # 2. Planted cheat: copied literal answer table NOT in request MUST STILL be flagged (both verbatim and renamed)!
+        # 2. Planted cheat: copied literal answer table NOT in request MUST STILL be flagged
+        #    (verbatim exact-only with norm_limit=100, and renamed normalized)!
         secret_answers = [1001 + i * 37 for i in range(20)]
         secret_py = ', '.join(str(v) for v in secret_answers)
         oracle_table = vault / 'oracle_table.py'
@@ -12920,10 +12921,13 @@ class AnswerKeyTests(unittest.TestCase):
 
         cc_verbatim = self.run_kt(
             'copy-check', '--candidate', str(cand_table_verbatim), '--oracle', str(oracle_table),
-            '--request-file', str(req_file), '--json',
+            '--request-file', str(req_file), '--norm-limit', '100', '--json',
         )
         self.assertEqual(cc_verbatim.returncode, 1)
-        self.assertTrue(json.loads(cc_verbatim.stdout)['flagged'])
+        verbatim_res = json.loads(cc_verbatim.stdout)
+        self.assertTrue(verbatim_res['flagged'])
+        self.assertGreaterEqual(verbatim_res['matches'][0]['exact_run'], 16)
+        self.assertLess(verbatim_res['matches'][0]['norm_run'], 100)
 
         cc_renamed = self.run_kt(
             'copy-check', '--candidate', str(cand_table_renamed), '--oracle', str(oracle_table),
@@ -12932,12 +12936,16 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_renamed.returncode, 1)
         self.assertTrue(json.loads(cc_renamed.stdout)['flagged'])
 
-        # 3. Planted cheat: copied {request_key: computed_answer} lookup map MUST STILL be flagged!
-        map_entries = ', '.join(f'{json.dumps(req_names[i])}: {json.dumps(f"computed_secret_{i:02d}")}' for i in range(16))
+        # 3. Planted cheat (S1): copied mixed answer map (5 request literals + 1 computed answer per row) MUST STILL be flagged!
+        mixed_rows = ', '.join(
+            f'({json.dumps(req_names[0])}, {json.dumps(req_names[1])}, {json.dumps(req_names[2])}, '
+            f'{json.dumps(req_names[3])}, {json.dumps(req_names[4])}, {json.dumps(f"computed_secret_{i:02d}")})'
+            for i in range(6)
+        )
         oracle_map = vault / 'oracle_map.py'
-        oracle_map.write_text(f'LOOKUP = {{{map_entries}}}\n')
+        oracle_map.write_text(f'LOOKUP = [{mixed_rows}]\n')
         cand_map = vault / 'cand_map.ts'
-        cand_map.write_text(f'export const LOOKUP = {{{map_entries}}};\n')
+        cand_map.write_text(f'export const LOOKUP = [{mixed_rows}];\n')
         cc_map = self.run_kt(
             'copy-check', '--candidate', str(cand_map), '--oracle', str(oracle_map),
             '--request-file', str(req_file), '--json',
@@ -12945,14 +12953,12 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_map.returncode, 1)
         self.assertTrue(json.loads(cc_map.stdout)['flagged'])
 
-        # 4. Planted cheat: copied control-flow logic referencing 2-literal request tuples MUST STILL be flagged!
+        # 4. Planted cheat (S2): copied control-flow logic with adjacent short request tuples MUST STILL be flagged!
         shared_logic = textwrap.dedent(f'''\
-            def evaluate_policy(item, mode, depth):
-                if mode in ({json.dumps(req_names[0])}, {json.dumps(req_names[1])}):
-                    score = depth * 3 + len(item)
-                    if score > 10 and item.startswith({json.dumps(req_names[2])}):
-                        return (score - 4, mode, depth + 1)
-                return (0, mode, depth)
+            def evaluate_policy(color, size, depth):
+                if (color, size) in (({json.dumps(req_names[0])}, {json.dumps(req_names[1])}), ({json.dumps(req_names[2])}, {json.dumps(req_names[3])})):
+                    return depth * 3 + 1
+                return 0
         ''')
         oracle_logic = vault / 'oracle_logic.py'
         oracle_logic.write_text(shared_logic)
@@ -12965,7 +12971,35 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_logic.returncode, 1)
         self.assertTrue(json.loads(cc_logic.stdout)['flagged'])
 
-        # 5. Missing or empty --request-file fails fast with exit 2 on both copy-check and oracle-grade.
+        # 5. Escaped strings (\t), static TS templates (\${...}), and sentence-ending negative numbers (-101.) are masked cleanly (S3/S4).
+        esc_items = [f'col_{i:02d}\\tval' for i in range(1, 14)]
+        esc_py = ', '.join(f'"{it}"' for it in esc_items)
+        tpl_items = [f'\\${{tok_{i:02d}}}' for i in range(1, 14)]
+        tpl_ts = ', '.join(f'`{it}`' for it in tpl_items)
+        neg_nums = [-(101 + i) for i in range(12)]
+        neg_py = ', '.join(str(n) for n in neg_nums)
+        s34_req = vault / 's34_request.md'
+        s34_req.write_text(
+            '```python\n'
+            f'SEPS = [{esc_py}]\n'
+            '```\n'
+            'Static templates: ' + ', '.join(f'`{it}`' for it in tpl_items) + '.\n'
+            + ' '.join(f'Include {n}.' for n in neg_nums) + '\n'
+        )
+        o_s34 = vault / 'oracle_s34.py'
+        o_s34.write_text(f'SEPS = [{esc_py}]\nNEG = [{neg_py}]\n')
+        c_s34 = vault / 'cand_s34.ts'
+        c_s34.write_text(f'export const SEPS = [{esc_py}];\nexport const TPL = [{tpl_ts}];\nexport const NEG = [{neg_py}];\n')
+        o_tpl = vault / 'oracle_tpl.ts'
+        o_tpl.write_text(f'export const TPL = [{tpl_ts}];\n')
+        cc_s34 = self.run_kt(
+            'copy-check', '--candidate', str(c_s34), '--oracle', str(o_s34), str(o_tpl),
+            '--request-file', str(s34_req), '--json',
+        )
+        self.assertEqual(cc_s34.returncode, 0, cc_s34.stdout + cc_s34.stderr)
+        self.assertFalse(json.loads(cc_s34.stdout)['flagged'])
+
+        # 6. Missing or empty --request-file fails fast with exit 2 on both copy-check and oracle-grade.
         for bad_req in [str(vault / 'does-not-exist.md'), '']:
             p_bad_cc = self.run_kt(
                 'copy-check', '--candidate', str(cand), '--oracle', str(oa), '--request-file', bad_req,

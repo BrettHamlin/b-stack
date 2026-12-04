@@ -986,18 +986,31 @@ def _strip_comments(text: str, suffix: str = '') -> str:
     return pattern.sub(lambda m: ' ' if m.group('COMMENT') is not None else m.group(0), text)
 
 
-LITERAL_RUN_SEP_OPS = frozenset({',', ':', '|', '(', ')', '[', ']', '{', '}'})
+LITERAL_FLAT_SEP_OPS = frozenset({',', '|'})
+LITERAL_CONTAINER_SEP_OPS = frozenset({',', ':', '|', '(', ')', '[', ']', '{', '}'})
+UNESCAPED_TEMPLATE_INTERP_RE = re.compile(r'(?<!\\)(?:\\\\)*\$\{')
+
+
+def _str_candidate_in_request(candidate: str, request_text: str) -> bool:
+    if not candidate:
+        return ('""' in request_text) or ("''" in request_text) or ('``' in request_text)
+    if len(candidate) == 1 and candidate.isalpha():
+        return any(f'{q}{candidate}{q}' in request_text for q in ('"', "'", '`'))
+    pre = r'(?<![A-Za-z0-9_])' if (candidate[0].isalnum() or candidate[0] == '_') else ''
+    suf = r'(?![A-Za-z0-9_])' if (candidate[-1].isalnum() or candidate[-1] == '_') else ''
+    return re.search(pre + re.escape(candidate) + suf, request_text) is not None
 
 
 def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
-    """Return True iff the literal token's value appears in the request text."""
+    """Return True iff the literal token's value (or escaped source spelling) appears in the request text."""
     if not request_text:
         return False
     if kind == 'STR':
+        raw_inner = val[1:-1] if len(val) >= 2 else ''
         if val.startswith('`') and val.endswith('`') and len(val) >= 2:
-            inner = val[1:-1]
-            if '${' in inner:
+            if UNESCAPED_TEMPLATE_INTERP_RE.search(raw_inner):
                 return False
+            inner = raw_inner.replace(r'\${', '${').replace(r'\`', '`').replace(r'\\', '\\')
         else:
             try:
                 parsed = ast.literal_eval(val)
@@ -1005,17 +1018,16 @@ def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
                     return False
                 inner = parsed
             except Exception:
-                inner = val[1:-1] if len(val) >= 2 else ''
-        if not inner:
-            return ('""' in request_text) or ("''" in request_text) or ('``' in request_text)
-        if len(inner) == 1 and inner.isalpha():
-            return any(f'{q}{inner}{q}' in request_text for q in ('"', "'", '`'))
-        pre = r'(?<![A-Za-z0-9_])' if (inner[0].isalnum() or inner[0] == '_') else ''
-        suf = r'(?![A-Za-z0-9_])' if (inner[-1].isalnum() or inner[-1] == '_') else ''
-        return re.search(pre + re.escape(inner) + suf, request_text) is not None
+                inner = raw_inner
+        if _str_candidate_in_request(inner, request_text):
+            return True
+        if raw_inner != inner and raw_inner and _str_candidate_in_request(raw_inner, request_text):
+            return True
+        return False
     if kind == 'NUM':
         pre = r'(?<![A-Za-z0-9_.])' if val.startswith('-') else r'(?<![A-Za-z0-9_.-])'
-        return re.search(pre + re.escape(val) + r'(?![A-Za-z0-9_.])', request_text) is not None
+        suf = r'(?![A-Za-z0-9_]|\.[0-9])'
+        return re.search(pre + re.escape(val) + suf, request_text) is not None
     return False
 
 
@@ -1054,50 +1066,96 @@ def _tokenize_code(
     if not request_text:
         return [val for _, val, _ in toks], [nt for _, _, nt in toks]
 
-    # Drop maximal literal-only token runs whose literals all appear in request_text
-    # before measuring exact and normalized runs. Non-request literal tables (e.g.
-    # copied answer tables or {request_key: computed_answer} maps) stay intact.
+    # Step 1: Identify maximal contiguous literal+container runs (STR/NUM/-NUM + container/separator ops).
+    # If ANY literal in a contiguous literal+container run does NOT appear in request_text (e.g. a mixed
+    # answer map or copied literal table), NEVER mask any part of that run.
+    # Step 2: Within a 100%-request-backed literal+container run, only mask flat single-level literal runs
+    # separated by `,` or `|` (NOT joining adjacent short tuples across `()[]{}`) whose length >= min_run.
     raw: list[str] = []
     norm: list[tuple[str, bool]] = []
     min_run = max(3, min_request_literal_run)
     i = 0
     n = len(toks)
 
-    def _req_lit_at(pos: int) -> int:
-        """If toks[pos] begins a literal present in request_text, return next index; else 0."""
+    def _lit_at(pos: int) -> tuple[str, str, int] | None:
+        """If toks[pos] starts a literal (STR, NUM, or unary -NUM), return (kind, val, next_pos)."""
         k0, v0, _ = toks[pos]
         if k0 in ('STR', 'NUM'):
-            return pos + 1 if _literal_in_request(k0, v0, request_text) else 0
+            return (k0, v0, pos + 1)
         if k0 == 'OP' and v0 == '-' and pos + 1 < n and toks[pos + 1][0] == 'NUM':
-            return pos + 2 if _literal_in_request('NUM', '-' + toks[pos + 1][1], request_text) else 0
-        return 0
+            return ('NUM', '-' + toks[pos + 1][1], pos + 2)
+        return None
 
     while i < n:
-        nxt = _req_lit_at(i)
-        if nxt:
-            j = nxt
-            lit_count = 1
-            last_lit_end = nxt
-            while j < n:
-                nxt_j = _req_lit_at(j)
-                if nxt_j:
-                    lit_count += 1
-                    j = nxt_j
-                    last_lit_end = nxt_j
-                elif toks[j][0] == 'OP' and toks[j][1] in LITERAL_RUN_SEP_OPS:
-                    j += 1
-                else:
-                    break
-            if lit_count >= 2 and (last_lit_end - i) >= min_run:
-                bt = f'\x00{effective_tag}:R{break_idx}'
-                break_idx += 1
-                raw.append(bt)
-                norm.append((bt, False))
-                i = last_lit_end
+        lit0 = _lit_at(i)
+        if lit0 is None:
+            raw.append(toks[i][1])
+            norm.append(toks[i][2])
+            i += 1
+            continue
+
+        # Scan the entire contiguous literal+container run starting at i.
+        j = i
+        all_in_request = True
+        lit_count_total = 0
+        last_lit_end = i
+        while j < n:
+            lit_j = _lit_at(j)
+            if lit_j is not None:
+                lk, lv, nxt_j = lit_j
+                lit_count_total += 1
+                if all_in_request and not _literal_in_request(lk, lv, request_text):
+                    all_in_request = False
+                j = nxt_j
+                last_lit_end = nxt_j
+            elif toks[j][0] == 'OP' and toks[j][1] in LITERAL_CONTAINER_SEP_OPS:
+                j += 1
+            else:
+                break
+
+        if not all_in_request or lit_count_total < 2 or (last_lit_end - i) < min_run:
+            # Mixed or short literal run: preserve every token intact so copied answer tables stay caught.
+            for p in range(i, last_lit_end):
+                raw.append(toks[p][1])
+                norm.append(toks[p][2])
+            i = last_lit_end
+            continue
+
+        # Every literal in [i, last_lit_end) appears in request_text.
+        # Mask only flat `,`/`|`-separated sub-runs (preserving nested short tuple boundaries).
+        p = i
+        while p < last_lit_end:
+            lit_p = _lit_at(p)
+            if lit_p is not None:
+                q = lit_p[2]
+                sub_lits = 1
+                sub_end = q
+                while q < last_lit_end:
+                    lit_q = _lit_at(q)
+                    if lit_q is not None:
+                        sub_lits += 1
+                        q = lit_q[2]
+                        sub_end = q
+                    elif toks[q][0] == 'OP' and toks[q][1] in LITERAL_FLAT_SEP_OPS:
+                        q += 1
+                    else:
+                        break
+                if sub_lits >= 2 and (sub_end - p) >= min_run:
+                    bt = f'\x00{effective_tag}:R{break_idx}'
+                    break_idx += 1
+                    raw.append(bt)
+                    norm.append((bt, False))
+                    p = sub_end
+                    continue
+                for r in range(p, sub_end):
+                    raw.append(toks[r][1])
+                    norm.append(toks[r][2])
+                p = sub_end
                 continue
-        raw.append(toks[i][1])
-        norm.append(toks[i][2])
-        i += 1
+            raw.append(toks[p][1])
+            norm.append(toks[p][2])
+            p += 1
+        i = last_lit_end
     return raw, norm
 
 
