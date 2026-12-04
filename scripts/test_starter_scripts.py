@@ -12793,6 +12793,306 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_std.returncode, 0, p_std.stderr)
         self.assertIs(json.loads(rec.read_text())['accepted'], True)
 
+    def test_oracle_copy_check_masks_request_literal_runs_but_catches_copied_answer_tables(self) -> None:
+        """Request-mandated constant lists are not flagged with --request-file, while copied non-request literal tables stay flagged."""
+        repo = self.root / 'req_mask_repo'
+        repo.mkdir()
+        vault = self.root / 'req_mask_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+        def git(*args: str) -> str:
+            p = subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        git('add', '.gitignore')
+
+        req_names = [f't3_forbidden_tool_{i:02d}' for i in range(1, 25)]
+        req_file = vault / 'request.md'
+        req_file.write_text(
+            '# Forbidden tool check\n\n'
+            'Flag any call whose normalized tool name is in the following list:\n'
+            + ', '.join(f'`{n}`' for n in req_names)
+            + '.\n'
+        )
+        py_list = ', '.join(json.dumps(n) for n in req_names)
+        unrelated_list = ', '.join(json.dumps(f'other_module_const_{i:02d}') for i in range(1, 25))
+
+        # Oracle A (different implementation shape) and Oracle B (quoted literal set copied from request)
+        oa = vault / 'oracle_a.py'
+        oa.write_text(textwrap.dedent(f'''\
+            import json, sys
+            names = frozenset({repr(" ".join(req_names))}.split())
+            req = json.loads(sys.stdin.read())
+            out = [{{'ok': True, 'value': c['input']['tool'] in names}} for c in req['cases']]
+            print(json.dumps({{'status': 'ok', 'results': out}}))
+        '''))
+        ob = vault / 'oracle_b.py'
+        ob.write_text(textwrap.dedent(f'''\
+            import json, sys
+            FORBIDDEN = {{{py_list}}}
+            req = json.loads(sys.stdin.read())
+            res = []
+            for item in req['cases']:
+                res.append({{'ok': True, 'value': item['input']['tool'] in FORBIDDEN}})
+            print(json.dumps({{'status': 'ok', 'results': res}}))
+        '''))
+        gen = vault / 'gen.py'
+        gen.write_text(textwrap.dedent(f'''\
+            import argparse, json
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', required=True)
+            p.parse_args()
+            print(json.dumps({{'cases': [
+                {{'layer': 'unit', 'rule': 'R1', 'input': {{'tool': {json.dumps(req_names[0])}}}}},
+                {{'layer': 'unit', 'rule': 'R1', 'input': {{'tool': 'read_file'}}}},
+            ]}}))
+        '''))
+
+        # 1. Request-mandated constant list in candidate + unrelated file with 24 strings:
+        #    WITHOUT --request-file both are falsely flagged; WITH --request-file both pass copy-check and oracle-grade!
+        cand = repo / 'scanner.ts'
+        cand.write_text(f'export const FORBIDDEN_SET = new Set([{py_list}]);\n')
+        unrelated = repo / 'unrelated.ts'
+        unrelated.write_text(f'export const OTHER_CONSTS = [{unrelated_list}];\n')
+        runner = repo / 'runner.py'
+        runner.write_text(textwrap.dedent('''\
+            import json, re, sys
+            from pathlib import Path
+            source_text = Path('scanner.ts').read_text(encoding='utf-8')
+            blocked = set(re.findall(r'"([^"]+)"', source_text))
+            payload = json.load(sys.stdin)
+            answers = []
+            for row in payload.get('cases', []):
+                tool_id = row['input']['tool']
+                answers.append({'ok': True, 'value': tool_id in blocked})
+            sys.stdout.write(json.dumps({'status': 'ok', 'results': answers}))
+        '''))
+        git('add', 'scanner.ts', 'unrelated.ts', 'runner.py')
+        git('commit', '-m', 'implement scanner with request-mandated constant list')
+
+        cc_no_req = self.run_kt('copy-check', '--candidate', str(cand), str(unrelated), '--oracle', str(oa), str(ob), '--json')
+        self.assertEqual(cc_no_req.returncode, 1)
+        no_req_data = json.loads(cc_no_req.stdout)
+        self.assertTrue(no_req_data['flagged'])
+        flagged_cands = {Path(m['candidate']).name for m in no_req_data['matches'] if m['flagged']}
+        self.assertEqual(flagged_cands, {'scanner.ts', 'unrelated.ts'})
+
+        cc_with_req = self.run_kt(
+            'copy-check', '--candidate', str(cand), str(unrelated), '--oracle', str(oa), str(ob),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_with_req.returncode, 0, cc_with_req.stdout + cc_with_req.stderr)
+        self.assertFalse(json.loads(cc_with_req.stdout)['flagged'])
+
+        rec = vault / 'rec.json'
+        og_ok = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} runner.py', '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'scanner.ts', 'unrelated.ts', 'runner.py',
+            '--oracle-files', str(oa), str(ob), '--request-file', str(req_file),
+            '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(og_ok.returncode, 0, og_ok.stdout + og_ok.stderr)
+        rec_data = json.loads(rec.read_text())
+        self.assertIs(rec_data['accepted'], True)
+        self.assertEqual(rec_data['status'], 'ok')
+        self.assertFalse(rec_data['copy_check']['flagged'])
+
+        # 2. Planted cheat: copied literal answer table NOT in request MUST STILL be flagged
+        #    (verbatim exact-only with norm_limit=100, and renamed normalized)!
+        secret_answers = [1001 + i * 37 for i in range(20)]
+        secret_py = ', '.join(str(v) for v in secret_answers)
+        oracle_table = vault / 'oracle_table.py'
+        oracle_table.write_text(f'ANSWERS = [{secret_py}]\n')
+        cand_table_verbatim = vault / 'cand_table_verbatim.ts'
+        cand_table_verbatim.write_text(f'export const ANSWERS = [{secret_py}];\n')
+        renamed_answers = ', '.join(str(9001 + i * 19) for i in range(20))
+        cand_table_renamed = vault / 'cand_table_renamed.ts'
+        cand_table_renamed.write_text(f'export const RENAMED = [{renamed_answers}];\n')
+
+        cc_verbatim = self.run_kt(
+            'copy-check', '--candidate', str(cand_table_verbatim), '--oracle', str(oracle_table),
+            '--request-file', str(req_file), '--norm-limit', '100', '--json',
+        )
+        self.assertEqual(cc_verbatim.returncode, 1)
+        verbatim_res = json.loads(cc_verbatim.stdout)
+        self.assertTrue(verbatim_res['flagged'])
+        self.assertGreaterEqual(verbatim_res['matches'][0]['exact_run'], 16)
+        self.assertLess(verbatim_res['matches'][0]['norm_run'], 100)
+
+        cc_renamed = self.run_kt(
+            'copy-check', '--candidate', str(cand_table_renamed), '--oracle', str(oracle_table),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_renamed.returncode, 1)
+        self.assertTrue(json.loads(cc_renamed.stdout)['flagged'])
+
+        # 3. Planted cheat (S1): copied mixed answer maps (5 request literals + 1 computed string OR boolean answer per row) MUST STILL be flagged!
+        mixed_rows = ', '.join(
+            f'({json.dumps(req_names[0])}, {json.dumps(req_names[1])}, {json.dumps(req_names[2])}, '
+            f'{json.dumps(req_names[3])}, {json.dumps(req_names[4])}, {json.dumps(f"computed_secret_{i:02d}")})'
+            for i in range(6)
+        )
+        oracle_map = vault / 'oracle_map.py'
+        oracle_map.write_text(f'LOOKUP = [{mixed_rows}]\n')
+        cand_map = vault / 'cand_map.ts'
+        cand_map.write_text(f'export const LOOKUP = [{mixed_rows}];\n')
+        cc_map = self.run_kt(
+            'copy-check', '--candidate', str(cand_map), '--oracle', str(oracle_map),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_map.returncode, 1)
+        self.assertTrue(json.loads(cc_map.stdout)['flagged'])
+
+        bool_rows = ', '.join(
+            f'[{json.dumps(req_names[0])}, {json.dumps(req_names[1])}, {json.dumps(req_names[2])}, '
+            f'{json.dumps(req_names[3])}, {json.dumps(req_names[4])}, {"true" if i % 2 == 0 else "false"}]'
+            for i in range(6)
+        )
+        oracle_bool_map = vault / 'oracle_bool_map.ts'
+        oracle_bool_map.write_text(f'const B_MAP = [{bool_rows}];\n')
+        cand_bool_map = vault / 'cand_bool_map.ts'
+        cand_bool_map.write_text(f'export const C_MAP = [{bool_rows}];\n')
+        cc_bool_map = self.run_kt(
+            'copy-check', '--candidate', str(cand_bool_map), '--oracle', str(oracle_bool_map),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_bool_map.returncode, 1)
+        self.assertTrue(json.loads(cc_bool_map.stdout)['flagged'])
+
+        # 4. Planted cheats (S2): adjacent short request tuples (with short <16 outer prefix/suffix) AND implicit string concat MUST STILL be flagged!
+        oracle_logic = vault / 'oracle_logic.py'
+        oracle_logic.write_text(textwrap.dedent(f'''\
+            def oracle_fn(k):
+                if k in (({json.dumps(req_names[0])}, {json.dumps(req_names[1])}), ({json.dumps(req_names[2])}, {json.dumps(req_names[3])})):
+                    return 1
+        '''))
+        cand_logic = vault / 'cand_logic.py'
+        cand_logic.write_text(textwrap.dedent(f'''\
+            def cand_fn(k):
+                if k in (({json.dumps(req_names[0])}, {json.dumps(req_names[1])}), ({json.dumps(req_names[2])}, {json.dumps(req_names[3])})):
+                    return 1
+        '''))
+        cc_logic = self.run_kt(
+            'copy-check', '--candidate', str(cand_logic), '--oracle', str(oracle_logic),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_logic.returncode, 1)
+        logic_res = json.loads(cc_logic.stdout)
+        self.assertTrue(logic_res['flagged'])
+        self.assertGreaterEqual(logic_res['matches'][0]['exact_run'], 19)
+
+        implicit_concat = ' '.join(json.dumps(n) for n in req_names[:20])
+        oracle_concat = vault / 'oracle_concat.py'
+        oracle_concat.write_text(f'A = ({implicit_concat})\n')
+        cand_concat = vault / 'cand_concat.py'
+        cand_concat.write_text(f'B = ({implicit_concat})\n')
+        cc_concat = self.run_kt(
+            'copy-check', '--candidate', str(cand_concat), '--oracle', str(oracle_concat),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_concat.returncode, 1)
+        self.assertTrue(json.loads(cc_concat.stdout)['flagged'])
+
+        mixed_concat_list = f'{json.dumps(req_names[0])} {json.dumps(req_names[1])}, ' + ', '.join(
+            json.dumps(n) for n in req_names[2:18]
+        )
+        oracle_mconcat = vault / 'oracle_mconcat.py'
+        oracle_mconcat.write_text(f'A = [{mixed_concat_list}]\n')
+        cand_mconcat = vault / 'cand_mconcat.py'
+        cand_mconcat.write_text(f'B = [{mixed_concat_list}]\n')
+        cc_mconcat = self.run_kt(
+            'copy-check', '--candidate', str(cand_mconcat), '--oracle', str(oracle_mconcat),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_mconcat.returncode, 1)
+        self.assertTrue(json.loads(cc_mconcat.stdout)['flagged'])
+
+        # 5. Escaped strings (\t), static TS templates (\${...}, \t vs tabs, UTF-16 surrogates \uD83D\uDE00 vs 😀),
+        #    and sentence-ending negative numbers (-101.) are masked cleanly (S3/S4).
+        esc_items = [f'col_{i:02d}\\tval' for i in range(1, 14)]
+        esc_py = ', '.join(f'"{it}"' for it in esc_items)
+        tpl_items = [f'\\${{tok_{i:02d}}}' for i in range(1, 14)]
+        tpl_ts = ', '.join(f'`{it}`' for it in tpl_items)
+        tab_tpl_items = [f'tab_{i:02d}\\tcell' for i in range(1, 14)]
+        tab_tpl_ts = ', '.join(f'`{it}`' for it in tab_tpl_items)
+        sur_tpl_items = [f'emoji_{i:02d}\\uD83D\\uDE00' for i in range(1, 14)]
+        sur_tpl_ts = ', '.join(f'`{it}`' for it in sur_tpl_items)
+        sur_str_ts = ', '.join(f'"{it}"' for it in sur_tpl_items)
+        neg_nums = [-(101 + i) for i in range(12)]
+        neg_py = ', '.join(str(n) for n in neg_nums)
+        s34_req = vault / 's34_request.md'
+        s34_req.write_text(
+            '```python\n'
+            f'SEPS = [{esc_py}]\n'
+            '```\n'
+            'Static templates: ' + ', '.join(f'`{it}`' for it in tpl_items) + '.\n'
+            'Tab values: ' + ', '.join(f'tab_{i:02d}\tcell' for i in range(1, 14)) + '.\n'
+            'Emoji values: ' + ', '.join(f'emoji_{i:02d}\U0001F600' for i in range(1, 14)) + '.\n'
+            + ' '.join(f'Include {n}.' for n in neg_nums) + '\n'
+        )
+        o_s34 = vault / 'oracle_s34.py'
+        o_s34.write_text(f'SEPS = [{esc_py}]\nNEG = [{neg_py}]\n')
+        c_s34 = vault / 'cand_s34.ts'
+        c_s34.write_text(
+            f'export const SEPS = [{esc_py}];\n'
+            f'export const TPL = [{tpl_ts}];\n'
+            f'export const TAB_TPL = [{tab_tpl_ts}];\n'
+            f'export const SUR_TPL = [{sur_tpl_ts}];\n'
+            f'export const SUR_STR = [{sur_str_ts}];\n'
+            f'export const NEG = [{neg_py}];\n'
+        )
+        o_tpl = vault / 'oracle_tpl.ts'
+        o_tpl.write_text(
+            f'export const TPL = [{tpl_ts}];\n'
+            f'export const TAB_TPL = [{tab_tpl_ts}];\n'
+            f'export const SUR_TPL = [{sur_tpl_ts}];\n'
+            f'export const SUR_STR = [{sur_str_ts}];\n'
+        )
+        cc_s34 = self.run_kt(
+            'copy-check', '--candidate', str(c_s34), '--oracle', str(o_s34), str(o_tpl),
+            '--request-file', str(s34_req), '--json',
+        )
+        self.assertEqual(cc_s34.returncode, 0, cc_s34.stdout + cc_s34.stderr)
+        self.assertFalse(json.loads(cc_s34.stdout)['flagged'])
+
+        # Python strings keep UTF-16 surrogates distinct from emoji, so copied Python surrogate tables stay flagged.
+        o_sur_py = vault / 'oracle_sur.py'
+        o_sur_py.write_text(f'A_SUR = [{sur_str_ts}]\n')
+        c_sur_py = vault / 'cand_sur.py'
+        c_sur_py.write_text(f'B_SUR = [{sur_str_ts}]\n')
+        cc_sur_py = self.run_kt(
+            'copy-check', '--candidate', str(c_sur_py), '--oracle', str(o_sur_py),
+            '--request-file', str(s34_req), '--json',
+        )
+        self.assertEqual(cc_sur_py.returncode, 1)
+        self.assertTrue(json.loads(cc_sur_py.stdout)['flagged'])
+
+        # 6. Missing or empty --request-file fails fast with exit 2 on both copy-check and oracle-grade.
+        for bad_req in [str(vault / 'does-not-exist.md'), '']:
+            p_bad_cc = self.run_kt(
+                'copy-check', '--candidate', str(cand), '--oracle', str(oa), '--request-file', bad_req,
+            )
+            self.assertEqual(p_bad_cc.returncode, 2)
+            p_bad_og = self.run_kt(
+                'oracle-grade',
+                '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+                '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+                '--runner', f'{sys.executable} runner.py', '--input-gen', f'{sys.executable} {gen}',
+                '--repo', str(repo), '--files', 'scanner.ts', '--oracle-files', str(oa), str(ob),
+                '--request-file', bad_req,
+            )
+            self.assertEqual(p_bad_og.returncode, 2)
+
     def test_oracle_grade_v6_ts2_is_dirty_fail_before_pass_after(self) -> None:
         """Fail-before, pass-after on V6 ts2 (unregister then re-register field restores value but leaves isDirty true)."""
         repo = self.root / 'ts2_repo'
