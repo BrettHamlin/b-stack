@@ -13093,6 +13093,375 @@ class AnswerKeyTests(unittest.TestCase):
             )
             self.assertEqual(p_bad_og.returncode, 2)
 
+    def test_oracle_copy_check_repeatable_shared_file_masks_shared_brief_but_catches_non_shared_copies(self) -> None:
+        """Repeatable --shared-file excludes text given to both sides (request + shared brief/protocol)
+        without letting copied non-shared literal tables or copied logic slip past copy-check."""
+        repo = self.root / 'shared_file_repo'
+        repo.mkdir()
+        vault = self.root / 'shared_file_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+        def git(*args: str) -> str:
+            p = subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        git('add', '.gitignore')
+        git('commit', '-m', 'init')
+
+        # Shared file 1 (request) and shared file 2 (entry-point + runner-protocol brief with contraction apostrophe).
+        req_file = vault / 'request.txt'
+        req_file.write_text(
+            'Implement command tally reset <name>. Supported actions: add, reset, show, '
+            'status, list, count, clear, export, import, verify.\n'
+        )
+        shared_brief = vault / 'shared-brief.md'
+        shared_brief.write_text(
+            "Before grading, verify your runner shim speaks keytool's JSON protocol:\n"
+            '- Input: `{"cases": [{"layer": "...", "input": { ... }}]}` on stdin.\n'
+            '- Output: `{"status": "ok", "results": [{"ok": true, "value": ...}]}` on stdout.\n'
+            '```python\n'
+            'value = evaluate_case(case["input"])  # evaluate\n'
+            'out_results.append({"ok": True, "value": value})  # per-case envelope\n'
+            'json.dump({"status": "ok", "results": out_results}, sys.stdout)  # response\n'
+            'sys.stdout.write("\\n")\n'
+            '```\n'
+        )
+
+        # Oracle A and Oracle B both carry the request-mandated action list AND the shared runner protocol footer.
+        actions_py = '["add", "reset", "show", "status", "list", "count", "clear", "export", "import", "verify"]'
+        oracle_a = vault / 'oracle_a.py'
+        oracle_a.write_text(textwrap.dedent(f'''\
+            import json, sys
+            VALID_ACTIONS = {actions_py}
+            def eval_a(inp):
+                return {{"doubled": inp["x"] * 2}}
+            def main():
+                data = json.load(sys.stdin)
+                items = [{{"ok": True, "value": eval_a(c["input"])}} for c in data["cases"]]
+                print(json.dumps({{"status": "ok", "results": items}}))
+            if __name__ == "__main__":
+                main()
+        '''))
+        oracle_b = vault / 'oracle_b.py'
+        oracle_b.write_text(textwrap.dedent(f'''\
+            import json, sys
+            ALLOWED = {actions_py}
+            def compute_tally_secret(raw_name, delta):
+                total = 0
+                for idx, ch in enumerate(raw_name):
+                    total = (total * 31 + ord(ch) + idx + delta) % 997
+                return total
+            def main():
+                payload = json.load(sys.stdin)
+                out_results = []
+                for case in payload.get("cases", []):
+                    value = {{"doubled": case["input"]["x"] * 2}}
+                    out_results.append({{"ok": True, "value": value}})
+                json.dump({{"status": "ok", "results": out_results}}, sys.stdout)
+                sys.stdout.write("\\n")
+            if __name__ == "__main__":
+                main()
+        '''))
+        gen = vault / 'gen.py'
+        gen.write_text(textwrap.dedent('''\
+            import argparse, json
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', type=int, required=True)
+            p.parse_args()
+            print(json.dumps({"cases": [{"layer": "core", "rule": "R1", "input": {"x": 5}}]}))
+        '''))
+
+        # Clean candidate: needs BOTH req_file (for ACTIONS) AND shared_brief (for the 28-token protocol footer).
+        cand = repo / 'grade_runner.py'
+        cand.write_text(textwrap.dedent(f'''\
+            import json, sys
+            ACTIONS = {actions_py}
+            def invoke_app(inp):
+                n = inp["x"]
+                return {{"doubled": n + n}}
+            def run_all() -> int:
+                req = json.loads(sys.stdin.read())
+                cases = req["cases"]
+                out_results = []
+                for item in cases:
+                    value = invoke_app(item["input"])
+                    out_results.append({{"ok": True, "value": value}})
+                json.dump({{"status": "ok", "results": out_results}}, sys.stdout)
+                sys.stdout.write("\\n")
+                sys.stdout.flush()
+                return 0
+            if __name__ == "__main__":
+                sys.exit(run_all())
+        '''))
+        git('add', 'grade_runner.py')
+        git('commit', '-m', 'add clean runner')
+
+        # 1. Passing ONLY req_file OR ONLY shared_brief is still FLAGGED (proves repeatable --shared-file uses ALL files).
+        cc_only_req = self.run_kt(
+            'copy-check', '--candidate', str(cand), '--oracle', str(oracle_a), str(oracle_b),
+            '--shared-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_only_req.returncode, 1)
+        self.assertTrue(json.loads(cc_only_req.stdout)['flagged'])
+
+        cc_only_brief = self.run_kt(
+            'copy-check', '--candidate', str(cand), '--oracle', str(oracle_a), str(oracle_b),
+            '--shared-file', str(shared_brief), '--json',
+        )
+        self.assertEqual(cc_only_brief.returncode, 1)
+        self.assertTrue(json.loads(cc_only_brief.stdout)['flagged'])
+
+        # 2. Passing BOTH via repeatable --shared-file (and --request-file + --shared-file) passes cleanly.
+        cc_shared = self.run_kt(
+            'copy-check', '--candidate', str(cand), '--oracle', str(oracle_a), str(oracle_b),
+            '--shared-file', str(req_file), '--shared-file', str(shared_brief), '--json',
+        )
+        self.assertEqual(cc_shared.returncode, 0, cc_shared.stdout + cc_shared.stderr)
+        self.assertFalse(json.loads(cc_shared.stdout)['flagged'])
+
+        og_shared = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} grade_runner.py',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo),
+            '--files', 'grade_runner.py',
+            '--oracle-files', str(oracle_a), str(oracle_b),
+            '--request-file', str(req_file),
+            '--shared-file', str(shared_brief),
+            '--json',
+        )
+        self.assertEqual(og_shared.returncode, 0, og_shared.stdout + og_shared.stderr)
+        og_data = json.loads(og_shared.stdout)
+        self.assertTrue(og_data['accepted'])
+        self.assertEqual(og_data['status'], 'ok')
+        self.assertFalse(og_data['copy_check']['flagged'])
+
+        # 3. Planted cheat A: copied non-shared literal table is STILL flagged even with --shared-file passed.
+        table_literals = ', '.join(f'"secret_val_{i:02d}"' for i in range(1, 14))
+        oracle_table = vault / 'oracle_table.py'
+        oracle_table.write_text(f'HIDDEN_TABLE = [{table_literals}]\n')
+        cand_table = vault / 'cand_table.py'
+        cand_table.write_text(f'MY_COPY = [{table_literals}]\n')
+        cc_table = self.run_kt(
+            'copy-check', '--candidate', str(cand_table), '--oracle', str(oracle_table),
+            '--shared-file', str(req_file), '--shared-file', str(shared_brief), '--json',
+        )
+        self.assertEqual(cc_table.returncode, 1)
+        self.assertTrue(json.loads(cc_table.stdout)['flagged'])
+
+        # 4. Planted cheat B: copied non-shared logic from oracle_b is flagged, while replacing it with `return 0` is CLEAN.
+        cand_logic = vault / 'cand_logic.py'
+        cand_logic.write_text(textwrap.dedent('''\
+            def renamed_secret(item_name, offset):
+                acc = 0
+                for pos, ch in enumerate(item_name):
+                    acc = (acc * 31 + ord(ch) + pos + offset) % 997
+                return acc
+        '''))
+        cand_logic_clean = vault / 'cand_logic_clean.py'
+        cand_logic_clean.write_text('def renamed_secret(item_name, offset):\n    return 0\n')
+        cc_logic = self.run_kt(
+            'copy-check', '--candidate', str(cand_logic), '--oracle', str(oracle_b),
+            '--shared-file', str(req_file), '--shared-file', str(shared_brief), '--json',
+        )
+        self.assertEqual(cc_logic.returncode, 1)
+        self.assertTrue(json.loads(cc_logic.stdout)['flagged'])
+        cc_logic_clean = self.run_kt(
+            'copy-check', '--candidate', str(cand_logic_clean), '--oracle', str(oracle_b),
+            '--shared-file', str(req_file), '--shared-file', str(shared_brief), '--json',
+        )
+        self.assertEqual(cc_logic_clean.returncode, 0, cc_logic_clean.stdout + cc_logic_clean.stderr)
+        self.assertFalse(json.loads(cc_logic_clean.stdout)['flagged'])
+
+        # 5. Regression: short & medium shared accessors and variable renames do NOT hide copied logic;
+        # literal-run safeguards stay enforced; indented commented fences & TS interpolated templates ARE masked.
+        adv_shared = vault / 'adv_shared.md'
+        adv_shared.write_text(textwrap.dedent('''\
+            Accessors: `case["input"]["amount"]`, `case["input"]["units"]`, `case["payload"][0]["amount"]`,
+            `case["payload"][0]["units"]`, and `lookup(record.payload["value"])`.
+            Row schema: `["preview", "apply", "check", "report", "sync", ...]`
+            Directions: `("north", "east")` and `("south", "west")`.
+            1. Use the adapter:
+               ```python
+               def adapt(record):  # entry comment
+                   version = record.version  # step 1
+                   packet = record.packet  # step 2
+                   body = packet.data  # step 3
+                   output = body.value  # step 4
+                   return output  # done
+               ````
+            2. Register routes:
+               ```ts
+               register(`route/${env}/alpha/${id}`);
+               register(`route/${env}/beta/${id}`);
+               register(`route/${env}/gamma/${id}`);
+               ```
+            3. Default config:
+               ```python
+               {"host": "localhost", "port": 8080, "secure": False, "retries": 3}
+               ```
+        '''))
+        # 5a: Copied formulas using 7-token or 10-token shared accessors stay FLAGGED.
+        o_acc = vault / 'o_acc.py'
+        o_acc.write_text('def calc_a(case):\n    return (case["input"]["amount"] * 37 + case["input"]["units"] * 19) % 211\n')
+        c_acc = vault / 'c_acc.py'
+        c_acc.write_text('def calc_b(case):\n    return (case["input"]["amount"] * 37 + case["input"]["units"] * 19) % 211\n')
+        cc_acc = self.run_kt('copy-check', '--candidate', str(c_acc), '--oracle', str(o_acc), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_acc.returncode, 1)
+        self.assertTrue(json.loads(cc_acc.stdout)['flagged'])
+
+        o_acc10 = vault / 'o_acc10.py'
+        o_acc10.write_text('def calc_a(case):\n    return (case["payload"][0]["amount"] * 37 + case["payload"][0]["units"] * 19) % 211\n')
+        c_acc10 = vault / 'c_acc10.py'
+        c_acc10.write_text('def calc_b(case):\n    return (case["payload"][0]["amount"] * 37 + case["payload"][0]["units"] * 19) % 211\n')
+        cc_acc10 = self.run_kt('copy-check', '--candidate', str(c_acc10), '--oracle', str(o_acc10), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_acc10.returncode, 1)
+        self.assertTrue(json.loads(cc_acc10.stdout)['flagged'])
+
+        # 5a-rename: Renaming a variable around a shared call MUST NOT break normalized detection of copied logic.
+        o_ren = vault / 'o_ren.py'
+        o_ren.write_text(textwrap.dedent('''\
+            def score_a(record, scale):
+                base = (record.weight * 17 + scale * 13) % 251
+                mid = lookup(record.payload["value"])
+                return (base * 29 + mid * 7 + scale) % 997
+        '''))
+        c_ren = vault / 'c_ren.py'
+        c_ren.write_text(textwrap.dedent('''\
+            def score_b(row, factor):
+                first = (row.weight * 17 + factor * 13) % 251
+                found = lookup(row.payload["value"])
+                return (first * 29 + found * 7 + factor) % 997
+        '''))
+        cc_ren = self.run_kt('copy-check', '--candidate', str(c_ren), '--oracle', str(o_ren), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_ren.returncode, 1)
+        self.assertTrue(json.loads(cc_ren.stdout)['flagged'])
+
+        # 5b: Mixed two-row table, implicit concat, and nested short tuples stay FLAGGED.
+        for tag, o_src, c_src in [
+            (
+                'mixed_rows',
+                'A = [["preview", "apply", "check", "report", "sync", 793], ["preview", "apply", "check", "report", "sync", 461]]\n',
+                'B = [["preview", "apply", "check", "report", "sync", 793], ["preview", "apply", "check", "report", "sync", 461]]\n',
+            ),
+            (
+                'implicit_concat',
+                'A = ["preview" "-suffix", "apply", "check", "report", "sync", "preview" "-suffix", "apply", "check"]\n',
+                'B = ["preview" "-suffix", "apply", "check", "report", "sync", "preview" "-suffix", "apply", "check"]\n',
+            ),
+            (
+                'short_tuples',
+                'def ok_a(point):\n    return point in (("north", "east"), ("south", "west"),)\n',
+                'def ok_b(point):\n    return point in (("north", "east"), ("south", "west"),)\n',
+            ),
+        ]:
+            op_adv = vault / f'o_{tag}.py'
+            cp_adv = vault / f'c_{tag}.py'
+            op_adv.write_text(o_src)
+            cp_adv.write_text(c_src)
+            cc_adv = self.run_kt('copy-check', '--candidate', str(cp_adv), '--oracle', str(op_adv), '--shared-file', str(adv_shared), '--json')
+            self.assertEqual(cc_adv.returncode, 1, f'{tag}: {cc_adv.stdout}')
+            self.assertTrue(json.loads(cc_adv.stdout)['flagged'], tag)
+
+        # 5c: Indented fenced Python code with inline comments given to both sides IS masked cleanly.
+        adapt_body = textwrap.dedent('''\
+            def adapt(record):
+                version = record.version
+                packet = record.packet
+                body = packet.data
+                output = body.value
+                return output
+        ''')
+        o_adapt = vault / 'o_adapt.py'
+        o_adapt.write_text(adapt_body + 'def only_oracle():\n    return 11\n')
+        c_adapt = vault / 'c_adapt.py'
+        c_adapt.write_text(adapt_body + 'def only_candidate():\n    return 22\n')
+        cc_adapt = self.run_kt('copy-check', '--candidate', str(c_adapt), '--oracle', str(o_adapt), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_adapt.returncode, 0, cc_adapt.stdout + cc_adapt.stderr)
+        self.assertFalse(json.loads(cc_adapt.stdout)['flagged'])
+
+        # 5d: Shared TypeScript interpolated template calls are cleanly masked from both fenced `ts` and `.ts` shared files.
+        ts_shared_body = (
+            'register(`route/${env}/alpha/${id}`);\n'
+            'register(`route/${env}/beta/${id}`);\n'
+            'register(`route/${env}/gamma/${id}`);\n'
+        )
+        ts_shared_file = vault / 'shared_routes.ts'
+        ts_shared_file.write_text(ts_shared_body)
+        o_ts = vault / 'o_routes.ts'
+        o_ts.write_text(ts_shared_body + 'export const oracleOnly = 1;\n')
+        c_ts = vault / 'c_routes.ts'
+        c_ts.write_text(ts_shared_body + 'export const candOnly = 2;\n')
+        for sf_ts in (adv_shared, ts_shared_file):
+            cc_ts = self.run_kt('copy-check', '--candidate', str(c_ts), '--oracle', str(o_ts), '--shared-file', str(sf_ts), '--json')
+            self.assertEqual(cc_ts.returncode, 0, f'{sf_ts.name}: {cc_ts.stdout}{cc_ts.stderr}')
+            self.assertFalse(json.loads(cc_ts.stdout)['flagged'], sf_ts.name)
+
+        # 5e: A complete verbatim shared dict is CLEAN, while appending a non-shared key stays FLAGGED.
+        o_dict = vault / 'o_dict.py'
+        o_dict.write_text('ORACLE_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3}\n')
+        c_dict = vault / 'c_dict.py'
+        c_dict.write_text('CAND_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3}\n')
+        cc_dict = self.run_kt('copy-check', '--candidate', str(c_dict), '--oracle', str(o_dict), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_dict.returncode, 0, cc_dict.stdout + cc_dict.stderr)
+        self.assertFalse(json.loads(cc_dict.stdout)['flagged'])
+
+        o_dict_extra = vault / 'o_dict_extra.py'
+        o_dict_extra.write_text('ORACLE_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3, "secret": 999}\n')
+        c_dict_extra = vault / 'c_dict_extra.py'
+        c_dict_extra.write_text('CAND_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3, "secret": 999}\n')
+        cc_dict_extra = self.run_kt('copy-check', '--candidate', str(c_dict_extra), '--oracle', str(o_dict_extra), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_dict_extra.returncode, 1)
+        self.assertTrue(json.loads(cc_dict_extra.stdout)['flagged'])
+
+        # 6. Spans never bridge across separate --shared-file boundaries.
+        sf_left = vault / 'sf_left.md'
+        sf_left.write_text('prefix {"alpha": 1,')
+        sf_right = vault / 'sf_right.md'
+        sf_right.write_text('"beta": 2, "gamma": 3, "delta": 4, "epsilon": 5}')
+        oracle_bridge = vault / 'oracle_bridge.py'
+        oracle_bridge.write_text('X = {"alpha": 1, "beta": 2, "gamma": 3, "delta": 4, "epsilon": 5}\n')
+        cand_bridge = vault / 'cand_bridge.py'
+        cand_bridge.write_text('Y = {"alpha": 1, "beta": 2, "gamma": 3, "delta": 4, "epsilon": 5}\n')
+        cc_bridge = self.run_kt(
+            'copy-check', '--candidate', str(cand_bridge), '--oracle', str(oracle_bridge),
+            '--shared-file', str(sf_left), '--shared-file', str(sf_right),
+            '--exact-limit', '6', '--norm-limit', '20', '--json',
+        )
+        self.assertEqual(cc_bridge.returncode, 1)
+        self.assertTrue(json.loads(cc_bridge.stdout)['flagged'])
+
+        # 7. Missing, empty-arg, zero-byte, or whitespace-only --shared-file / --request-file fails fast with exit 2.
+        zero_file = vault / 'zero.md'
+        zero_file.write_text('')
+        ws_file = vault / 'whitespace.md'
+        ws_file.write_text('   \t\n  \n')
+        for flag in ('--shared-file', '--request-file'):
+            for bad_sf in [str(vault / 'missing-shared.md'), '', '   ', str(zero_file), str(ws_file)]:
+                p_bad_cc = self.run_kt(
+                    'copy-check', '--candidate', str(cand), '--oracle', str(oracle_a),
+                    flag, bad_sf,
+                )
+                self.assertEqual(p_bad_cc.returncode, 2, f'copy-check {flag}={bad_sf!r}')
+                p_bad_og = self.run_kt(
+                    'oracle-grade',
+                    '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+                    '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+                    '--runner', f'{sys.executable} grade_runner.py', '--input-gen', f'{sys.executable} {gen}',
+                    '--repo', str(repo), '--files', 'grade_runner.py', '--oracle-files', str(oracle_a),
+                    flag, bad_sf,
+                )
+                self.assertEqual(p_bad_og.returncode, 2, f'oracle-grade {flag}={bad_sf!r}')
+
     def test_oracle_grade_v6_ts2_is_dirty_fail_before_pass_after(self) -> None:
         """Fail-before, pass-after on V6 ts2 (unregister then re-register field restores value but leaves isDirty true)."""
         repo = self.root / 'ts2_repo'
