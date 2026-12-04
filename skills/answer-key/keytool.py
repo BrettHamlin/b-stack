@@ -997,6 +997,16 @@ JS_SIMPLE_ESCAPES = {
 }
 
 
+def _combine_utf16_surrogates(text: str) -> str:
+    """Combine valid UTF-16 surrogate pairs (e.g. from JS/TS \\uD83D\\uDE00 escapes) into Unicode scalar values."""
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text
+    try:
+        return text.encode('utf-16', 'surrogatepass').decode('utf-16')
+    except UnicodeError:
+        return text
+
+
 def _decode_js_template_escapes(raw_inner: str) -> str:
     def _repl(m: re.Match[str]) -> str:
         seq = m.group(1)
@@ -1010,7 +1020,7 @@ def _decode_js_template_escapes(raw_inner: str) -> str:
         if seq.startswith('u') and len(seq) == 5:
             return chr(int(seq[1:], 16))
         return seq
-    return JS_TEMPLATE_ESC_RE.sub(_repl, raw_inner)
+    return _combine_utf16_surrogates(JS_TEMPLATE_ESC_RE.sub(_repl, raw_inner))
 
 
 def _str_candidate_in_request(candidate: str, request_text: str) -> bool:
@@ -1040,7 +1050,7 @@ def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
                 parsed = ast.literal_eval(val)
                 if not isinstance(parsed, str):
                     return False
-                inner = parsed
+                inner = _combine_utf16_surrogates(parsed)
             except Exception:
                 inner = raw_inner
         if _str_candidate_in_request(inner, request_text):
@@ -1125,16 +1135,22 @@ def _tokenize_code(
         all_in_request = True
         lit_count_total = 0
         last_lit_end = i
+        prev_was_lit = False
         while j < n:
             lit_j = _lit_at(j)
             if lit_j is not None:
                 lk, lv, nxt_j = lit_j
                 lit_count_total += 1
+                if prev_was_lit:
+                    # Implicitly concatenated adjacent literals (no separator op) are never masked.
+                    all_in_request = False
                 if all_in_request and not _literal_in_request(lk, lv, request_text):
                     all_in_request = False
+                prev_was_lit = True
                 j = nxt_j
                 last_lit_end = nxt_j
             elif toks[j][0] == 'OP' and toks[j][1] in LITERAL_CONTAINER_SEP_OPS:
+                prev_was_lit = False
                 j += 1
             else:
                 break

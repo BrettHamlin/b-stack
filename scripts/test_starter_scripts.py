@@ -13003,13 +13003,30 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_concat.returncode, 1)
         self.assertTrue(json.loads(cc_concat.stdout)['flagged'])
 
-        # 5. Escaped strings (\t), static TS templates (\${...} and \t vs actual tabs), and sentence-ending negative numbers (-101.) are masked cleanly (S3/S4).
+        mixed_concat_list = f'{json.dumps(req_names[0])} {json.dumps(req_names[1])}, ' + ', '.join(
+            json.dumps(n) for n in req_names[2:18]
+        )
+        oracle_mconcat = vault / 'oracle_mconcat.py'
+        oracle_mconcat.write_text(f'A = [{mixed_concat_list}]\n')
+        cand_mconcat = vault / 'cand_mconcat.py'
+        cand_mconcat.write_text(f'B = [{mixed_concat_list}]\n')
+        cc_mconcat = self.run_kt(
+            'copy-check', '--candidate', str(cand_mconcat), '--oracle', str(oracle_mconcat),
+            '--request-file', str(req_file), '--json',
+        )
+        self.assertEqual(cc_mconcat.returncode, 1)
+        self.assertTrue(json.loads(cc_mconcat.stdout)['flagged'])
+
+        # 5. Escaped strings (\t), static TS templates (\${...}, \t vs tabs, UTF-16 surrogates \uD83D\uDE00 vs 😀),
+        #    and sentence-ending negative numbers (-101.) are masked cleanly (S3/S4).
         esc_items = [f'col_{i:02d}\\tval' for i in range(1, 14)]
         esc_py = ', '.join(f'"{it}"' for it in esc_items)
         tpl_items = [f'\\${{tok_{i:02d}}}' for i in range(1, 14)]
         tpl_ts = ', '.join(f'`{it}`' for it in tpl_items)
         tab_tpl_items = [f'tab_{i:02d}\\tcell' for i in range(1, 14)]
         tab_tpl_ts = ', '.join(f'`{it}`' for it in tab_tpl_items)
+        sur_tpl_items = [f'emoji_{i:02d}\\uD83D\\uDE00' for i in range(1, 14)]
+        sur_tpl_ts = ', '.join(f'`{it}`' for it in sur_tpl_items)
         neg_nums = [-(101 + i) for i in range(12)]
         neg_py = ', '.join(str(n) for n in neg_nums)
         s34_req = vault / 's34_request.md'
@@ -13019,6 +13036,7 @@ class AnswerKeyTests(unittest.TestCase):
             '```\n'
             'Static templates: ' + ', '.join(f'`{it}`' for it in tpl_items) + '.\n'
             'Tab values: ' + ', '.join(f'tab_{i:02d}\tcell' for i in range(1, 14)) + '.\n'
+            'Emoji values: ' + ', '.join(f'emoji_{i:02d}\U0001F600' for i in range(1, 14)) + '.\n'
             + ' '.join(f'Include {n}.' for n in neg_nums) + '\n'
         )
         o_s34 = vault / 'oracle_s34.py'
@@ -13028,10 +13046,15 @@ class AnswerKeyTests(unittest.TestCase):
             f'export const SEPS = [{esc_py}];\n'
             f'export const TPL = [{tpl_ts}];\n'
             f'export const TAB_TPL = [{tab_tpl_ts}];\n'
+            f'export const SUR_TPL = [{sur_tpl_ts}];\n'
             f'export const NEG = [{neg_py}];\n'
         )
         o_tpl = vault / 'oracle_tpl.ts'
-        o_tpl.write_text(f'export const TPL = [{tpl_ts}];\nexport const TAB_TPL = [{tab_tpl_ts}];\n')
+        o_tpl.write_text(
+            f'export const TPL = [{tpl_ts}];\n'
+            f'export const TAB_TPL = [{tab_tpl_ts}];\n'
+            f'export const SUR_TPL = [{sur_tpl_ts}];\n'
+        )
         cc_s34 = self.run_kt(
             'copy-check', '--candidate', str(c_s34), '--oracle', str(o_s34), str(o_tpl),
             '--request-file', str(s34_req), '--json',
