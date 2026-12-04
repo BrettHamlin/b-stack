@@ -1033,7 +1033,10 @@ def _str_candidate_in_request(candidate: str, request_text: str) -> bool:
     return re.search(pre + re.escape(candidate) + suf, request_text) is not None
 
 
-def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
+JS_TS_SUFFIXES = frozenset({'.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'})
+
+
+def _literal_in_request(kind: str, val: str, request_text: str, suffix: str = '') -> bool:
     """Return True iff the literal token's value (or escaped source spelling) appears in the request text."""
     if not request_text:
         return False
@@ -1050,7 +1053,7 @@ def _literal_in_request(kind: str, val: str, request_text: str) -> bool:
                 parsed = ast.literal_eval(val)
                 if not isinstance(parsed, str):
                     return False
-                inner = _combine_utf16_surrogates(parsed)
+                inner = _combine_utf16_surrogates(parsed) if suffix.lower() in JS_TS_SUFFIXES else parsed
             except Exception:
                 inner = raw_inner
         if _str_candidate_in_request(inner, request_text):
@@ -1144,7 +1147,7 @@ def _tokenize_code(
                 if prev_was_lit:
                     # Implicitly concatenated adjacent literals (no separator op) are never masked.
                     all_in_request = False
-                if all_in_request and not _literal_in_request(lk, lv, request_text):
+                if all_in_request and not _literal_in_request(lk, lv, request_text, suffix):
                     all_in_request = False
                 prev_was_lit = True
                 j = nxt_j

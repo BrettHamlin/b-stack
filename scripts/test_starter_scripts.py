@@ -13027,6 +13027,7 @@ class AnswerKeyTests(unittest.TestCase):
         tab_tpl_ts = ', '.join(f'`{it}`' for it in tab_tpl_items)
         sur_tpl_items = [f'emoji_{i:02d}\\uD83D\\uDE00' for i in range(1, 14)]
         sur_tpl_ts = ', '.join(f'`{it}`' for it in sur_tpl_items)
+        sur_str_ts = ', '.join(f'"{it}"' for it in sur_tpl_items)
         neg_nums = [-(101 + i) for i in range(12)]
         neg_py = ', '.join(str(n) for n in neg_nums)
         s34_req = vault / 's34_request.md'
@@ -13047,6 +13048,7 @@ class AnswerKeyTests(unittest.TestCase):
             f'export const TPL = [{tpl_ts}];\n'
             f'export const TAB_TPL = [{tab_tpl_ts}];\n'
             f'export const SUR_TPL = [{sur_tpl_ts}];\n'
+            f'export const SUR_STR = [{sur_str_ts}];\n'
             f'export const NEG = [{neg_py}];\n'
         )
         o_tpl = vault / 'oracle_tpl.ts'
@@ -13054,6 +13056,7 @@ class AnswerKeyTests(unittest.TestCase):
             f'export const TPL = [{tpl_ts}];\n'
             f'export const TAB_TPL = [{tab_tpl_ts}];\n'
             f'export const SUR_TPL = [{sur_tpl_ts}];\n'
+            f'export const SUR_STR = [{sur_str_ts}];\n'
         )
         cc_s34 = self.run_kt(
             'copy-check', '--candidate', str(c_s34), '--oracle', str(o_s34), str(o_tpl),
@@ -13061,6 +13064,18 @@ class AnswerKeyTests(unittest.TestCase):
         )
         self.assertEqual(cc_s34.returncode, 0, cc_s34.stdout + cc_s34.stderr)
         self.assertFalse(json.loads(cc_s34.stdout)['flagged'])
+
+        # Python strings keep UTF-16 surrogates distinct from emoji, so copied Python surrogate tables stay flagged.
+        o_sur_py = vault / 'oracle_sur.py'
+        o_sur_py.write_text(f'A_SUR = [{sur_str_ts}]\n')
+        c_sur_py = vault / 'cand_sur.py'
+        c_sur_py.write_text(f'B_SUR = [{sur_str_ts}]\n')
+        cc_sur_py = self.run_kt(
+            'copy-check', '--candidate', str(c_sur_py), '--oracle', str(o_sur_py),
+            '--request-file', str(s34_req), '--json',
+        )
+        self.assertEqual(cc_sur_py.returncode, 1)
+        self.assertTrue(json.loads(cc_sur_py.stdout)['flagged'])
 
         # 6. Missing or empty --request-file fails fast with exit 2 on both copy-check and oracle-grade.
         for bad_req in [str(vault / 'does-not-exist.md'), '']:
