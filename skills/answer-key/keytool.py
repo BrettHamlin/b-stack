@@ -1077,6 +1077,37 @@ def _literal_in_request(kind: str, val: str, request_text: str, suffix: str = ''
     return False
 
 
+FENCED_CODE_BLOCK_RE = re.compile(
+    r'^(?P<fence>`{3,}|~{3,})[ \t]*(?P<lang>[A-Za-z0-9_.+-]*)[ \t]*\n(?P<body>[\s\S]*?)^(?P=fence)[ \t]*$',
+    re.MULTILINE,
+)
+
+FENCE_LANG_TO_SUFFIX = {
+    'py': '.py', 'python': '.py', 'python3': '.py', 'pyi': '.pyi',
+    'rb': '.rb', 'ruby': '.rb', 'sh': '.sh', 'bash': '.bash', 'zsh': '.zsh',
+    'yml': '.yml', 'yaml': '.yaml', 'toml': '.toml',
+    'ts': '.ts', 'typescript': '.ts', 'tsx': '.tsx',
+    'js': '.js', 'javascript': '.js', 'jsx': '.jsx', 'mjs': '.mjs', 'cjs': '.cjs',
+    'rs': '.rs', 'rust': '.rs', 'swift': '.swift', 'kt': '.kt', 'kotlin': '.kt', 'kts': '.kts',
+    'java': '.java', 'c': '.c', 'cc': '.cc', 'cpp': '.cpp', 'c++': '.cpp', 'go': '.go', 'cs': '.cs',
+}
+
+
+def _strip_shared_text_comments(text: str, suffix: str = '') -> str:
+    """Strip comments from code-typed shared files or fenced code blocks inside markdown shared files."""
+    ext = suffix.lower()
+    if ext in HASH_COMMENT_EXTS or ext in SLASH_COMMENT_EXTS:
+        return _strip_comments(text, ext)
+
+    def _strip_fence(m: re.Match[str]) -> str:
+        lang = (m.group('lang') or '').lower()
+        body = m.group('body')
+        block_suffix = FENCE_LANG_TO_SUFFIX.get(lang, '')
+        return '\n' + _strip_comments(body, block_suffix) + '\n'
+
+    return FENCED_CODE_BLOCK_RE.sub(_strip_fence, text)
+
+
 def _canon_shared_tok(kind: str, val: str, suffix: str = '') -> tuple[str, str]:
     """Canonicalize a token for verbatim shared-span matching (quote-style and bool/null spelling invariant)."""
     if kind == 'STR':
@@ -1113,7 +1144,8 @@ def _build_shared_span_index(
     seqs: list[list[tuple[str, str]]] = []
     idx: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]] = {}
     for s_idx, text in enumerate(shared_texts):
-        seq = [_canon_shared_tok(m.lastgroup or '', m.group()) for m in SHARED_TOKEN_RE.finditer(text)]
+        prepared = _strip_shared_text_comments(text)
+        seq = [_canon_shared_tok(m.lastgroup or '', m.group()) for m in SHARED_TOKEN_RE.finditer(prepared)]
         seqs.append(seq)
         for j in range(len(seq) - k + 1):
             idx.setdefault(tuple(seq[j:j + k]), []).append((s_idx, j))
@@ -1121,7 +1153,7 @@ def _build_shared_span_index(
 
 
 def _load_shared_texts(args: argparse.Namespace) -> list[str]:
-    """Load UTF-8 texts from --request-file (single alias) and repeatable --shared-file inputs."""
+    """Load non-blank UTF-8 texts from --request-file (single alias) and repeatable --shared-file inputs."""
     sources: list[tuple[str, str]] = []
     raw_req_file = getattr(args, 'request_file', None)
     if raw_req_file is not None:
@@ -1144,9 +1176,12 @@ def _load_shared_texts(args: argparse.Namespace) -> list[str]:
             continue
         seen_paths.add(resolved)
         try:
-            texts.append(p.read_text(encoding='utf-8'))
+            text = p.read_text(encoding='utf-8')
         except Exception as exc:
             raise ValueError(f'cannot read {label} file {p}: {exc}') from exc
+        if not text.strip():
+            raise ValueError(f'{label} file is empty: {p}')
+        texts.append(_strip_shared_text_comments(text, p.suffix))
     return texts
 
 
@@ -1163,7 +1198,7 @@ def _tokenize_code(
         dict[tuple[tuple[str, str], ...], list[tuple[int, int]]],
     ] | None = None,
     min_request_literal_run: int = 8,
-    min_shared_span: int = 6,
+    min_shared_span: int = 8,
 ) -> tuple[list[str], list[tuple[str, bool]]]:
     cleaned = _strip_comments(text, suffix)
     effective_tag = break_tag or 'B'
@@ -1196,7 +1231,12 @@ def _tokenize_code(
     min_run = max(3, min_request_literal_run)
     k_span = max(3, min_shared_span)
     n = len(toks)
-    masked = [False] * n
+    # Facet A masks flat `,`/`|` literal runs with a break sentinel.
+    # Facet B omits verbatim shared code/JSON spans WITHOUT inserting a break sentinel, so surrounding
+    # copied logic is never split into sub-threshold fragments by shared accessors or snippets.
+    lit_masked = [False] * n
+    protected_literal_run = [False] * n
+    span_omitted = [False] * n
 
     def _lit_at(pos: int) -> tuple[str, str, int] | None:
         """If toks[pos] starts a literal (STR, NUM, unary -NUM, or bool/null literal), return (kind, val, next_pos)."""
@@ -1210,8 +1250,8 @@ def _tokenize_code(
         return None
 
     # Facet A: Shared literal runs (flat `,`/`|`-separated literal runs inside 100%-shared literal+container runs).
-    # If ANY literal in a contiguous literal+container run does NOT appear in combined_shared_text (e.g. a mixed
-    # answer map, bool/null map, implicit string concat, or copied literal table), NEVER mask any part of that run.
+    # Any literal+container run of length >= min_run that Facet A leaves unmasked (mixed non-shared literals,
+    # bool/null answer tables, implicit string concatenation, or nested short tuples) is protected from Facet B.
     i = 0
     while i < n:
         lit0 = _lit_at(i)
@@ -1242,6 +1282,7 @@ def _tokenize_code(
             else:
                 break
 
+        any_flat_masked = False
         if all_in_shared and lit_count_total >= 2 and (last_lit_end - i) >= min_run:
             p = i
             while p < last_lit_end:
@@ -1258,30 +1299,41 @@ def _tokenize_code(
                         q = lit_next[2]
                         sub_end = q
                     if sub_lits >= 2 and (sub_end - p) >= min_run:
+                        any_flat_masked = True
                         for r in range(p, sub_end):
-                            masked[r] = True
+                            lit_masked[r] = True
                     p = sub_end
                     continue
                 p += 1
+        if lit_count_total >= 2 and (last_lit_end - i) >= min_run:
+            # Protect any unmasked portion of the enclosing literal+container run (including adjacent
+            # container delimiters) so Facet B never bypasses mixed-table, implicit-concat, or short-tuple safeguards.
+            start_p = i
+            while start_p > 0 and toks[start_p - 1][0] == 'OP' and toks[start_p - 1][1] in LITERAL_CONTAINER_SEP_OPS:
+                start_p -= 1
+            end_p = last_lit_end
+            while end_p < n and toks[end_p][0] == 'OP' and toks[end_p][1] in LITERAL_CONTAINER_SEP_OPS:
+                end_p += 1
+            for r in range(start_p, end_p):
+                if not lit_masked[r]:
+                    protected_literal_run[r] = True
         i = last_lit_end
 
-    # Facet B: Contiguous structured token spans given verbatim to both sides in any shared file
-    # (e.g. JSON schemas, entry-point signatures, runner-protocol envelopes, shared smoke fixtures).
-    # Requires >= k_span exact canonical tokens containing both OP and non-OP tokens, and never matches
-    # across implicit string concatenation or break sentinels.
+    # Facet B: Contiguous structured token spans (>= k_span) given verbatim to both sides in any shared file.
+    # Omitted without inserting a break sentinel so surrounding copied logic remains contiguous, and never
+    # applied inside a protected literal+container run or across implicit string concatenation.
     seqs, span_idx = (
         shared_span_index if shared_span_index is not None else _build_shared_span_index(all_shared_texts, k_span)
     )
     if span_idx and n >= k_span:
         ctoks: list[tuple[str, str]] = []
         for idx_t, (k0, v0, _) in enumerate(toks):
-            if k0 == 'BREAK':
-                ctoks.append(('BREAK', v0))
+            if k0 == 'BREAK' or protected_literal_run[idx_t]:
+                ctoks.append(('BREAK', f'PROTECTED:{idx_t}'))
             elif k0 == 'STR' and (
                 (idx_t > 0 and toks[idx_t - 1][0] == 'STR')
                 or (idx_t + 1 < n and toks[idx_t + 1][0] == 'STR')
             ):
-                # Adjacent string literals (implicit concatenation) are not standalone shared strings.
                 ctoks.append(('BREAK', f'IMPLICIT_STR:{idx_t}'))
             else:
                 ctoks.append(_canon_shared_tok(k0, v0, suffix))
@@ -1308,19 +1360,21 @@ def _tokenize_code(
                 span = ctoks[pos:pos + ln]
                 if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
                     for r in range(pos, pos + ln):
-                        masked[r] = True
+                        span_omitted[r] = True
 
     raw: list[str] = []
     norm: list[tuple[str, bool]] = []
     p = 0
     while p < n:
-        if masked[p]:
-            while p < n and masked[p]:
+        if lit_masked[p]:
+            while p < n and lit_masked[p]:
                 p += 1
             bt = f'\x00{effective_tag}:R{break_idx}'
             break_idx += 1
             raw.append(bt)
             norm.append((bt, False))
+        elif span_omitted[p]:
+            p += 1
         else:
             raw.append(toks[p][1])
             norm.append(toks[p][2])
@@ -1345,7 +1399,7 @@ def check_oracle_copy(
     mask_list = masks or []
     forbidden_list = forbidden or []
     min_req_lit_run = max(3, min(8, exact_limit, norm_limit))
-    min_shared_span = max(3, min(6, exact_limit, norm_limit))
+    min_shared_span = max(3, min(8, exact_limit, norm_limit))
     all_shared_texts = [t for t in ([request_text] if request_text else []) + list(shared_texts or []) if t]
     span_index = _build_shared_span_index(all_shared_texts, min_shared_span) if all_shared_texts else None
     oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]]]] = []
