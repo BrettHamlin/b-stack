@@ -13126,6 +13126,7 @@ class AnswerKeyTests(unittest.TestCase):
             '- Input: `{"cases": [{"layer": "...", "input": { ... }}]}` on stdin.\n'
             '- Output: `{"status": "ok", "results": [{"ok": true, "value": ...}]}` on stdout.\n'
             '```python\n'
+            'value = evaluate_case(case["input"])  # evaluate\n'
             'out_results.append({"ok": True, "value": value})  # per-case envelope\n'
             'json.dump({"status": "ok", "results": out_results}, sys.stdout)  # response\n'
             'sys.stdout.write("\\n")\n'
@@ -13281,23 +13282,31 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(cc_logic_clean.returncode, 0, cc_logic_clean.stdout + cc_logic_clean.stderr)
         self.assertFalse(json.loads(cc_logic_clean.stdout)['flagged'])
 
-        # 5. Regression: short shared accessors do NOT hide copied arithmetic logic; literal-run safeguards
-        # (mixed row tables, implicit string concat, nested short tuples) stay enforced; commented fenced code is masked.
+        # 5. Regression: short & medium shared accessors and variable renames do NOT hide copied logic;
+        # literal-run safeguards stay enforced; indented commented fences & TS interpolated templates ARE masked.
         adv_shared = vault / 'adv_shared.md'
         adv_shared.write_text(textwrap.dedent('''\
-            Accessors: `case["input"]["amount"]` and `case["input"]["units"]`.
+            Accessors: `case["input"]["amount"]`, `case["input"]["units"]`, `case["payload"][0]["amount"]`,
+            `case["payload"][0]["units"]`, and `lookup(record.payload["value"])`.
             Row schema: `["preview", "apply", "check", "report", "sync", ...]`
             Directions: `("north", "east")` and `("south", "west")`.
-            ```python
-            def adapt(record):  # entry comment
-                version = record.version  # step 1
-                packet = record.packet  # step 2
-                body = packet.data  # step 3
-                output = body.value  # step 4
-                return output  # done
-            ```
+            1. Use the adapter:
+               ```python
+               def adapt(record):  # entry comment
+                   version = record.version  # step 1
+                   packet = record.packet  # step 2
+                   body = packet.data  # step 3
+                   output = body.value  # step 4
+                   return output  # done
+               ```
+            2. Register routes:
+               ```ts
+               register(`route/${env}/alpha/${id}`);
+               register(`route/${env}/beta/${id}`);
+               register(`route/${env}/gamma/${id}`);
+               ```
         '''))
-        # 5a: Copied formula using 7-token shared accessors stays FLAGGED.
+        # 5a: Copied formulas using 7-token or 10-token shared accessors stay FLAGGED.
         o_acc = vault / 'o_acc.py'
         o_acc.write_text('def calc_a(case):\n    return (case["input"]["amount"] * 37 + case["input"]["units"] * 19) % 211\n')
         c_acc = vault / 'c_acc.py'
@@ -13305,6 +13314,33 @@ class AnswerKeyTests(unittest.TestCase):
         cc_acc = self.run_kt('copy-check', '--candidate', str(c_acc), '--oracle', str(o_acc), '--shared-file', str(adv_shared), '--json')
         self.assertEqual(cc_acc.returncode, 1)
         self.assertTrue(json.loads(cc_acc.stdout)['flagged'])
+
+        o_acc10 = vault / 'o_acc10.py'
+        o_acc10.write_text('def calc_a(case):\n    return (case["payload"][0]["amount"] * 37 + case["payload"][0]["units"] * 19) % 211\n')
+        c_acc10 = vault / 'c_acc10.py'
+        c_acc10.write_text('def calc_b(case):\n    return (case["payload"][0]["amount"] * 37 + case["payload"][0]["units"] * 19) % 211\n')
+        cc_acc10 = self.run_kt('copy-check', '--candidate', str(c_acc10), '--oracle', str(o_acc10), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_acc10.returncode, 1)
+        self.assertTrue(json.loads(cc_acc10.stdout)['flagged'])
+
+        # 5a-rename: Renaming a variable around a shared call MUST NOT break normalized detection of copied logic.
+        o_ren = vault / 'o_ren.py'
+        o_ren.write_text(textwrap.dedent('''\
+            def score_a(record, scale):
+                base = (record.weight * 17 + scale * 13) % 251
+                mid = lookup(record.payload["value"])
+                return (base * 29 + mid * 7 + scale) % 997
+        '''))
+        c_ren = vault / 'c_ren.py'
+        c_ren.write_text(textwrap.dedent('''\
+            def score_b(row, factor):
+                first = (row.weight * 17 + factor * 13) % 251
+                found = lookup(row.payload["value"])
+                return (first * 29 + found * 7 + factor) % 997
+        '''))
+        cc_ren = self.run_kt('copy-check', '--candidate', str(c_ren), '--oracle', str(o_ren), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_ren.returncode, 1)
+        self.assertTrue(json.loads(cc_ren.stdout)['flagged'])
 
         # 5b: Mixed two-row table, implicit concat, and nested short tuples stay FLAGGED.
         for tag, o_src, c_src in [
@@ -13332,7 +13368,7 @@ class AnswerKeyTests(unittest.TestCase):
             self.assertEqual(cc_adv.returncode, 1, f'{tag}: {cc_adv.stdout}')
             self.assertTrue(json.loads(cc_adv.stdout)['flagged'], tag)
 
-        # 5c: Fenced Python code with inline comments given to both sides IS masked cleanly.
+        # 5c: Indented fenced Python code with inline comments given to both sides IS masked cleanly.
         adapt_body = textwrap.dedent('''\
             def adapt(record):
                 version = record.version
@@ -13348,6 +13384,23 @@ class AnswerKeyTests(unittest.TestCase):
         cc_adapt = self.run_kt('copy-check', '--candidate', str(c_adapt), '--oracle', str(o_adapt), '--shared-file', str(adv_shared), '--json')
         self.assertEqual(cc_adapt.returncode, 0, cc_adapt.stdout + cc_adapt.stderr)
         self.assertFalse(json.loads(cc_adapt.stdout)['flagged'])
+
+        # 5d: Shared TypeScript interpolated template calls are cleanly masked from both fenced `ts` and `.ts` shared files.
+        ts_shared_body = (
+            'register(`route/${env}/alpha/${id}`);\n'
+            'register(`route/${env}/beta/${id}`);\n'
+            'register(`route/${env}/gamma/${id}`);\n'
+        )
+        ts_shared_file = vault / 'shared_routes.ts'
+        ts_shared_file.write_text(ts_shared_body)
+        o_ts = vault / 'o_routes.ts'
+        o_ts.write_text(ts_shared_body + 'export const oracleOnly = 1;\n')
+        c_ts = vault / 'c_routes.ts'
+        c_ts.write_text(ts_shared_body + 'export const candOnly = 2;\n')
+        for sf_ts in (adv_shared, ts_shared_file):
+            cc_ts = self.run_kt('copy-check', '--candidate', str(c_ts), '--oracle', str(o_ts), '--shared-file', str(sf_ts), '--json')
+            self.assertEqual(cc_ts.returncode, 0, f'{sf_ts.name}: {cc_ts.stdout}{cc_ts.stderr}')
+            self.assertFalse(json.loads(cc_ts.stdout)['flagged'], sf_ts.name)
 
         # 6. Spans never bridge across separate --shared-file boundaries.
         sf_left = vault / 'sf_left.md'
