@@ -1101,7 +1101,8 @@ def _literal_in_request(kind: str, val: str, request_text: str, suffix: str = ''
 
 
 FENCED_CODE_BLOCK_RE = re.compile(
-    r'^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*(?P<lang>[A-Za-z0-9_.+-]*)[ \t]*\n(?P<body>[\s\S]*?)^[ \t]*(?P=fence)[ \t]*$',
+    r'^[ \t]*(?P<fence>(?P<fchar>`|~)(?P=fchar){2,})[ \t]*(?P<lang>[A-Za-z0-9_.+-]*)[ \t]*\n'
+    r'(?P<body>[\s\S]*?)^[ \t]*(?P=fence)(?P=fchar)*[ \t]*$',
     re.MULTILINE,
 )
 
@@ -1297,8 +1298,39 @@ def _tokenize_code_with_shared_flags(
             return ('NUM', '-' + toks[pos + 1][1], pos + 2)
         return None
 
+    seqs, span_idx = (
+        shared_span_index if shared_span_index is not None else _build_shared_span_index(all_shared_entries, k_span)
+    )
+
+    def _run_verbatim_in_shared(lo: int, hi: int) -> bool:
+        """Return True iff the entire contiguous slice toks[lo:hi] (>= k_span, no BREAK/implicit concat)
+        appears verbatim in a single shared file."""
+        run_len = hi - lo
+        if not span_idx or run_len < k_span:
+            return False
+        run_ctoks: list[tuple[str, str]] = []
+        for idx_t in range(lo, hi):
+            k0, v0, _ = toks[idx_t]
+            if k0 == 'BREAK':
+                return False
+            if k0 == 'STR' and (
+                (idx_t > lo and toks[idx_t - 1][0] == 'STR')
+                or (idx_t + 1 < hi and toks[idx_t + 1][0] == 'STR')
+            ):
+                return False
+            run_ctoks.append(_canon_shared_tok(k0, v0, suffix))
+        hits = span_idx.get(tuple(run_ctoks[:k_span]))
+        if not hits:
+            return False
+        for s_idx, j in hits:
+            sseq = seqs[s_idx]
+            if j + run_len <= len(sseq) and sseq[j:j + run_len] == run_ctoks:
+                return True
+        return False
+
     # Facet A: Shared literal runs (flat `,`/`|`-separated literal runs inside 100%-shared literal+container runs).
-    # Any unmasked portion of a literal+container run of length >= min_run is protected from Facet B.
+    # Any unmasked portion of a literal+container run of length >= min_run is protected from Facet B unless the
+    # entire maximal literal+container run [i, last_lit_end) appears verbatim as one contiguous span in a shared file.
     i = 0
     while i < n:
         lit0 = _lit_at(i)
@@ -1350,7 +1382,7 @@ def _tokenize_code_with_shared_flags(
                     p = sub_end
                     continue
                 p += 1
-        if lit_count_total >= 2 and (last_lit_end - i) >= min_run:
+        if lit_count_total >= 2 and (last_lit_end - i) >= min_run and not _run_verbatim_in_shared(i, last_lit_end):
             start_p = i
             while start_p > 0 and toks[start_p - 1][0] == 'OP' and toks[start_p - 1][1] in LITERAL_CONTAINER_SEP_OPS:
                 start_p -= 1
@@ -1362,12 +1394,9 @@ def _tokenize_code_with_shared_flags(
                     protected_literal_run[r] = True
         i = last_lit_end
 
-    # Facet B: Mark tokens belonging to verbatim shared structured spans (>= k_span, default exact_limit=16).
+    # Facet B: Mark tokens belonging to verbatim shared structured spans (>= k_span, default 12).
     # Tokens stay in place (no deletion or break sentinel) so identifier renames never desynchronize normalized
     # matching and short shared accessors never hide copied logic.
-    seqs, span_idx = (
-        shared_span_index if shared_span_index is not None else _build_shared_span_index(all_shared_entries, k_span)
-    )
     if span_idx and n >= k_span:
         ctoks: list[tuple[str, str]] = []
         for idx_t, (k0, v0, _) in enumerate(toks):

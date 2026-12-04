@@ -13298,12 +13298,16 @@ class AnswerKeyTests(unittest.TestCase):
                    body = packet.data  # step 3
                    output = body.value  # step 4
                    return output  # done
-               ```
+               ````
             2. Register routes:
                ```ts
                register(`route/${env}/alpha/${id}`);
                register(`route/${env}/beta/${id}`);
                register(`route/${env}/gamma/${id}`);
+               ```
+            3. Default config:
+               ```python
+               {"host": "localhost", "port": 8080, "secure": False, "retries": 3}
                ```
         '''))
         # 5a: Copied formulas using 7-token or 10-token shared accessors stay FLAGGED.
@@ -13401,6 +13405,23 @@ class AnswerKeyTests(unittest.TestCase):
             cc_ts = self.run_kt('copy-check', '--candidate', str(c_ts), '--oracle', str(o_ts), '--shared-file', str(sf_ts), '--json')
             self.assertEqual(cc_ts.returncode, 0, f'{sf_ts.name}: {cc_ts.stdout}{cc_ts.stderr}')
             self.assertFalse(json.loads(cc_ts.stdout)['flagged'], sf_ts.name)
+
+        # 5e: A complete verbatim shared dict is CLEAN, while appending a non-shared key stays FLAGGED.
+        o_dict = vault / 'o_dict.py'
+        o_dict.write_text('ORACLE_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3}\n')
+        c_dict = vault / 'c_dict.py'
+        c_dict.write_text('CAND_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3}\n')
+        cc_dict = self.run_kt('copy-check', '--candidate', str(c_dict), '--oracle', str(o_dict), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_dict.returncode, 0, cc_dict.stdout + cc_dict.stderr)
+        self.assertFalse(json.loads(cc_dict.stdout)['flagged'])
+
+        o_dict_extra = vault / 'o_dict_extra.py'
+        o_dict_extra.write_text('ORACLE_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3, "secret": 999}\n')
+        c_dict_extra = vault / 'c_dict_extra.py'
+        c_dict_extra.write_text('CAND_CFG = {"host": "localhost", "port": 8080, "secure": False, "retries": 3, "secret": 999}\n')
+        cc_dict_extra = self.run_kt('copy-check', '--candidate', str(c_dict_extra), '--oracle', str(o_dict_extra), '--shared-file', str(adv_shared), '--json')
+        self.assertEqual(cc_dict_extra.returncode, 1)
+        self.assertTrue(json.loads(cc_dict_extra.stdout)['flagged'])
 
         # 6. Spans never bridge across separate --shared-file boundaries.
         sf_left = vault / 'sf_left.md'
