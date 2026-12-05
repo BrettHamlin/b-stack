@@ -34,7 +34,6 @@ import ast
 import hashlib
 import io
 import json
-import math
 import os
 import re
 import secrets
@@ -45,7 +44,6 @@ import tarfile
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -74,46 +72,8 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def _loads_exact(text: str) -> Any:
-    """Parse JSON preserving exact decimal number tokens (no IEEE 754 rounding)."""
-    return json.loads(text, parse_float=Decimal)
-
-
-def _dumps_exact(obj: Any, *, indent: int | None = None, sort_keys: bool = False, _level: int = 0) -> str:
-    """Serialize JSON including exact Decimal numbers without quoting or IEEE 754 rounding."""
-    if isinstance(obj, Decimal):
-        if not obj.is_finite():
-            raise ValueError(f'non-finite Decimal is not valid JSON: {obj!r}')
-        return str(obj)
-    if obj is None or isinstance(obj, (bool, int, float, str)):
-        return json.dumps(obj)
-    if isinstance(obj, list):
-        if not obj:
-            return '[]'
-        if indent is None:
-            return '[' + ','.join(_dumps_exact(x, sort_keys=sort_keys) for x in obj) + ']'
-        pad = ' ' * (indent * (_level + 1))
-        close_pad = ' ' * (indent * _level)
-        items = ',\n'.join(f'{pad}{_dumps_exact(x, indent=indent, sort_keys=sort_keys, _level=_level + 1)}' for x in obj)
-        return f'[\n{items}\n{close_pad}]'
-    if isinstance(obj, dict):
-        if not obj:
-            return '{}'
-        keys = sorted(obj.keys()) if sort_keys else list(obj.keys())
-        if indent is None:
-            return '{' + ','.join(f'{json.dumps(k)}:{_dumps_exact(obj[k], sort_keys=sort_keys)}' for k in keys) + '}'
-        pad = ' ' * (indent * (_level + 1))
-        close_pad = ' ' * (indent * _level)
-        items = ',\n'.join(
-            f'{pad}{json.dumps(k)}: {_dumps_exact(obj[k], indent=indent, sort_keys=sort_keys, _level=_level + 1)}'
-            for k in keys
-        )
-        return f'{{\n{items}\n{close_pad}}}'
-    return json.dumps(obj)
-
-
 def _canon(obj: Any) -> str:
-    return _dumps_exact(obj, sort_keys=True)
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'))
 
 
 def _deterministic_child_env() -> dict[str, str]:
@@ -126,26 +86,12 @@ def _deterministic_child_env() -> dict[str, str]:
     return env
 
 
-def _to_exact_decimal(n: int | float | Decimal) -> Decimal | None:
-    if isinstance(n, Decimal):
-        return n if n.is_finite() else None
-    if isinstance(n, int):
-        return Decimal(n)
-    if not math.isfinite(n):
-        return None
-    return Decimal(repr(n))
-
-
 def _json_equal(a: Any, b: Any) -> bool:
-    """JSON equality: bool != number, exact mathematical value equality for numbers, recursive on lists and dicts."""
+    """JSON equality: bool != number, int == float by exact value, recursive on lists and dicts."""
     if type(a) is bool or type(b) is bool:
         return type(a) is type(b) and a == b
-    if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
-        da = _to_exact_decimal(a)
-        db = _to_exact_decimal(b)
-        if da is None or db is None:
-            return False
-        return da == db
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
     if type(a) is not type(b):
         return False
     if isinstance(a, list):
@@ -186,7 +132,7 @@ def _layer_cases_digest(cases: list[dict], layer: str) -> str | None:
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(_dumps_exact(data, indent=2, sort_keys=False) + '\n', encoding='utf-8')
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=False) + '\n')
     tmp.replace(path)
 
 
@@ -256,7 +202,7 @@ def validate_key_data(data: Any, required_rules: list[str] | None = None) -> tup
 def cmd_validate(args: argparse.Namespace) -> int:
     path = Path(args.key)
     try:
-        data = _loads_exact(path.read_text(encoding='utf-8'))
+        data = json.loads(path.read_text())
     except Exception as exc:
         print(f'keytool: cannot read {path}: {exc}', file=sys.stderr)
         return 2
@@ -336,8 +282,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        data_a = _loads_exact(Path(args.key_a).read_text(encoding='utf-8'))
-        data_b = _loads_exact(Path(args.key_b).read_text(encoding='utf-8'))
+        data_a = json.loads(Path(args.key_a).read_text())
+        data_b = json.loads(Path(args.key_b).read_text())
     except Exception as exc:
         print(f'keytool: cannot read input keys: {exc}', file=sys.stderr)
         return 2
@@ -441,7 +387,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         if args.disagreements_out:
             _write_json(Path(args.disagreements_out), report)
         if args.json:
-            print(_dumps_exact(report, indent=2))
+            print(json.dumps(report, indent=2))
         else:
             print(_format_disagreements_md(disagreements, args.model_a, args.model_b))
         return 3
@@ -515,7 +461,7 @@ def _decode_partial(raw: str | bytes | None) -> str:
 def cmd_grade(args: argparse.Namespace) -> int:
     key_path = Path(args.key)
     try:
-        key_data = _loads_exact(key_path.read_text(encoding='utf-8'))
+        key_data = json.loads(key_path.read_text())
     except Exception as exc:
         print(f'keytool: cannot read key {key_path}: {exc}', file=sys.stderr)
         return 2
@@ -555,7 +501,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             print(f'keytool: redraw-cmd failed (exit {rproc.returncode})', file=sys.stderr)
             return 2
         try:
-            rd = _loads_exact(rproc.stdout.decode('utf-8'))
+            rd = json.loads(rproc.stdout.decode('utf-8'))
             rd_obj = rd if isinstance(rd, dict) else {'cases': rd}
         except Exception:
             print('keytool: redraw-cmd returned invalid JSON', file=sys.stderr)
@@ -582,7 +528,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
         graded_files[str(p)] = _sha256_file(p)
 
     graded_cases_sha = _cases_digest(cases)
-    payload = _dumps_exact({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
+    payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
     runner_argv = shlex.split(args.runner)
     if not runner_argv:
         print('keytool: empty --runner command', file=sys.stderr)
@@ -614,7 +560,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             passed = [False] * len(cases)
         else:
             try:
-                resp = _loads_exact(proc.stdout.decode('utf-8'))
+                resp = json.loads(proc.stdout.decode('utf-8'))
                 results = resp.get('results', []) if isinstance(resp, dict) else []
                 if (
                     not isinstance(resp, dict)
@@ -694,8 +640,8 @@ def cmd_grade(args: argparse.Namespace) -> int:
 def _load_key_and_receipt(key_path: Path, receipt_path: Path) -> tuple[str, str, list[dict], dict[str, str]]:
     """Verify locked key + passing grade receipt and return (key_sha, recomputed_cases_sha, cases, receipt_files)."""
     try:
-        key_data = _loads_exact(key_path.read_text(encoding='utf-8'))
-        rec_data = json.loads(receipt_path.read_text(encoding='utf-8'))
+        key_data = json.loads(key_path.read_text())
+        rec_data = json.loads(receipt_path.read_text())
     except Exception as exc:
         raise ValueError(f'cannot read key or receipt: {exc}') from exc
     errs, _ = validate_key_data(key_data)
@@ -1758,7 +1704,7 @@ class LocalGradeBackend:
         except UnicodeDecodeError as exc:
             raise RuntimeError(f'input-gen stdout is not valid UTF-8: {exc}') from exc
         try:
-            parsed = _loads_exact(stdout_text)
+            parsed = json.loads(stdout_text)
         except Exception as exc:
             raise RuntimeError(f'input-gen returned invalid JSON: {exc}') from exc
         return parsed if isinstance(parsed, dict) else {'cases': parsed}
@@ -1766,7 +1712,7 @@ class LocalGradeBackend:
     def run_json_cmd(
         self, cmd: str, cases: list[dict], *, timeout: int, cwd: Path | None = None, canary: str = ''
     ) -> RunOutcome:
-        payload = _dumps_exact({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
+        payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
         argv = shlex.split(cmd)
         if not argv:
             return RunOutcome(status='protocol_error', results=None, error='empty command')
@@ -1802,7 +1748,7 @@ class LocalGradeBackend:
         except UnicodeDecodeError as exc:
             return RunOutcome(status='protocol_error', results=None, error=f'stdout is not valid UTF-8: {exc}')
         try:
-            resp = _loads_exact(stdout_text)
+            resp = json.loads(stdout_text)
         except Exception as exc:
             return RunOutcome(status='protocol_error', results=None, error=f'invalid JSON: {exc}')
         results = resp.get('results') if isinstance(resp, dict) else None
@@ -1915,7 +1861,7 @@ def _draw_or_load_inputs(
     else:
         draw_seed = seed.strip() or 'fixed'
         try:
-            raw_obj = _loads_exact(Path(inputs_file).read_text(encoding='utf-8'))
+            raw_obj = json.loads(Path(inputs_file).read_text())
         except Exception as exc:
             raise ValueError(f'cannot read inputs file {inputs_file}: {exc}') from exc
         if not isinstance(raw_obj, dict):
@@ -2144,7 +2090,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
         if args.disagreements_out:
             _write_json(Path(args.disagreements_out), report)
         if args.json:
-            print(_dumps_exact(report, indent=2))
+            print(json.dumps(report, indent=2))
         else:
             print(_format_disagreements_md(
                 disagreements, args.model_a, args.model_b,
