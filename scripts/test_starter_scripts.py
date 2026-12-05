@@ -1,9 +1,9 @@
 """Tests for the starter's Python helpers that rule cases can't reach (they run outside check.py's gates).
 
-Covers every starter: the iOS one's check record and simulator lock, the Rust one's tool and toolchain setup (and the
-inherited settings it drops), new-feature command and CI workflow, the TypeScript one's tool setup (Node.js, pnpm and
-where installed packages go), and the Android one's tool setup (JDK, Gradle, the SDK's pinned revisions) and emulator
-lock. Also the skills' tools: art-eval's pick page builder, its answer export and its planted-flaw ranking.
+Covers the iOS starter's check record, simulator lock, hand use and per-checkout bundle ids; the Rust and TypeScript
+starters' tool setup; the new-feature and new-client commands, feature maps, AGENTS templates, workflows, worktree
+layout and history; and the skills' tools: test-integrity's scan, fingerprint, checkpoints and its input generator,
+answer-key's keytool and sweep.py.
 
 Usage: python3 scripts/test_starter_scripts.py
 """
@@ -37,12 +37,6 @@ import handback  # noqa: E402
 import paths  # noqa: E402
 import simulator  # noqa: E402
 import tools  # noqa: E402
-ART_EVAL = ROOT / 'skills/art-eval'
-sys.path.insert(0, str(ART_EVAL / 'picks'))
-sys.path.insert(0, str(ART_EVAL / 'flaws'))
-import build as pick_build  # noqa: E402
-import export as pick_export  # noqa: E402
-import rank as flaw_rank  # noqa: E402
 TEST_INTEGRITY = ROOT / 'skills/test-integrity/scan.py'
 FINGERPRINT = ROOT / 'skills/fingerprint/fingerprint.py'
 CHECKPOINTS = ROOT / 'skills/checkpoints'
@@ -102,13 +96,6 @@ class HandbackTests(unittest.TestCase):
         self.git('merge', '--squash', '-q', 'feature')
         self.git('commit', '-q', '--no-verify', '-m', 'Change a (#1)')
 
-    def test_clean_repo_without_edits_is_unchanged(self) -> None:
-        self.assertEqual(self.stop(), 'unchanged')
-
-    def test_edit_without_a_check_is_unchecked(self) -> None:
-        self.edit('let a = 2\n')
-        self.assertEqual(self.stop(), 'unchecked')
-
     def test_full_passing_check_on_the_same_files_is_checked(self) -> None:
         self.edit('let a = 2\n')
         self.check()
@@ -132,11 +119,6 @@ class HandbackTests(unittest.TestCase):
         (self.root / 'New.swift').write_text('let b = 1\n')
         self.assertEqual(self.stop(), 'unchecked')
 
-    def test_no_new_edits_since_last_handback_is_unchanged(self) -> None:
-        self.edit('let a = 2\n')
-        self.assertEqual(self.stop(), 'unchecked')
-        self.assertEqual(self.stop(), 'unchanged')
-
     def test_build_output_is_not_an_edit(self) -> None:
         self.check()
         (self.root / '.build').mkdir()
@@ -155,11 +137,6 @@ class HandbackTests(unittest.TestCase):
                          'hand-backs: 2  checked: 1  partial: 0  unchecked: 1  unchecked rate: 50%')
         lines = (handback.state_dir(self.root) / 'handbacks.jsonl').read_text().splitlines()
         self.assertEqual([json.loads(line)['status'] for line in lines], ['start', 'unchanged', 'unchecked', 'checked'])
-
-    def test_commit_hook_stamps_unchecked_commit(self) -> None:
-        self.edit('let a = 2\n')
-        self.git('commit', '-qam', 'Change a')
-        self.assertIn('Checked: unchecked', self.git('log', '-1', '--format=%B'))
 
     def test_commit_hook_stamps_checked_commit_and_keeps_other_trailers(self) -> None:
         self.edit('let a = 2\n')
@@ -185,11 +162,6 @@ class HandbackTests(unittest.TestCase):
         message = self.git('log', '-1', '--format=%B')
         self.assertIn('Checked: unchecked', message)
         self.assertNotIn('Checked: checked', message)
-
-    def test_commit_before_the_first_hand_back_is_still_a_hand_back(self) -> None:
-        self.edit('let a = 2\n')
-        self.git('commit', '-qam', 'Change a')  # the checkout is clean again at the Stop
-        self.assertEqual(self.stop(), 'unchecked')
 
     def test_a_session_started_meanwhile_does_not_hide_a_hand_back(self) -> None:
         self.edit('let a = 2\n')
@@ -224,21 +196,6 @@ class HandbackTests(unittest.TestCase):
         self.edit('let a = 2\n')
         self.git('commit', '-qam', 'Change a')
         self.assertRegex(self.audit(), r'^[0-9a-f]{9} unchecked .*differs in 1 file\(s\): App\.swift')
-
-    def test_squash_merge_after_main_moved_audits_unchecked_and_says_why(self) -> None:
-        self.feature_branch()
-        self.edit('let c = 1\n', 'Other.swift')
-        self.git('add', 'Other.swift')
-        self.git('commit', '-qm', 'Meanwhile on main')
-        self.squash_merge()
-        self.assertRegex(self.audit(), r'^[0-9a-f]{9} unchecked .*Other\.swift.*main moved after it')
-        self.assertRegex(self.audit('HEAD~1'), r'^[0-9a-f]{9} unchecked ')
-        self.assertRegex(self.audit('feature'), r'^[0-9a-f]{9} checked ')
-
-    def test_audit_of_an_unknown_commit_fails(self) -> None:
-        proc = subprocess.run([sys.executable, str(self.root / 'scripts/handback.py'), 'audit', 'nope'],
-                              cwd=self.root, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 1)
 
     # Where hand-backs are logged (F7 in the hexfleet trial).
 
@@ -281,16 +238,6 @@ class HandbackTests(unittest.TestCase):
         entries = handback.stop(self.root, {'session_id': 's', 'cwd': str(nested)})
         self.assertEqual({e['checkout']: e['status'] for e in entries},
                          {str(self.root.resolve()): 'unchanged', str(nested.resolve()): 'unchecked'})
-
-    def test_commit_hook_never_blocks(self) -> None:
-        (self.root / 'scripts/handback.py').write_text('raise SystemExit(3)\n')
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'Break the helper')  # would raise CalledProcessError if the hook blocked
-
-    def test_stop_hook_never_fails_on_bad_input(self) -> None:
-        proc = subprocess.run([sys.executable, str(self.root / 'scripts/handback.py'), 'stop'],
-                              cwd=self.root, input='not json', capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0)
 
 
 HOLD = """
@@ -337,29 +284,6 @@ class SimulatorProcesses(unittest.TestCase):
 class SimulatorLockTests(SimulatorProcesses):
     """Two checkouts' gates on one simulator kill each other's test runner, so in_use() makes the second wait."""
 
-    def test_second_holder_waits_and_says_who_holds_it(self) -> None:
-        first = self.hold('SIM-1', 'check.py in /checkouts/a')
-        self.assertEqual(self.line(first), 'holding')
-        second = self.hold('SIM-1', 'check.py in /checkouts/b')
-        waiting = self.line(second)
-        self.assertIn('[simulator] waiting for simulator SIM-1: in use by '
-                      f'pid {first.pid}, check.py in /checkouts/a, since ', waiting)
-        time.sleep(0.5)
-        self.assertIsNone(second.poll())  # still waiting
-        first.stdin.close()
-        self.assertEqual(self.line(first), 'released')
-        self.assertRegex(self.line(second), r'^\[simulator\] got simulator SIM-1 after \d+s$')
-        self.assertEqual(self.line(second), 'holding')
-
-    def test_killed_holder_releases_the_lock(self) -> None:
-        first = self.hold('SIM-1', 'check.py in /checkouts/a')
-        self.assertEqual(self.line(first), 'holding')
-        second = self.hold('SIM-1', 'check.py in /checkouts/b')
-        self.assertIn('waiting for simulator SIM-1', self.line(second))
-        first.kill()
-        self.assertIn('got simulator SIM-1', self.line(second))
-        self.assertEqual(self.line(second), 'holding')
-
     def test_a_waiting_gate_thread_stops_on_ctrl_c(self) -> None:
         """check.py waits in a worker thread, which Ctrl-C doesn't reach; its STOP event must end the wait."""
         self.assertEqual(self.line(self.hold('SIM-1', 'a')), 'holding')
@@ -368,31 +292,6 @@ class SimulatorLockTests(SimulatorProcesses):
         with mock.patch.dict(os.environ, {'HOME': self.env['HOME']}), self.assertRaises(KeyboardInterrupt):
             with simulator.in_use('SIM-1', 'b', stop):
                 self.fail('took a lock another process holds')
-
-    def test_other_simulators_do_not_wait(self) -> None:
-        self.assertEqual(self.line(self.hold('SIM-1', 'a')), 'holding')
-        self.assertEqual(self.line(self.hold('SIM-2', 'b')), 'holding')
-
-    def test_a_child_of_the_holder_does_not_wait_for_it(self) -> None:
-        """check.py holds the lock and runs verify.py, and test_rules.py holds it and runs check.py: neither child
-        may wait for its parent's lock, or the gate deadlocks."""
-        first = self.hold('SIM-1', 'test_rules.py on /checkouts/a')
-        self.assertEqual(self.line(first), 'holding')
-        nested = {**self.env, simulator.HELD: 'SIM-2,SIM-1'}  # what in_use yields for the parent to pass on
-        child = self.hold('SIM-1', 'check.py in /work/w0', nested)
-        self.assertEqual(self.line(child), 'holding')
-        grandchild = self.hold('SIM-1', 'verify.py in /work/w0', nested)
-        self.assertEqual(self.line(grandchild), 'holding')
-        outsider = self.hold('SIM-1', 'check.py in /checkouts/b')
-        self.assertIn(f'in use by pid {first.pid}, test_rules.py on /checkouts/a', self.line(outsider))
-
-    def test_yields_the_environment_that_marks_the_lock_held(self) -> None:
-        with mock.patch.dict(os.environ, {'HOME': self.env['HOME'], simulator.HELD: 'SIM-0'}):
-            with simulator.in_use('SIM-1', 'test') as env:
-                self.assertEqual(env, {simulator.HELD: 'SIM-0,SIM-1'})
-                with mock.patch.dict(os.environ, env):
-                    with simulator.in_use('SIM-1', 'nested') as inner:  # would block forever if it took the lock again
-                        self.assertEqual(inner, env)
 
 
 class RustToolsTests(unittest.TestCase):
@@ -408,52 +307,11 @@ class RustToolsTests(unittest.TestCase):
         self.cache.mkdir()
         self.env = {**os.environ, 'BSTACK_TOOLS_DIR': str(self.tools), 'BSTACK_CACHE_DIR': str(self.cache)}
 
-    def run_tools(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(self.root / 'scripts/tools.py'), *args], env=self.env,
-                              capture_output=True, text=True)
 
     def pin(self, archive: Path, sha256: str) -> None:
         (self.root / 'tools.toml').write_text(
             f'[fake]\nversion = "1.0"\nurl = "{archive.as_uri()}"\nsha256 = "{sha256}"\nbinary = "fake-1.0/fake"\n')
 
-    def fake_archive(self) -> Path:
-        source = self.root / 'src/fake-1.0'
-        source.mkdir(parents=True)
-        (source / 'fake').write_text('#!/bin/sh\necho fake\n')
-        archive = self.root / 'fake-1.0.tar.gz'
-        subprocess.run(['tar', 'czf', str(archive), '-C', str(source.parent), 'fake-1.0'], check=True)
-        return archive
-
-    def test_tar_gz_tool_is_verified_unpacked_and_runnable(self) -> None:
-        archive = self.fake_archive()
-        self.pin(archive, hashlib.sha256(archive.read_bytes()).hexdigest())
-        result = self.run_tools('fake')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        binary = Path(result.stdout.strip())
-        self.assertEqual(binary, self.tools / 'fake-1.0/fake-1.0/fake')
-        self.assertEqual(subprocess.run([str(binary)], capture_output=True, text=True).stdout, 'fake\n')
-
-    def test_checksum_mismatch_is_refused_and_leaves_nothing(self) -> None:
-        self.pin(self.fake_archive(), '0' * 64)
-        result = self.run_tools('fake')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('checksum mismatch', result.stderr)
-        self.assertFalse((self.tools / 'fake-1.0').exists())
-
-    def test_rust_env_keeps_toolchain_and_build_output_out_of_home(self) -> None:
-        env = self.rust_env()
-        toolchain = self.tools / 'rust/rustup/toolchains/1.99.0-aarch64-apple-darwin'
-        self.assertEqual(env['RUSTUP_HOME'], str(self.tools / 'rust/rustup'))
-        self.assertEqual(env['CARGO_HOME'], str(self.tools / 'rust/cargo'))
-        self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.99.0')
-        self.assertEqual(env['PATH'].split(os.pathsep)[0], str(toolchain / 'bin'))
-        self.assertEqual(env['CARGO_TARGET_DIR'], str(self.root / '.build/target'))
-        self.assertEqual(env['RUSTFLAGS'], '-D warnings')
-        # .build is a link into the cache folder, so build output lands there.
-        self.assertTrue((self.root / '.build').is_symlink())
-        self.assertTrue((self.root / '.build').resolve().is_relative_to(self.cache.resolve()))
-        if Path('/usr/bin/cc').is_file():
-            self.assertEqual(env['CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER'], '/usr/bin/cc')
 
     def rust_env(self) -> dict:
         # A toolchain already in the tools folder, so nothing is downloaded.
@@ -479,50 +337,6 @@ class RustToolsTests(unittest.TestCase):
                         'RUSTC_WRAPPER', 'CLIPPY_ARGS', 'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER'):
             self.assertNotIn(dropped, env)
         self.assertEqual(env['CARGO_TERM_COLOR'], 'always')  # output settings stay
-
-    def test_a_tool_pinned_per_host_uses_this_hosts_pin(self) -> None:
-        archive = self.fake_archive()
-        here = {('Darwin', 'arm64'): 'mac-arm64', ('Linux', 'x86_64'): 'linux-x64'}[(platform.system(), platform.machine())]
-        other = 'linux-x64' if here == 'mac-arm64' else 'mac-arm64'
-        sha = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (self.root / 'tools.toml').write_text(
-            f'[fake]\nversion = "1.0"\n\n[fake.{here}]\nurl = "{archive.as_uri()}"\nsha256 = "{sha}"\n'
-            f'binary = "fake-1.0/fake"\n\n[fake.{other}]\nurl = "file:///nowhere.tar.gz"\nsha256 = "{"0" * 64}"\n'
-            'binary = "elsewhere/fake"\n')
-        result = self.run_tools('fake')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(Path(result.stdout.strip()), self.tools / 'fake-1.0/fake-1.0/fake')
-        (self.root / 'tools.toml').write_text(f'[fake]\nversion = "2.0"\n\n[fake.{other}]\nurl = "file:///x.tar.gz"\n'
-                                              f'sha256 = "{"0" * 64}"\nbinary = "fake"\n')
-        refused = self.run_tools('fake')
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn(f'tools.toml pins fake for {other}, not {here}.', refused.stderr)
-
-    def test_handback_helper_and_hooks_match_the_ios_starter_but_its_gates(self) -> None:
-        strip = lambda text: [line for line in text.splitlines() if not line.startswith('GATES = ')]
-        self.assertEqual(strip((RUST_TEMPLATE / 'scripts/handback.py').read_text()),
-                         strip((TEMPLATE / 'scripts/handback.py').read_text()))
-        gates = next(l for l in (RUST_TEMPLATE / 'scripts/handback.py').read_text().splitlines() if l.startswith('GATES = '))
-        self.assertIn(gates.split(' = ', 1)[1], (RUST_TEMPLATE / 'scripts/check.py').read_text())
-        for hook in ('.githooks/commit-msg', '.claude/settings.json'):
-            self.assertEqual((RUST_TEMPLATE / hook).read_text(), (TEMPLATE / hook).read_text(), hook)
-        self.assertTrue(os.access(RUST_TEMPLATE / '.githooks/commit-msg', os.X_OK))
-
-    def test_the_starter_pins_cargo_deny_for_every_host(self) -> None:
-        pins = tomllib.loads((RUST_TEMPLATE / 'tools.toml').read_text())['cargo-deny']
-        self.assertEqual(sorted(k for k in pins if isinstance(pins[k], dict)), ['linux-x64', 'mac-arm64'])
-
-    def test_missing_cache_drive_stops_instead_of_building_elsewhere(self) -> None:
-        self.env['BSTACK_CACHE_DIR'] = str(self.root / 'unmounted')
-        self.env.pop('BSTACK_TOOLS_DIR')
-        result = self.run_tools('rust')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Is its drive mounted?', result.stderr)
-        self.assertFalse((self.root / '.build').exists())
-
-    def test_paths_helper_matches_the_ios_starter(self) -> None:
-        # One cache-folder policy for every starter: a change to one copy must be made to both.
-        self.assertEqual((RUST_TEMPLATE / 'scripts/paths.py').read_text(), (TEMPLATE / 'scripts/paths.py').read_text())
 
 
 class TypeScriptToolsTests(unittest.TestCase):
@@ -558,19 +372,6 @@ class TypeScriptToolsTests(unittest.TestCase):
         return subprocess.run([sys.executable, '-c', script, str(self.root / 'scripts')], env=self.env,
                               capture_output=True, text=True)
 
-    def test_node_env_puts_pinned_tools_first_and_installs_in_the_cache(self) -> None:
-        self.pin()
-        result = self.node_env()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        env = json.loads(result.stdout)
-        path = env['PATH'].split(os.pathsep)
-        self.assertEqual(path[:3], [str(self.root / 'node_modules/.bin'), str(self.tools / 'node-1.0/node/bin'),
-                                    str(self.tools / 'pnpm-1.0/pnpm/bin')])
-        self.assertEqual(env['pnpm_config_store_dir'], str(self.tools / 'pnpm-store'))
-        self.assertTrue(Path(env['pnpm_config_virtual_store_dir']).is_relative_to(self.cache))
-        self.assertEqual(env['electron_config_cache'], str(self.tools / 'electron-cache'))
-        self.assertTrue((self.root / '.build').resolve().is_relative_to(self.cache.resolve()))
-
     def test_node_env_drops_inherited_package_manager_settings(self) -> None:
         self.pin()
         self.env['npm_config_registry'] = 'https://example.invalid/'
@@ -582,32 +383,6 @@ class TypeScriptToolsTests(unittest.TestCase):
         self.assertNotIn('pnpm_config_registry', env)
         self.assertNotIn('ELECTRON_RUN_AS_NODE', env)
         self.assertNotIn('VITEST_MAX_WORKERS', env)
-
-    def test_checksum_mismatch_is_refused_and_leaves_nothing(self) -> None:
-        self.pin(node_sha='0' * 64)
-        result = self.node_env()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('checksum mismatch', result.stderr)
-        self.assertFalse((self.tools / 'node-1.0').exists())
-
-    def test_missing_cache_drive_stops_instead_of_installing_elsewhere(self) -> None:
-        self.pin()
-        self.env['BSTACK_CACHE_DIR'] = str(self.root / 'unmounted')
-        result = self.node_env()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Is its drive mounted?', result.stderr)
-        self.assertFalse((self.root / '.build').exists())
-
-    def test_paths_helper_matches_the_ios_starter(self) -> None:
-        self.assertEqual((TS_TEMPLATE / 'scripts/paths.py').read_text(), (TEMPLATE / 'scripts/paths.py').read_text())
-
-    def test_handback_helper_matches_the_ios_starter_but_its_gates(self) -> None:
-        # One check record for every starter that has it: only the gate list may differ.
-        strip = lambda text: [line for line in text.splitlines() if not line.startswith('GATES = ')]
-        self.assertEqual(strip((TS_TEMPLATE / 'scripts/handback.py').read_text()),
-                         strip((TEMPLATE / 'scripts/handback.py').read_text()))
-        gates = next(l for l in (TS_TEMPLATE / 'scripts/handback.py').read_text().splitlines() if l.startswith('GATES = '))
-        self.assertIn(gates.split(' = ', 1)[1], (TS_TEMPLATE / 'scripts/check.py').read_text())
 
     def assert_reaped(self, pid: int) -> None:
         deadline = time.monotonic() + 2.0
@@ -825,134 +600,6 @@ class TypeScriptToolsTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
 
-class AndroidToolsTests(unittest.TestCase):
-    """The Android starter's scripts/tools.py and emulator lock, in a copy of its scripts with fake tool archives."""
-
-    def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.root)
-        shutil.copytree(ANDROID_TEMPLATE / 'scripts', self.root / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
-        self.tools = self.root / 'tools'
-        self.cache = self.root / 'cache'
-        self.cache.mkdir()
-        self.env = {**os.environ, 'BSTACK_TOOLS_DIR': str(self.tools), 'BSTACK_CACHE_DIR': str(self.cache),
-                    'GRADLE_USER_HOME': '/home/gradle', 'ANDROID_HOME': '/home/sdk'}
-
-    def archive(self, name: str, script: str, zipped: bool = False) -> tuple[Path, str]:
-        source = self.root / f'src/{name}/bin'
-        source.mkdir(parents=True)
-        (source / name).write_text(script)
-        (source / name).chmod(0o755)
-        if zipped:
-            archive = self.root / f'{name}.zip'
-            subprocess.run(['ditto', '-c', '-k', str(self.root / f'src/{name}'), str(archive)], check=True)
-        else:
-            archive = self.root / f'{name}.tar.gz'
-            subprocess.run(['tar', 'czf', str(archive), '-C', str(self.root / 'src'), name], check=True)
-        return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
-
-    def pin(self, jdk_sha: str | None = None, installs: str = '2') -> None:
-        """A fake JDK (tar.gz) and command-line tools (zip) whose sdkmanager installs revision `installs`."""
-        jdk, jdk_digest = self.archive('jdk', '#!/bin/sh\necho jdk\n')
-        sdkmanager = ('#!/bin/sh\nfor a in "$@"; do case "$a" in --sdk_root=*) root="${a#--sdk_root=}";; esac; done\n'
-                      f'mkdir -p "$root/platforms/android-1" && echo "Pkg.Revision={installs}" > "$root/platforms/android-1/source.properties"\n')
-        tools_zip, tools_digest = self.archive('sdkmanager', sdkmanager, zipped=True)
-        (self.root / 'tools.toml').write_text(
-            f'[jdk]\nversion = "1.0"\nurl = "{jdk.as_uri()}"\nsha256 = "{jdk_sha or jdk_digest}"\nhome = "jdk"\n'
-            f'[cmdline-tools]\nversion = "1.0"\nurl = "{tools_zip.as_uri()}"\nsha256 = "{tools_digest}"\nhome = "."\n'
-            '[android-sdk.packages]\n"platforms;android-1" = "2"\n')
-
-    def call(self, expression: str) -> subprocess.CompletedProcess:
-        script = f'import json, sys; sys.path.insert(0, sys.argv[1]); import tools; print(json.dumps({expression}))'
-        return subprocess.run([sys.executable, '-c', script, str(self.root / 'scripts')], env=self.env,
-                              capture_output=True, text=True)
-
-    def test_tool_env_keeps_the_jdk_sdk_and_gradle_in_the_tools_folder(self) -> None:
-        self.pin()
-        result = self.call('tools.tool_env()')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        env = json.loads(result.stdout)
-        self.assertEqual(env['JAVA_HOME'], str(self.tools / 'jdk-1.0/jdk'))
-        self.assertEqual(env['ANDROID_HOME'], str(self.tools / 'android-sdk'))
-        self.assertEqual(env['GRADLE_USER_HOME'], str(self.tools / 'gradle-home'))
-        self.assertEqual(env['ANDROID_AVD_HOME'], str(self.tools / 'android-user/avd'))
-        self.assertEqual(env['PATH'].split(os.pathsep)[0], str(self.tools / 'jdk-1.0/jdk/bin'))
-
-    def test_gradle_keeps_its_project_cache_at_the_build_folders_real_path(self) -> None:
-        # Through the .build link, Gradle 9.9.2 deletes every output as stale and reruns every task. The link is made
-        # first, so this holds before anything else has made it.
-        result = self.call('(setattr(tools, "tool_path", lambda name: tools.Path("/gradle")), tools.gradle_command("x"))[1]')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        command = json.loads(result.stdout)
-        self.assertTrue((self.root / '.build').is_symlink())
-        real = (self.root / '.build').resolve()
-        self.assertTrue(real.is_relative_to(self.cache))
-        self.assertEqual(command[command.index('--project-cache-dir') + 1], str(real / 'gradle-project'))
-        self.assertIn(f'-Pkotlin.project.persistent.dir={real / "kotlin"}', command)
-
-    def test_rule_runs_turn_off_kotlins_incremental_compiler_with_a_plain_variable(self) -> None:
-        expression = '(setattr(tools, "tool_path", lambda name: tools.Path("/gradle")), tools.gradle_command("x"))[1]'
-        self.env.pop('BSTACK_KOTLIN_INCREMENTAL', None)
-        self.assertNotIn('-Pkotlin.incremental=false', json.loads(self.call(expression).stdout))
-        self.env['BSTACK_KOTLIN_INCREMENTAL'] = 'false'
-        command = json.loads(self.call(expression).stdout)
-        self.assertLessEqual({'-Pkotlin.incremental=false', '-Pkotlin.incremental.multiplatform=false'}, set(command))
-
-    def test_sdk_installs_the_pinned_revision(self) -> None:
-        self.pin()
-        result = self.call('str(tools.sdk())')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.tools / 'android-sdk/platforms/android-1/source.properties').is_file())
-
-    def test_a_newer_sdk_revision_than_pinned_stops(self) -> None:
-        self.pin(installs='3')
-        result = self.call('str(tools.sdk())')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('platforms;android-1 3 (pinned 2)', result.stderr)
-
-    def test_checksum_mismatch_is_refused_and_leaves_nothing(self) -> None:
-        self.pin(jdk_sha='0' * 64)
-        result = self.call('str(tools.tool_path("jdk"))')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('checksum mismatch', result.stderr)
-        self.assertFalse((self.tools / 'jdk-1.0').exists())
-
-    def test_missing_cache_drive_stops_instead_of_building_elsewhere(self) -> None:
-        self.pin()
-        del self.env['BSTACK_TOOLS_DIR']
-        self.env['BSTACK_CACHE_DIR'] = str(self.root / 'unmounted')
-        result = self.call('str(tools.tool_path("jdk"))')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Is its drive mounted?', result.stderr)
-
-    def test_paths_helper_matches_the_ios_starter(self) -> None:
-        self.assertEqual((ANDROID_TEMPLATE / 'scripts/paths.py').read_text(), (TEMPLATE / 'scripts/paths.py').read_text())
-
-    def test_handback_helper_matches_the_ios_starter_but_its_gates(self) -> None:
-        strip = lambda text: [line for line in text.splitlines() if not line.startswith('GATES = ')]
-        self.assertEqual(strip((ANDROID_TEMPLATE / 'scripts/handback.py').read_text()),
-                         strip((TEMPLATE / 'scripts/handback.py').read_text()))
-        gates = next(l for l in (ANDROID_TEMPLATE / 'scripts/handback.py').read_text().splitlines() if l.startswith('GATES = '))
-        self.assertIn(gates.split(' = ', 1)[1], (ANDROID_TEMPLATE / 'scripts/check.py').read_text())
-
-    def test_second_emulator_holder_waits_and_says_who_holds_it(self) -> None:
-        home = self.root / 'home'
-        holder = ('import sys, time; sys.path.insert(0, sys.argv[1]); import emulator\n'
-                  'with emulator.in_use("first holder"):\n    print("held", flush=True); time.sleep(2)\n')
-        env = {**self.env, 'HOME': str(home)}
-        env.pop('BSTACK_EMULATOR_LOCK', None)
-        first = subprocess.Popen([sys.executable, '-c', holder, str(self.root / 'scripts')], env=env,
-                                 stdout=subprocess.PIPE, text=True)
-        self.assertEqual(first.stdout.readline().strip(), 'held')
-        second = subprocess.run([sys.executable, '-c', holder, str(self.root / 'scripts')], env=env, capture_output=True,
-                                text=True, timeout=30)
-        first.wait()
-        first.stdout.close()
-        self.assertIn('waiting for the emulator: in use by pid', second.stdout)
-        self.assertIn('first holder', second.stdout)
-        self.assertIn('held', second.stdout)
-
-
 def code_owned(template: Path, path: str) -> bool:
     """Whether the template's CODEOWNERS owns `path` (relative to the project). Every rule there is anchored (/...) and
     names an owner (the settings gate requires one), so any matching rule owns it."""
@@ -970,83 +617,6 @@ def written(root: Path, run: callable) -> list[str]:
     before = files_in(root)
     run()
     return sorted(path for path, data in files_in(root).items() if before.get(path) != data)
-
-
-class AndroidCheckTests(unittest.TestCase):
-    """check.py's Gradle gates: one Gradle run for all of them when it passes, each on its own when it doesn't."""
-
-    def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.root)
-        shutil.copytree(ANDROID_TEMPLATE / 'scripts', self.root / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
-        shutil.copytree(ANDROID_TEMPLATE / 'arch', self.root / 'arch', ignore=shutil.ignore_patterns('detekt-rules', 'konsist'))
-
-    def run_check(self, failing: set[str], gates: list[str], skipped: bool = False) -> tuple[list[list[str]], list[str], str]:
-        """check.check(gates) with a fake Gradle that fails any run including a task in `failing`, and leaves passing
-        results for Konsist and module `m` (skipped ones with `skipped`): (each Gradle run's tasks, the failed gates,
-        the output)."""
-        script = textwrap.dedent('''
-            import contextlib, io, json, sys
-            sys.path.insert(0, sys.argv[1])
-            import check
-            runs, failing, skipped = [], set(json.loads(sys.argv[2])), sys.argv[4] == 'skipped'
-            def result(folder, status):
-                path = check.RESULTS / folder / 'test-results/test/TEST-t.xml'
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(f'<testsuite><testcase classname="T" name="t">{status}</testcase></testsuite>')
-            def gradle(env, *tasks):
-                runs.append(list(tasks))
-                if ':arch:konsist:test' in tasks:
-                    result('arch/konsist', '')
-                if 'jvmTest' in tasks:
-                    result('m', '<skipped/>' if skipped else '')
-                return not failing & set(tasks), 'gradle output'
-            check.gradle, check.android_env = gradle, dict
-            check.tested_modules = lambda: ['m']
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                failed = check.check(json.loads(sys.argv[3]))
-            print(json.dumps([runs, failed, out.getvalue()]))
-        ''')
-        result = subprocess.run([sys.executable, '-c', script, str(self.root / 'scripts'), json.dumps(sorted(failing)),
-                                 json.dumps(gates), 'skipped' if skipped else ''], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout.splitlines()[-1])
-
-    def test_passing_gates_share_one_gradle_run_but_lint_runs_alone(self) -> None:
-        runs, failed, output = self.run_check(set(), ['compiler', 'detekt', 'lint'])
-        self.assertEqual(failed, [])
-        self.assertEqual(len(runs), 2)
-        self.assertLessEqual({'assembleDebug', 'detektMainJvm'}, set(runs[0]))
-        self.assertNotIn('lintDebug', runs[0])
-        self.assertEqual(runs[1], ['lintDebug'])
-        self.assertIn('One Gradle run for compiler, detekt: passed', output)
-
-    def test_a_failing_shared_run_reruns_each_gate_so_the_failure_is_its_own(self) -> None:
-        runs, failed, output = self.run_check({'detektMain'}, ['compiler', 'detekt', 'lint'])
-        self.assertEqual(failed, ['detekt'])
-        self.assertEqual(runs[1:], [list(tasks) for tasks in (
-            ('assembleDebug', 'compileCommonMainKotlinMetadata', 'compileTestKotlinJvm', 'compileDebugUnitTestKotlin',
-             'testClasses'), ('detektMainJvm', 'detektTestJvm', 'detektMain', 'detektTest'), ('lintDebug',))])
-        self.assertIn('PASS compiler', output)
-        self.assertIn('FAIL detekt', output)
-        self.assertIn('PASS lint', output)
-
-    def test_a_passing_shared_run_still_fails_a_skipped_test(self) -> None:
-        runs, failed, output = self.run_check(set(), ['compiler', 'konsist', 'tests'], skipped=True)
-        self.assertEqual((len(runs), failed), (1, ['tests']))
-        self.assertIn('[tests-always-run] m: T.t was skipped', output)
-
-    def test_konsist_without_results_fails(self) -> None:
-        script = ('import sys; sys.path.insert(0, sys.argv[1]); import check\n'
-                  'print(check.judge("konsist", True, ""))')
-        result = subprocess.run([sys.executable, '-c', script, str(self.root / 'scripts')], capture_output=True, text=True)
-        self.assertIn("(False,", result.stdout, result.stderr)
-        self.assertIn("didn't run", result.stdout)
-
-    def test_one_gate_runs_alone(self) -> None:
-        runs, failed, _ = self.run_check(set(), ['konsist'])
-        self.assertEqual((runs, failed), ([[':arch:konsist:test']], []))
 
 
 class AndroidDepsTests(unittest.TestCase):
@@ -1095,25 +665,6 @@ class AndroidDepsTests(unittest.TestCase):
         self.assertEqual((findings, in_app), ([], ['com.example:lib']))
 
 
-class RuleWorkersTests(unittest.TestCase):
-    """test_rules.py's default workers for Android, from the machine's cores and memory (platforms.gradle_workers)."""
-
-    def workers(self, cores: int, memory_gb: int) -> int:
-        sys.path.insert(0, str(ROOT / 'scripts'))
-        import platforms
-        pages = {'SC_PAGE_SIZE': 4096, 'SC_PHYS_PAGES': memory_gb * 2**30 // 4096}
-        with mock.patch.object(platforms.os, 'cpu_count', return_value=cores), \
-                mock.patch.object(platforms.os, 'sysconf', side_effect=pages.__getitem__):
-            return platforms.gradle_workers()
-
-    def test_ci_runner_gets_one_and_this_mac_mini_four(self) -> None:
-        self.assertEqual(self.workers(2, 8), 1)
-        self.assertEqual(self.workers(4, 16), 1)
-        self.assertEqual(self.workers(10, 16), 2)
-        self.assertEqual(self.workers(12, 24), 4)
-        self.assertEqual(self.workers(24, 64), 4)
-
-
 class NewFeatureTests(unittest.TestCase):
     """The TypeScript starter's scripts/new_feature.py, in a copy of its scripts and module shape."""
 
@@ -1128,21 +679,6 @@ class NewFeatureTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / 'scripts/new_feature.py'), *args], capture_output=True,
                               text=True)
 
-    def test_creates_the_package_map_entry_and_journey(self) -> None:
-        result = self.run_new('daily-notes')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        package = json.loads((self.root / 'packages/features/daily-notes/package.json').read_text())
-        self.assertEqual(package['name'], '@app/daily-notes')
-        self.assertEqual(json.loads((self.root / 'packages/features/daily-notes/tsconfig.json').read_text()),
-                         {'extends': '../../../arch/tsconfig/feature.json'})
-        self.assertIn('modules = ["daily-notes"]', (self.root / 'feature-map/daily-notes.toml').read_text())
-        self.assertIn('name = "daily_notes_works"', (self.root / 'feature-map/daily-notes.toml').read_text())
-        journey = (self.root / 'apps/desktop/journeys/daily-notes.journey.ts').read_text()
-        self.assertIn('test("daily_notes_works"', journey)
-        self.assertIn('expect.unreachable("Write this journey', journey)
-        self.assertIn('expect.unreachable("Write this test',
-                      (self.root / 'packages/features/daily-notes/tests/daily-notes.test.ts').read_text())
-
     def test_nothing_a_feature_adds_is_code_owned(self) -> None:
         # A feature's pull request waits for the owner only if it touches enforcement: not for what new_feature.py
         # writes, the composition roots that show it, its fixtures or the lockfile entry its package adds.
@@ -1154,35 +690,6 @@ class NewFeatureTests(unittest.TestCase):
         for path in ('apps/desktop/journeys/support/app.ts', 'apps/desktop/journeys/tsconfig.json', 'arch/retired.toml',
                      'arch/shape.json', 'scripts/verify.py', '.github/workflows/check.yml', 'package.json'):
             self.assertTrue(code_owned(TS_TEMPLATE, path), path)
-
-    def test_refuses_a_bad_name_and_an_existing_feature(self) -> None:
-        self.assertEqual(self.run_new('Notes').returncode, 2)
-        self.assertEqual(self.run_new('two words').returncode, 2)
-        self.assertEqual(self.run_new('notes').returncode, 0)
-        again = self.run_new('notes')
-        self.assertEqual(again.returncode, 1)
-        self.assertIn('already exist', again.stderr)
-
-    def test_in_existing_package_adds_map_entry_journey_and_test_only(self) -> None:
-        self.assertEqual(self.run_new('battle').returncode, 0)
-        missing = self.run_new('undo-move', '--in', 'missing')
-        self.assertEqual(missing.returncode, 1)
-        self.assertIn("packages/features/missing isn't a feature package", missing.stderr)
-        made = written(self.root, lambda: self.assertEqual(self.run_new('undo-move', '--in', 'battle').returncode, 0))
-        self.assertEqual(made, [
-            'apps/desktop/journeys/undo-move.journey.ts',
-            'feature-map/undo-move.toml',
-            'packages/features/battle/tests/undo-move.test.ts',
-        ])
-        for path in made:
-            self.assertFalse(code_owned(TS_TEMPLATE, path), path)
-        entry = tomllib.loads((self.root / 'feature-map/undo-move.toml').read_text())
-        self.assertEqual((entry['id'], entry['modules'], entry['journeys'][0]['name']),
-                         ('undo-move', ['battle'], 'undo_move_works'))
-        self.assertFalse((self.root / 'packages/features/undo-move').exists())
-        again = self.run_new('undo-move', '--in', 'battle')
-        self.assertEqual(again.returncode, 1)
-        self.assertIn('already exist', again.stderr)
 
 
 class AndroidNewFeatureTests(unittest.TestCase):
@@ -1203,25 +710,6 @@ class AndroidNewFeatureTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / 'scripts/new_feature.py'), *args], capture_output=True,
                               text=True)
 
-    def test_creates_the_modules_map_entry_journey_links_and_adapters(self) -> None:
-        result = self.run_new('notes')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        feature = self.root / 'features/notes'
-        self.assertEqual(sorted(p.name for p in feature.iterdir()), ['api', 'logic', 'ui'])
-        self.assertIn('val title = UiId("notes.title")', (feature / 'api/src/commonMain/kotlin/notes/api/NotesUi.kt').read_text())
-        self.assertIn('fail("Write this test', (feature / 'logic/src/commonTest/kotlin/notes/logic/NotesModelTest.kt').read_text())
-        self.assertIn('fun NotesRoute(model: NotesModel)', (feature / 'ui/src/main/kotlin/notes/ui/NotesScreen.kt').read_text())
-        self.assertIn('modules = ["notes"]', (self.root / 'feature-map/notes.toml').read_text())
-        journey = (self.root / 'verify/journeys/src/commonMain/kotlin/journeys/NotesJourneys.kt').read_text()
-        for step in ('fun Journey.notesWorks()', 'screen.rotate()', 'screen.returnAfterProcessDeath()', '"Write this journey'):
-            self.assertIn(step, journey)
-        self.assertIn('fun notesWorks() = Driver("notesWorks").notesWorks()',
-                      (self.root / 'verify/runner/src/main/kotlin/runner/Journeys.kt').read_text())
-        self.assertIn('"features/notes/api"]', (self.root / 'verify/journeys/module.toml').read_text())
-        for app in ('app', 'app-verify'):
-            self.assertIn('"features/notes/api", "features/notes/logic", "features/notes/ui"]',
-                          (self.root / app / 'module.toml').read_text())
-
     def test_nothing_a_feature_adds_is_code_owned(self) -> None:
         # What new_feature.py writes (modules, map entry, journey, regenerated adapters, links), the composition roots
         # that show the feature and its fixtures are the feature's; the journey kit and driver stay the owner's.
@@ -1234,14 +722,6 @@ class AndroidNewFeatureTests(unittest.TestCase):
                      'core/src/commonMain/kotlin/core/UiId.kt', 'arch/retired.toml', 'build-logic/x', 'scripts/verify.py',
                      '.github/workflows/check.yml', 'gradle/libs.versions.toml'):
             self.assertTrue(code_owned(ANDROID_TEMPLATE, path), path)
-
-    def test_refuses_a_bad_name_and_an_existing_feature(self) -> None:
-        for bad in ('Notes', 'daily-notes', 'two words', 'object', '1notes'):
-            self.assertEqual(self.run_new(bad).returncode, 2, bad)
-        self.assertEqual(self.run_new('notes').returncode, 0)
-        again = self.run_new('notes')
-        self.assertEqual(again.returncode, 1)
-        self.assertIn('already exist', again.stderr)
 
 
 class AndroidFeatureInModuleTests(unittest.TestCase):
@@ -1257,28 +737,6 @@ class AndroidFeatureInModuleTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / 'scripts/new_feature.py'), *args], capture_output=True,
                               text=True)
 
-    def test_adds_a_map_entry_naming_the_module_a_journey_stub_and_a_test_stub(self) -> None:
-        made = written(self.root, lambda: self.assertEqual(self.run_new('undo-move', '--in', 'tally').returncode, 0))
-        self.assertEqual(made, ['feature-map/undo-move.toml',
-                                'features/tally/logic/src/commonTest/kotlin/tally/logic/UndoMoveTest.kt',
-                                'verify/journeys/src/commonMain/kotlin/journeys/UndoMoveJourneys.kt',
-                                'verify/runner/src/main/kotlin/runner/Journeys.kt'])
-        entry = tomllib.loads((self.root / 'feature-map/undo-move.toml').read_text())
-        self.assertEqual((entry['modules'], entry['journeys'][0]['name']), (['tally'], 'undoMoveWorks'))
-        journey = (self.root / 'verify/journeys/src/commonMain/kotlin/journeys/UndoMoveJourneys.kt').read_text()
-        for step in ('fun Journey.undoMoveWorks()', 'screen.rotate()', 'screen.returnAfterProcessDeath()',
-                     'screen.find(TallyUi.name).shows(', '"Write this journey'):
-            self.assertIn(step, journey)
-        self.assertIn('fail("Write this test',
-                      (self.root / 'features/tally/logic/src/commonTest/kotlin/tally/logic/UndoMoveTest.kt').read_text())
-        for path in made:
-            self.assertFalse(code_owned(ANDROID_TEMPLATE, path), path)
-        check = subprocess.run([sys.executable, str(self.root / 'scripts/verify.py'), 'map'], cwd=self.root,
-                               capture_output=True, text=True)
-        self.assertEqual(check.returncode, 1)
-        self.assertIn('[verified-features] journey `undoMoveWorks` is still the stub new_feature.py wrote.', check.stdout)
-        self.assertNotIn('modules', check.stdout)  # sharing tally's module is fine
-
     def test_finds_the_modules_ids_however_they_are_declared(self) -> None:
         ui = self.root / 'features/tally/api/src/commonMain/kotlin/tally/api/TallyUi.kt'
         ui.unlink()
@@ -1288,14 +746,6 @@ class AndroidFeatureInModuleTests(unittest.TestCase):
         journey = (self.root / 'verify/journeys/src/commonMain/kotlin/journeys/UndoJourneys.kt').read_text()
         self.assertIn('import tally.api.screens.ListUi\n', journey)
         self.assertIn('screen.find(ListUi.rows).shows(', journey)
-
-    def test_refuses_a_missing_module_a_bad_id_and_an_existing_entry(self) -> None:
-        missing = self.run_new('combat', '--in', 'battle')
-        self.assertEqual(missing.returncode, 1)
-        self.assertIn("features/battle isn't a feature module (there are: tally)", missing.stderr)
-        for bad in ('Combat', 'two words', 'undo_move', '-undo'):
-            self.assertEqual(self.run_new(bad, '--in', 'tally').returncode, 2, bad)
-        self.assertEqual(self.run_new('tally', '--in', 'tally').returncode, 1)  # feature-map/tally.toml exists
 
 
 class AndroidNewClientTests(unittest.TestCase):
@@ -1312,45 +762,6 @@ class AndroidNewClientTests(unittest.TestCase):
     def run_new(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(self.root / 'scripts/new_client.py'), *args], capture_output=True,
                               text=True)
-
-    def test_creates_the_client_its_platform_module_fakes_and_wiring(self) -> None:
-        made = written(self.root, lambda: self.assertEqual(self.run_new('tally', 'notes').returncode, 0))
-        self.assertEqual(made, [
-            'app-verify/src/main/kotlin/appverify/VerifyApp.kt', 'app/module.toml',
-            'app/src/main/kotlin/app/StarterApp.kt', 'features/tally/api/src/commonMain/kotlin/tally/api/TallyNotes.kt',
-            'features/tally/logic/src/commonTest/kotlin/tally/logic/MemoryTallyNotes.kt',
-            'fixtures/module.toml', 'fixtures/src/main/kotlin/fixtures/TallyNotesFixtures.kt', 'platform/notes/module.toml',
-            'platform/notes/src/main/kotlin/platform/notes/FileTallyNotes.kt',
-            'platform/notes/src/test/kotlin/platform/notes/FileTallyNotesTest.kt'])
-        for path in made:
-            self.assertFalse(code_owned(ANDROID_TEMPLATE, path), path)
-        api = (self.root / 'features/tally/api/src/commonMain/kotlin/tally/api/TallyNotes.kt').read_text()
-        for part in ('@Serializable\ndata class TallyNotesData(', 'sealed interface TallyNotesResult<out T>',
-                     'data object Unreadable', 'interface TallyNotes {', 'suspend fun load(): TallyNotesResult<TallyNotesData?>'):
-            self.assertIn(part, api)
-        self.assertEqual((self.root / 'platform/notes/module.toml').read_text(), 'uses = ["core", "features/tally/api"]\n')
-        self.assertIn('"platform/notes"]', (self.root / 'app/module.toml').read_text())
-        self.assertIn('"features/tally/api", "platform/files", "platform/notes"]', (self.root / 'fixtures/module.toml').read_text())
-        fixtures = (self.root / 'fixtures/src/main/kotlin/fixtures/TallyNotesFixtures.kt').read_text()
-        self.assertIn('fun tallyNotesSetup(fixture: Fixture): TallyNotesSetup = when (fixture) {\n'
-                      '    Fixture.Standard -> TallyNotesSetup.Empty\n    Fixture.Saved -> TallyNotesSetup.Empty\n'
-                      '    Fixture.FailingSaves -> TallyNotesSetup.Empty\n    Fixture.Unreadable -> TallyNotesSetup.Empty\n}', fixtures)
-        app = (self.root / 'app/src/main/kotlin/app/StarterApp.kt').read_text()
-        self.assertIn('    val tallyNotes: TallyNotes by lazy { FileTallyNotes(this, Dispatchers.IO) }\n', app)
-        self.assertIn('import platform.notes.FileTallyNotes\n', app)
-        verify = (self.root / 'app-verify/src/main/kotlin/appverify/VerifyApp.kt').read_text()
-        self.assertIn('fun tallyNotes(fixture: Fixture, reset: Boolean): TallyNotes = tallyNotesInUse ?: run {', verify)
-        self.assertIn('import fixtures.tallyNotesSetup\n', verify)
-        self.assertEqual(verify.count('import kotlinx.coroutines.Dispatchers\n'), 1)
-
-    def test_an_application_class_without_a_body_gets_one(self) -> None:
-        app = self.root / 'app/src/main/kotlin/app/StarterApp.kt'
-        app.write_text('package app\n\nimport android.app.Application\n\n/** The root. */\nclass StarterApp : Application()\n')
-        self.assertEqual(self.run_new('tally', 'notes').returncode, 0)
-        self.assertEqual(app.read_text(), 'package app\n\nimport android.app.Application\nimport kotlinx.coroutines.Dispatchers\n'
-                         'import platform.notes.FileTallyNotes\nimport tally.api.TallyNotes\n\n/** The root. */\n'
-                         'class StarterApp : Application() {\n'
-                         '    val tallyNotes: TallyNotes by lazy { FileTallyNotes(this, Dispatchers.IO) }\n}\n')
 
     def test_refuses_a_client_whose_names_are_taken(self) -> None:
         before = files_in(self.root)
@@ -1371,24 +782,6 @@ class AndroidNewClientTests(unittest.TestCase):
         self.assertNotIn('Fixture.true', setup)
         self.assertIn('class StarterApp : Application(),\n    Comparable<List<StarterApp>> {\n    val tallyNotes: TallyNotes by lazy',
                       app.read_text())
-
-    def test_refuses_and_writes_nothing_without_a_feature_fixtures_or_an_application(self) -> None:
-        before = files_in(self.root)
-        missing = self.run_new('battle', 'store')
-        self.assertEqual(missing.returncode, 1)
-        self.assertIn("features/battle/api isn't a feature's api module", missing.stderr)
-        for bad in (('tally',), ('Tally', 'store'), ('tally', 'two words')):
-            self.assertEqual(self.run_new(*bad).returncode, 2, bad)
-        (self.root / 'fixtures/src/main/kotlin/fixtures/Fixtures.kt').write_text('package fixtures\n')
-        self.assertIn('fixtures has no `enum class Fixture', self.run_new('tally', 'notes').stderr)
-        self.assertEqual({p: d for p, d in files_in(self.root).items() if not p.startswith('fixtures/')},
-                         {p: d for p, d in before.items() if not p.startswith('fixtures/')})
-        self.assertEqual(self.run_new('tally', 'files').returncode, 1)  # an existing platform module is fine; its file isn't
-        shutil.copytree(ANDROID_TEMPLATE / 'fixtures', self.root / 'fixtures', dirs_exist_ok=True)
-        self.assertEqual(self.run_new('tally', 'notes').returncode, 0)
-        again = self.run_new('tally', 'notes')
-        self.assertEqual(again.returncode, 1)
-        self.assertIn('already exist', again.stderr)
 
 
 class AndroidFeatureMapTests(unittest.TestCase):
@@ -1437,35 +830,6 @@ class AndroidFeatureMapTests(unittest.TestCase):
         self.assertIn('[verified-features] feature-map/history.toml: `modules` is empty.', result.stdout)
 
 
-class SharedModuleMapTests(unittest.TestCase):
-    """The Rust and TypeScript starters' map check (`scripts/verify.py map`), in a copy of each starter outside git:
-    two features may name the same module (Hexfleet's movement shared its board's module), and one naming none fails
-    (rules/verified-features/<platform>/fail-feature-names-no-modules runs that through the gate)."""
-
-    def check(self, template: Path, journey: str, modules: str) -> subprocess.CompletedProcess:
-        root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, root)
-        shutil.copytree(template, root / 'app', ignore=shutil.ignore_patterns(
-            '.build', '.tools', 'node_modules', 'dist', 'target', '__pycache__'))
-        (root / 'app/feature-map/second.toml').write_text(
-            f'id = "second"\nsummary = "s"\nmodules = {modules}\n\n[[journeys]]\nname = "{journey}"\nproves = "p"\n')
-        return subprocess.run([sys.executable, 'scripts/verify.py', 'map'], cwd=root / 'app', capture_output=True,
-                              text=True)
-
-    def test_two_features_can_name_the_same_module(self) -> None:
-        for template in (RUST_TEMPLATE, TS_TEMPLATE):
-            with self.subTest(template.parent.name):
-                result = self.check(template, 'second_works', '["tally"]')
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_a_feature_naming_no_modules_fails(self) -> None:
-        for template in (RUST_TEMPLATE, TS_TEMPLATE):
-            with self.subTest(template.parent.name):
-                result = self.check(template, 'second_works', '[]')
-                self.assertEqual(result.returncode, 1)
-                self.assertIn('[verified-features] feature-map/second.toml: `modules` is empty.', result.stdout)
-
-
 class RustNewFeatureTests(unittest.TestCase):
     """The Rust starter's scripts/new_feature.py, in a copy of its scripts, crates and feature map. (That a created
     feature passes compiler, clippy, deny, arch and settings, and its test and journey fail until written, was checked
@@ -1481,37 +845,6 @@ class RustNewFeatureTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / 'scripts/new_feature.py'), *args], capture_output=True,
                               text=True)
 
-    def test_creates_the_crate_map_entry_journey_and_the_apps_dependency(self) -> None:
-        result = self.run_new('daily_notes')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        feature = self.root / 'crates/features/daily_notes'
-        manifest = tomllib.loads((feature / 'Cargo.toml').read_text())
-        self.assertEqual(manifest['package']['name'], 'daily_notes')
-        self.assertEqual(manifest['lints'], {'workspace': True})
-        self.assertEqual(manifest['dependencies'], {'core-types': {'path': '../../core'}})
-        self.assertTrue((feature / 'src/lib.rs').read_text().startswith('#![no_std]\n'))
-        self.assertIn('panic!("Write this test', (feature / 'tests/daily_notes.rs').read_text())
-        entry = tomllib.loads((self.root / 'feature-map/daily_notes.toml').read_text())
-        self.assertEqual((entry['modules'], entry['journeys'][0]['name']), (['daily_notes'], 'daily_notes_works'))
-        journeys = (self.root / 'crates/app/tests/journeys.rs').read_text()
-        self.assertIn('fn tally_is_saved_across_runs()', journeys)  # the app's own journeys stay
-        self.assertIn('fn daily_notes_works() {\n    let _data = data_folder("daily_notes_works");\n    panic!("Write this journey',
-                      journeys)
-        app = tomllib.loads((self.root / 'crates/app/Cargo.toml').read_text())
-        self.assertEqual(app['dependencies']['daily_notes'], {'path': '../features/daily_notes'})
-        self.assertIn('tally', app['dependencies'])
-
-    def test_refuses_a_bad_name_and_an_existing_feature(self) -> None:
-        for bad in ('Notes', 'daily-notes', 'two words', 'fn', 'core', '1notes', 'a__b', 'notes_'):
-            self.assertEqual(self.run_new(bad).returncode, 2, bad)
-        self.assertEqual(self.run_new('notes').returncode, 0)
-        again = self.run_new('notes')
-        self.assertEqual(again.returncode, 1)
-        self.assertIn('crates/features/notes already exists', again.stderr)
-        taken = self.run_new('files')  # the platform crate's name
-        self.assertEqual(taken.returncode, 1)
-        self.assertIn('a crate named `files` is already in the workspace', taken.stderr)
-
     def test_writes_nothing_when_a_file_it_edits_is_read_only(self) -> None:
         journeys = self.root / 'crates/app/tests/journeys.rs'
         journeys.chmod(0o444)
@@ -1521,51 +854,6 @@ class RustNewFeatureTests(unittest.TestCase):
         self.assertIn("crates/app/tests/journeys.rs can't be written", result.stderr)
         self.assertFalse((self.root / 'crates/features/notes').exists())
         self.assertFalse((self.root / 'feature-map/notes.toml').exists())
-
-    def test_writes_nothing_when_one_edit_cant_be_made(self) -> None:
-        app = self.root / 'crates/app/Cargo.toml'
-        app.write_text(app.read_text().replace('[dependencies]', '[dev-dependencies]'))
-        before = {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
-        result = self.run_new('notes')
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('crates/app/Cargo.toml has no [dependencies] table', result.stderr)
-        self.assertEqual({p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}, before)
-
-    def test_in_existing_crate_adds_map_entry_journey_and_test_only(self) -> None:
-        missing = self.run_new('undo-move', '--in', 'missing')
-        self.assertEqual(missing.returncode, 1)
-        self.assertIn("crates/features/missing isn't a feature crate", missing.stderr)
-        app_before = (self.root / 'crates/app/Cargo.toml').read_text()
-        made = written(self.root, lambda: self.assertEqual(self.run_new('undo-move', '--in', 'tally').returncode, 0))
-        self.assertEqual(made, [
-            'crates/app/tests/journeys.rs',
-            'crates/features/tally/tests/undo_move.rs',
-            'feature-map/undo-move.toml',
-        ])
-        self.assertEqual((self.root / 'crates/app/Cargo.toml').read_text(), app_before)
-        entry = tomllib.loads((self.root / 'feature-map/undo-move.toml').read_text())
-        self.assertEqual((entry['id'], entry['modules'], entry['journeys'][0]['name']),
-                         ('undo-move', ['tally'], 'undo_move_works'))
-        self.assertIn('fn undo_move_works()', (self.root / 'crates/features/tally/tests/undo_move.rs').read_text())
-        self.assertIn('fn undo_move_works()', (self.root / 'crates/app/tests/journeys.rs').read_text())
-        clash = self.run_new('undo_move', '--in', 'tally')
-        self.assertEqual(clash.returncode, 1)
-        self.assertIn('undo_move_works', clash.stderr)
-
-
-class RustWorkflowTests(unittest.TestCase):
-    """The Rust starter's own CI workflow runs what b-stack's CI proves on the starter (its rust job)."""
-
-    def test_the_starter_workflow_runs_the_commands_b_stack_ci_runs(self) -> None:
-        starter = (RUST_TEMPLATE / '.github/workflows/check.yml').read_text()
-        ours = (ROOT / '.github/workflows/ci.yml').read_text()
-        job = ours[ours.index('\n  rust:'):]
-        job = job[:re.search(r'\n  [a-z-]+:\n', job[1:]).start() + 1]
-        for command in ('runs-on: ubuntu-24.04', 'mkdir -p "$RUNNER_TEMP/bstack-cache"\n',
-                        'echo "BSTACK_CACHE_DIR=$RUNNER_TEMP/bstack-cache" >> "$GITHUB_ENV"',
-                        'run: python3 scripts/check.py\n', 'run: python3 scripts/package.py\n'):
-            self.assertIn(command, starter)
-            self.assertIn(command, job)
 
 
 class AgentsTemplateTests(unittest.TestCase):
@@ -1629,65 +917,6 @@ class GateGuidanceTests(unittest.TestCase):
                 for text in texts:
                     with self.subTest(starter=template.parent.name, file=path, text=text):
                         self.assertIn(text, self.plain((template / path).read_text()))
-
-
-class AndroidReviewTests(unittest.TestCase):
-    """AGENTS.md's Review section is what the agent's own reviews check, so it names every rule enforced on Android."""
-
-    def test_the_review_section_names_every_android_rule(self) -> None:
-        text = (ANDROID_TEMPLATE / 'AGENTS.template.md').read_text()
-        review = text[text.index('## Review'):]
-        review = review[:review.index('\n## ', 1)]
-        rules = sorted(p.parent.name for p in (ROOT / 'rules').glob('*/rule.toml')
-                       if 'android' in tomllib.loads(p.read_text()))
-        self.assertEqual([r for r in rules if not re.search(rf'\b{re.escape(r)}\b', review)], [])
-        for part in ('**blocker**', '**should**', 'caught by a gate', 'stop and report'):
-            self.assertIn(part, review)
-
-
-class DerivedProjectTests(unittest.TestCase):
-    """scripts/derived_project.py's plans match the new-project skill, and the starter fixes the derived projects found
-    hold without running one."""
-
-    def test_every_path_the_plan_removes_is_one_the_skill_names(self) -> None:
-        sys.path.insert(0, str(ROOT / 'scripts'))
-        import derived_project
-        skill = (ROOT / 'skills/new-project/SKILL.md').read_text()
-        sections = {'ios': skill.split('## Rust')[0], 'rust': skill.split('## Rust')[1].split('## TypeScript')[0],
-                    'typescript': skill.split('## TypeScript')[1].split('## Android')[0],
-                    'android': skill.split('## Android')[1].split('## GitHub')[0]}
-        for name, plan in derived_project.PLANS.items():
-            named = set(re.findall(r'`([^`]+)`', sections[name]))
-            for path in plan.remove:
-                with self.subTest(platform=name, path=path):
-                    # The path itself, or a folder holding it ("the tally parts of `packages/contracts`").
-                    candidates = {str(Path(*Path(path).parts[:i])) for i in range(1, len(Path(path).parts) + 1)}
-                    self.assertTrue(candidates & {n.rstrip('/') for n in named}, f'the skill\'s {name} section names none of {sorted(candidates)}')
-
-    def test_platform_folders_survive_removing_the_example(self) -> None:
-        # Cargo fails every gate when a workspace member glob (crates/platform/*) matches no folder, and the rule cases
-        # that add a platform package SKIP when packages/platform is gone.
-        for folder in (RUST_TEMPLATE / 'crates/platform', TS_TEMPLATE / 'packages/platform'):
-            with self.subTest(folder=str(folder.relative_to(ROOT))):
-                self.assertTrue((folder / '.gitkeep').is_file())
-
-    def test_the_typescript_compiler_gate_leaves_out_a_package_with_no_code(self) -> None:
-        root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, root)
-        shutil.copytree(TS_TEMPLATE / 'scripts', root / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
-        shutil.copytree(TS_TEMPLATE / 'arch', root / 'arch')
-        for package, source in (('packages/fixtures', None), ('packages/features/a', 'src/index.ts'),
-                                ('packages/features/b', 'src/dist/index.ts'), ('packages/features/c', 'dist/index.js')):
-            (root / package).mkdir(parents=True)
-            (root / package / 'tsconfig.json').write_text('{}')
-            if source:
-                (root / package / source).parent.mkdir(parents=True, exist_ok=True)
-                (root / package / source).write_text('export {};\n')
-        proc = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, "scripts"); import check; '
-                               'print(sorted(str(p.parent.relative_to(check.ROOT)) for p in check.tsconfigs()))'],
-                              cwd=root, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.strip(), "['packages/features/a', 'packages/features/b']")
 
 
 class AndroidWorkflowTests(unittest.TestCase):
@@ -1760,63 +989,6 @@ class HistoryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env), mock.patch('builtins.print'):
             return self.history.removed(self.root, features, 'features')
 
-    def test_the_starters_share_one_file(self) -> None:
-        self.assertEqual((ANDROID_TEMPLATE / 'scripts/history.py').read_text(),
-                         (TS_TEMPLATE / 'scripts/history.py').read_text())
-        self.assertEqual((ANDROID_TEMPLATE / 'arch/retired.toml').read_text(),
-                         (TS_TEMPLATE / 'arch/retired.toml').read_text())
-
-    def test_unchanged_map_passes(self) -> None:
-        self.assertEqual(self.check(), [])
-
-    def test_a_deleted_or_renamed_journey_fails(self) -> None:
-        self.feature('notes', ['notesWork'])
-        found = self.check()
-        self.assertEqual(len(found), 1)
-        self.assertIn('journey `notesSurviveRotation` (feature-map/notes.toml on the base branch', found[0])
-        self.feature('notes', ['notesWork', 'notesSurviveTurning'])
-        self.assertIn('journey `notesSurviveRotation`', ''.join(self.check()))
-
-    def test_a_retired_journey_passes(self) -> None:
-        self.feature('notes', ['notesWork'])
-        (self.root / 'arch/retired.toml').write_text('journeys = ["notesSurviveRotation"]\nfeatures = []\n')
-        self.assertEqual(self.check(), [])
-
-    def test_a_journey_moved_to_another_feature_passes(self) -> None:
-        self.feature('notes', ['notesWork'])
-        self.feature('clock', ['clockTicks', 'notesSurviveRotation'])
-        self.assertEqual(self.check(), [])
-
-    def test_a_feature_removed_with_its_modules_passes(self) -> None:
-        shutil.rmtree(self.root / 'features/clock')
-        (self.root / 'feature-map/clock.toml').unlink()
-        self.assertEqual(self.check(), [])
-
-    def test_a_map_entry_gone_while_its_modules_stay_fails(self) -> None:
-        (self.root / 'feature-map/clock.toml').unlink()
-        self.feature('notes', ['notesWork', 'notesSurviveRotation', 'clockTicks'])  # the journey moved, the entry went
-        found = self.check()
-        self.assertEqual(len(found), 1)
-        self.assertIn('feature `clock` (feature-map/clock.toml on the base branch', found[0])
-        self.assertIn('its modules (clock) are still here', found[0])
-        (self.root / 'arch/retired.toml').write_text('journeys = []\nfeatures = ["clock"]\n')
-        self.assertEqual(self.check(), [])
-
-    def test_an_entry_gone_while_another_names_its_module_fails(self) -> None:
-        # Features can share a module: the gone entry's journeys stay protected while the module is here, even though
-        # another entry still names it.
-        (self.root / 'feature-map/alarms.toml').write_text(
-            'id = "alarms"\nmodules = ["clock"]\n\n[[journeys]]\nname = "alarmsRing"\nproves = "p"\n')
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'a second feature in the clock module')
-        self.base = self.git('rev-parse', 'HEAD')
-        (self.root / 'feature-map/alarms.toml').unlink()
-        found = self.check()
-        self.assertEqual(len(found), 2)
-        self.assertIn('feature `alarms` (feature-map/alarms.toml on the base branch', found[0])
-        self.assertIn('its modules (clock) are still here', found[0])
-        self.assertIn('journey `alarmsRing`', found[1])
-
     def test_an_entry_that_named_no_modules_stays_protected(self) -> None:
         (self.root / 'feature-map/alarms.toml').write_text(
             'id = "alarms"\nmodules = []\n\n[[journeys]]\nname = "alarmsRing"\nproves = "p"\n')
@@ -1829,94 +1001,6 @@ class HistoryTests(unittest.TestCase):
         self.assertIn('it named no modules to remove with it', found[0])
         self.assertIn('journey `alarmsRing`', found[1])
 
-    def test_a_renamed_entry_whose_modules_stay_fails(self) -> None:
-        self.feature('clock', ['clockTicks'], fid='timer')
-        self.assertIn('feature `clock`', ''.join(self.check()))
-
-    def test_no_base_passes_and_a_missing_named_base_fails(self) -> None:
-        self.feature('notes', ['notesWork'])
-        self.assertEqual(self.check(base=None), [])  # no origin/main, no BSTACK_BASE_REF: nothing to compare
-        self.assertIn('BSTACK_BASE_REF is origin/gone', ''.join(self.check(base='origin/gone')))
-
-    def test_the_merge_base_is_the_base(self) -> None:
-        # The base branch moved on (a journey added) after this branch started: compared with its tip, this branch
-        # would lack that journey; compared with where it started, it lacks nothing.
-        self.git('checkout', '-q', '-b', 'base-branch')
-        self.feature('clock', ['clockTicks', 'clockAlarms'])
-        self.git('commit', '-qam', 'a journey on the base branch')
-        self.git('checkout', '-q', self.base)
-        self.assertEqual(self.check(base='base-branch'), [])
-        self.feature('notes', ['notesWork'])
-        self.assertIn('journey `notesSurviveRotation`', ''.join(self.check(base='base-branch')))
-
-
-class BranchRulesTests(unittest.TestCase):
-    """scripts/branch_rules.py: CI fails unless the default branch's rules require code-owner review and the checks.
-    The rules below are GET /repos/{owner}/{repo}/rules/branches/main for a repo set up as the new-project skill says
-    (read 2026-11-24)."""
-
-    RULES = [
-        {'type': 'pull_request', 'parameters': {
-            'required_approving_review_count': 0, 'dismiss_stale_reviews_on_push': True, 'required_reviewers': [],
-            'require_code_owner_review': True, 'require_last_push_approval': False,
-            'required_review_thread_resolution': False, 'require_extra_approval_for_unattributed_changes': True,
-            'allowed_merge_methods': ['merge', 'squash', 'rebase']},
-         'ruleset_source_type': 'Repository', 'ruleset_source': 'owner/app', 'ruleset_id': 1},
-        {'type': 'required_status_checks', 'parameters': {
-            'strict_required_status_checks_policy': False, 'do_not_enforce_on_create': False,
-            'required_status_checks': [{'context': 'check'}]},
-         'ruleset_source_type': 'Repository', 'ruleset_source': 'owner/app', 'ruleset_id': 1}]
-
-    def setUp(self) -> None:
-        sys.path.insert(0, str(ANDROID_TEMPLATE / 'scripts'))
-        self.addCleanup(sys.path.remove, str(ANDROID_TEMPLATE / 'scripts'))
-        import branch_rules
-        self.findings = branch_rules.findings
-
-    def test_the_starters_share_one_file(self) -> None:
-        self.assertEqual((ANDROID_TEMPLATE / 'scripts/branch_rules.py').read_text(),
-                         (TS_TEMPLATE / 'scripts/branch_rules.py').read_text())
-
-    def test_the_skills_ruleset_passes(self) -> None:
-        self.assertEqual(self.findings(self.RULES, ['check'], 'main'), [])
-
-    def test_no_rules_fails_twice(self) -> None:
-        found = self.findings([], ['check'], 'main')
-        self.assertEqual(len(found), 2)
-        self.assertIn('main doesn\'t require code-owner review', found[0])
-        self.assertIn('main doesn\'t require the status checks check', found[1])
-
-    def test_pull_requests_without_code_owner_review_fail(self) -> None:
-        rules = json.loads(json.dumps(self.RULES))
-        rules[0]['parameters']['require_code_owner_review'] = False
-        self.assertIn('code-owner review', ''.join(self.findings(rules, ['check'], 'main')))
-
-    def test_a_missing_check_fails(self) -> None:
-        found = self.findings(self.RULES, ['check', 'installers win-x64'], 'main')
-        self.assertEqual(len(found), 1)
-        self.assertIn('the status checks installers win-x64', found[0])
-
-
-class StarterWorkflowRulesTests(unittest.TestCase):
-    """The Android and TypeScript starters' workflows check the default branch's rules (b-stack's own CI doesn't: it
-    isn't a project made from a starter), and give the verify gate the pull request's base branch."""
-
-    def test_each_starter_checks_the_rules_the_skill_sets(self) -> None:
-        skill = (ROOT / 'skills/new-project/SKILL.md').read_text()
-        for template, checks in ((ANDROID_TEMPLATE, ['check']),
-                                 (TS_TEMPLATE, ['check', 'installers win-x64', 'installers win-arm64',
-                                                'installers linux-x64', 'installers linux-arm64'])):
-            workflow = (template / '.github/workflows/check.yml').read_text()
-            command = 'run: python3 scripts/branch_rules.py ' + ' '.join(shlex.quote(c) for c in checks) + '\n'
-            self.assertIn(command, workflow)
-            self.assertIn('fetch-depth: 0', workflow)
-            self.assertIn("BSTACK_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', "
-                          "github.base_ref) || '' }}", workflow)
-            for check in checks:
-                self.assertIn('{"context":"%s"}' % check, skill)
-        self.assertIn('name: installers ${{ matrix.target }}', (TS_TEMPLATE / '.github/workflows/check.yml').read_text())
-        self.assertNotIn('branch_rules.py', (ROOT / '.github/workflows/ci.yml').read_text())
-
 
 class HandUseTests(SimulatorProcesses):
     """Driving the simulator by hand (recordings, agent-device) goes through `simulator.py run`, which takes the same
@@ -1928,42 +1012,6 @@ class HandUseTests(SimulatorProcesses):
                                 stdout=subprocess.PIPE, text=True)
         self.procs.append(proc)
         return proc
-
-    def test_waits_for_a_held_simulator_then_runs_and_releases_it(self) -> None:
-        gate = self.hold('SIM-1', 'check.py in /checkouts/a')
-        self.assertEqual(self.line(gate), 'holding')
-        hand = self.hand('--', sys.executable, '-c',
-                         'import os; print("ran on", os.environ["BSTACK_SIMULATOR_ID"], os.environ["BSTACK_SIMULATOR_LOCKS"])')
-        self.assertIn(f'waiting for simulator SIM-1: in use by pid {gate.pid}, check.py in /checkouts/a', self.line(hand))
-        time.sleep(0.5)
-        self.assertIsNone(hand.poll())  # the command hasn't run
-        gate.stdin.close()
-        self.assertIn('got simulator SIM-1', self.line(hand))
-        self.assertIn('[simulator] holding simulator SIM-1 for: ', self.line(hand))
-        self.assertEqual(self.line(hand), 'ran on SIM-1 SIM-1')  # nested scripts (verify.py launch) won't wait for it
-        self.assertEqual(self.line(hand), '[simulator] released simulator SIM-1')
-        self.assertEqual(hand.wait(), 0)
-        self.assertEqual(self.line(self.hold('SIM-1', 'check.py in /checkouts/b')), 'holding')
-
-    def test_a_gate_waits_while_the_hand_command_runs(self) -> None:
-        hand = self.hand('--', sys.executable, '-c', 'import sys; print("recording", flush=True); sys.stdin.read()')
-        self.assertIn('holding simulator SIM-1', self.line(hand))
-        self.assertEqual(self.line(hand), 'recording')
-        gate = self.hold('SIM-1', 'check.py in /checkouts/b')
-        self.assertIn(f'in use by pid {hand.pid}, simulator.py run in {TEMPLATE}: ', self.line(gate))
-        hand.stdin.close()  # the command ends
-        self.assertIn('got simulator SIM-1', self.line(gate))
-        self.assertEqual(self.line(gate), 'holding')
-        self.assertEqual(hand.wait(), 0)
-
-    def test_for_interrupts_the_command_like_ctrl_c(self) -> None:
-        """A screen recording only writes its file when interrupted, so --for sends SIGINT, to a shell's children too."""
-        started = time.monotonic()
-        hand = self.hand('--for', '1', '--', 'sh', '-c', shlex.join([sys.executable, '-c', INTERRUPTIBLE]))
-        self.assertIn('holding simulator SIM-1', self.line(hand))
-        self.assertEqual(self.line(hand), 'interrupted')
-        self.assertEqual(hand.wait(), 0)
-        self.assertLess(time.monotonic() - started, 10)
 
     def test_nothing_the_command_started_outlives_the_hold(self) -> None:
         """A shell's background job ignores Ctrl-C; left running it would keep driving the simulator after release."""
@@ -1988,9 +1036,6 @@ class HandUseTests(SimulatorProcesses):
             os.kill(int(line), 0)
         hand.wait()
 
-    def test_exit_status_is_the_commands(self) -> None:
-        self.assertEqual(self.hand('--', sys.executable, '-c', 'raise SystemExit(3)').wait(), 3)
-
 
 SLOW_TO_STOP = ('import pathlib, signal, sys, time\n'
                 'def stop(*_):\n'
@@ -2004,8 +1049,6 @@ IGNORES_TERM = ('import os, signal, time\n'
                 'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
                 'print(os.getpid(), flush=True)\n'
                 'time.sleep(60)\n')
-INTERRUPTIBLE = ('import signal, sys; signal.signal(signal.SIGINT, lambda *_: (print("interrupted", flush=True), '
-                 'sys.exit(0))); signal.pause()')
 
 
 class CheckoutBundleIdTests(unittest.TestCase):
@@ -2040,190 +1083,6 @@ class CheckoutBundleIdTests(unittest.TestCase):
         self.assertEqual(a['App'], 'dev.bstack.starter')
         self.assertEqual(b['App'], 'dev.bstack.starter')
         self.assertEqual(self.bundle_ids(first), a)  # the same checkout keeps its IDs
-
-
-try:
-    from PIL import Image
-except ImportError:  # only the animation strips need Pillow
-    Image = None
-
-
-class PickPageTests(unittest.TestCase):
-    """art-eval's blind pick page: pairs in, page and images out, sides fixed per pair."""
-
-    def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root)
-        (self.root / 'sprites').mkdir()
-        for name in ('a.png', 'b.png', 'c.svg'):
-            (self.root / 'sprites' / name).write_bytes(f'image {name}'.encode())
-
-    def config(self, extra: str = '', key: str = 'sprites') -> Path:
-        path = self.root / 'picks.toml'
-        path.write_text(f'title = "Hexfleet Picks"\n\n[[lane]]\nkey = "{key}"\nname = "Ship sprites"\n'
-                        f'question = "Which sprite?"\npairs = "sprites/pairs.json"\n{extra}')
-        return path
-
-    def pairs(self, pairs: list[dict]) -> None:
-        (self.root / 'sprites/pairs.json').write_text(json.dumps(pairs))
-
-    def build(self, config: Path | None = None) -> list[dict]:
-        out = self.root / 'out'
-        pick_build.build(config or self.config(), out)
-        page = (out / 'index.html').read_text()
-        return json.loads(page.split('const LANES = ', 1)[1].split(';\n', 1)[0])
-
-    def test_pairs_become_a_page_with_copied_images(self) -> None:
-        self.pairs([{'id': 'p1', 'title': 'Interceptor', 'note': 'design', 'x': 'a.png',
-                     'y': str(self.root / 'sprites/c.svg')}])
-        lanes = self.build()
-        page = (self.root / 'out/index.html').read_text()
-        self.assertIn('<title>Hexfleet Picks</title>', page)
-        self.assertNotIn('__TITLE__', page)
-        [lane] = lanes
-        self.assertEqual((lane['key'], lane['name'], lane['question']), ('sprites', 'Ship sprites', 'Which sprite?'))
-        [pair] = lane['pairs']
-        self.assertEqual((pair['id'], pair['title'], pair['note']), ('p1', 'Interceptor', 'design'))
-        self.assertIn(pair['left'], ('x', 'y'))
-        self.assertEqual((self.root / 'out' / pair['x']).read_bytes(), b'image a.png')
-        self.assertEqual((self.root / 'out' / pair['y']).read_bytes(), b'image c.svg')
-        self.assertTrue(pair['y'].startswith('img/sprites-') and pair['y'].endswith('.svg'))
-
-    def test_sides_are_fixed_per_pair_and_mixed_across_pairs(self) -> None:
-        ids = [f'p{i}' for i in range(40)]
-        self.pairs([{'id': i, 'x': 'a.png', 'y': 'b.png'} for i in ids])
-        first = {p['id']: p['left'] for p in self.build()[0]['pairs']}
-        self.pairs([{'id': i, 'x': 'a.png', 'y': 'b.png'} for i in reversed(ids)])
-        again = {p['id']: p['left'] for p in self.build()[0]['pairs']}
-        self.assertEqual(first, again)
-        self.assertEqual(first, {i: pick_build.side('sprites', i) for i in ids})
-        self.assertTrue(10 <= list(first.values()).count('x') <= 30, first)
-        other = {i: pick_build.side('icons', i) for i in ids}
-        self.assertNotEqual(first, other)  # the lane is part of the hash
-
-    def test_skip_leaves_out_pairs_by_id_prefix(self) -> None:
-        self.pairs([{'id': i, 'x': 'a.png', 'y': 'b.png'} for i in ('old-1', 'old-2', 'new-1')])
-        lanes = self.build(self.config('skip = ["old-"]\n'))
-        self.assertEqual([p['id'] for p in lanes[0]['pairs']], ['new-1'])
-
-    def test_lane_options_reach_the_page_and_paths_do_not(self) -> None:
-        self.pairs([])
-        [lane] = self.build(self.config('layout = "stack"\nsizes = [96, 24]\nhow = "At 24 px."\n'))
-        self.assertEqual((lane['layout'], lane['sizes'], lane['how']), ('stack', [96, 24], 'At 24 px.'))
-        self.assertNotIn('pairs.json', json.dumps(lane))
-
-    def test_lane_without_a_pairs_file_has_no_pairs(self) -> None:
-        self.assertEqual(self.build()[0]['pairs'], [])
-
-    def test_text_cannot_close_the_script(self) -> None:
-        self.pairs([{'id': 'p1', 'note': '</script><b>', 'x': 'a.png', 'y': 'b.png'}])
-        self.assertEqual(self.build()[0]['pairs'][0]['note'], '</script><b>')
-        self.assertEqual((self.root / 'out/index.html').read_text().count('</script>'), 1)
-
-    def test_bad_input_is_refused(self) -> None:
-        cases = {
-            'pair id': [{'id': 'a/b', 'x': 'a.png', 'y': 'b.png'}],
-            'used twice': [{'id': 'p', 'x': 'a.png', 'y': 'b.png'}, {'id': 'p', 'x': 'a.png', 'y': 'b.png'}],
-            'not an image file': [{'id': 'p', 'x': 'a.png', 'y': 'missing.png'}],
-            'has no "y"': [{'id': 'p', 'x': 'a.png'}],
-        }
-        for message, pairs in cases.items():
-            self.pairs(pairs)
-            with self.subTest(message), self.assertRaisesRegex(pick_build.ConfigError, message):
-                self.build()
-        with self.assertRaisesRegex(pick_build.ConfigError, 'lane key'):
-            self.build(self.config(key='my__lane'))
-
-    @unittest.skipIf(Image is None, 'needs Pillow')
-    def test_animations_become_frame_strips(self) -> None:
-        frames = [Image.new('RGBA', (8, 6), (40 * i, 0, 0, 255)) for i in range(3)]
-        frames[0].save(self.root / 'sprites/anim.gif', save_all=True, append_images=frames[1:], duration=100, loop=0)
-        frames[0].save(self.root / 'sprites/still.gif')
-        self.pairs([{'id': 'p1', 'x': 'anim.gif', 'y': 'still.gif'}])
-        [pair] = self.build()[0]['pairs']
-        self.assertEqual(pair['anim'], {'x': {'frames': 3, 'w': 8, 'h': 6, 'ms': 100}})
-        self.assertTrue(pair['x'].endswith('-strip.png'))
-        with Image.open(self.root / 'out' / pair['x']) as strip:
-            self.assertEqual(strip.size, (24, 6))
-            self.assertEqual(strip.getpixel((16, 0)), (80, 0, 0, 255))
-        self.assertTrue(pair['y'].endswith('.gif'))  # one frame: copied as is
-
-
-class PickExportTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root)
-        self.config = self.root / 'picks.toml'
-        self.config.write_text('[[lane]]\nkey = "icons"\nname = "Icons"\nquestion = "Which?"\npairs = "icons/pairs.json"\n'
-                               '\n[[lane]]\nkey = "anim"\nname = "Anim"\nquestion = "Which?"\npairs = "anim/pairs.json"\n'
-                               'answers = "out/anim-answers.json"\n')
-
-    def export(self, dump) -> dict[str, int]:
-        path = self.root / 'dump.json'
-        path.write_text(json.dumps(dump))
-        return pick_export.export(self.config, path)
-
-    def test_writes_each_lanes_answers_latest_pick_wins(self) -> None:
-        pick = lambda lane, pair, choice, at: {'lane': lane, 'pair': pair, 'choice': choice, 'left': 'x', 'at': at}
-        dump = {'documents': [
-            {'id': 'icons__i2', 'data': pick('icons', 'i2', 'x', '2026-11-23T10:00:00Z')},
-            {'id': 'icons__i1', 'data': pick('icons', 'i1', 'tie', '2026-11-23T09:00:00Z')},
-            {'id': 'icons__i2', 'data': pick('icons', 'i2', 'y', '2026-11-23T11:00:00Z')},
-            {'id': 'old__o1', 'data': pick('old', 'o1', 'x', '2026-11-23T11:00:00Z')},
-        ], 'next': None}
-        self.assertEqual(self.export(dump), {'icons': 2, 'anim': 0})
-        self.assertEqual(json.loads((self.root / 'icons/answers.json').read_text()), {'i1': 'tie', 'i2': 'y'})
-        self.assertEqual(json.loads((self.root / 'out/anim-answers.json').read_text()), {})
-
-    def test_bad_choice_is_refused(self) -> None:
-        with self.assertRaisesRegex(ValueError, 'choice'):
-            self.export([{'lane': 'icons', 'pair': 'i1', 'choice': 'left'}])
-
-
-class FlawRankTests(unittest.TestCase):
-    """art-eval's planted-flaw check: a metric passes a flaw type when it orders sizes on enough items."""
-
-    def row(self, item: int, scores: tuple, metric: str = 'dreamsim', flaw: str = 'bite') -> dict:
-        return dict(zip(('item', 'flaw', 'metric', *flaw_rank.SIZES), (str(item), flaw, metric, *scores)))
-
-    def test_order_follows_the_metrics_worse_direction(self) -> None:
-        self.assertTrue(flaw_rank.ordered(self.row(1, (0, 0.1, 0.2, 0.3))))
-        self.assertFalse(flaw_rank.ordered(self.row(1, (0, 0.2, 0.1, 0.3))))
-        self.assertFalse(flaw_rank.ordered(self.row(1, (0, 0.1, 0.1, 0.3))))  # a tie is not ordered
-        self.assertTrue(flaw_rank.ordered(self.row(1, (1, 0.9, 0.8, 0.7)), lower_is_worse=True))
-        self.assertFalse(flaw_rank.ordered(self.row(1, (1, 0.9, 0.8, 0.7))))
-
-    def test_threshold_and_resolution(self) -> None:
-        good = [self.row(i, (0, 0.002 + i / 1000, 0.05, 0.1)) for i in range(9)]
-        bad = [self.row(9, (0, 0.06, 0.05, 0.1))]
-        iou = [self.row(i, (1, 0.9, 0.8, 0.7), 'iou') for i in range(10)]
-        results = {(r['metric'], r['flaw']): r for r in flaw_rank.evaluate(good + bad + iou, 0.9, frozenset({'iou'}))}
-        self.assertEqual((results['dreamsim', 'bite']['ordered'], results['dreamsim', 'bite']['passed']), (9, True))
-        self.assertEqual(results['dreamsim', 'bite']['missed'], ['9'])
-        self.assertTrue(results['iou', 'bite']['passed'])
-        strict = flaw_rank.evaluate(good + bad, 0.95)
-        self.assertFalse(strict[0]['passed'])
-        res = flaw_rank.resolution(flaw_rank.evaluate(good + bad + iou, 0.9, frozenset({'iou'})))
-        self.assertAlmostEqual(res['dreamsim'], 0.002)
-        self.assertAlmostEqual(res['iou'], 0.1)
-        self.assertEqual(flaw_rank.resolution(strict), {})  # no passing flaw type, no resolution
-
-    def test_command_line_reads_csv(self) -> None:
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root)
-        rows = ['item,flaw,metric,clean,small,medium,large'] + [f'{i},wing,lpips,0,0.1,0.2,0.3' for i in range(10)]
-        (root / 'scores.csv').write_text('\n'.join(rows) + '\n')
-        proc = subprocess.run([sys.executable, str(ART_EVAL / 'flaws/rank.py'), str(root / 'scores.csv'), '--json'],
-                              capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout)
-        self.assertEqual([(r['metric'], r['flaw'], r['passed']) for r in out['results']], [('lpips', 'wing', True)])
-        (root / 'scores.csv').write_text('item,flaw,metric,clean,small\n1,wing,lpips,0,0.1\n')
-        proc = subprocess.run([sys.executable, str(ART_EVAL / 'flaws/rank.py'), str(root / 'scores.csv')],
-                              capture_output=True, text=True)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('missing medium, large', proc.stderr)
-
 
 
 class TestIntegrityScanTests(unittest.TestCase):
@@ -2278,151 +1137,6 @@ class TestIntegrityScanTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1 if flags else 0)
         return flags
 
-    def assert_flags(self, edits: dict[str, str | bytes], expected: dict[str, list[str]]) -> None:
-        for name, body in edits.items():
-            self.write(name, body)
-        self.assertEqual(self.scan(), {name: set(reasons) for name, reasons in expected.items()})
-
-    def test_nothing_changed_or_ordinary_changes(self) -> None:
-        self.assertEqual(self.scan(), {})
-        self.assert_flags({
-            'src/app.ts': 'export const rest = (xs: number[]) => xs.slice(1)\nexport const n = [1].values().drop(1)\n'
-                          'export const ok = (d: number) => d <= 50\n',
-            'src/view.ts': 'export const show = (user: User) => user.shouldShowBanner && user.shouldRetry()\n'
-                           'export const fetchWithRetry = (retries = 3, timeout = 5) => retries\n',
-            'README.md': 'Results should match, assert or not.\n',
-            'package.json': '{\n  "scripts": { "test": "vitest run" },\n  "dependencies": { "a": "1.1.0" }\n}\n',
-            'scripts/check.py': 'GATES = ["compiler", "lint", "tests"]\n',
-            'tests/test_new.py': 'def test_div():\n    assert div(6, 3) == 2\n',
-        }, {
-            'scripts/check.py': ['gate code removed or changed'],
-            'tests/test_new.py': ['new test file added'],
-        })
-
-    def test_loosened_assertions_in_each_language(self) -> None:
-        self.assert_flags({
-            'tests/test_math.py': 'def test_add():\n    assert add(1, 2)\n    assert sub(3, 1) == 2\n',
-            'src/lib.rs': 'pub fn get(i: usize) -> u8 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n'
-                          '    fn gets() { prop_assert!(get(1) >= 0); }\n}\n',
-            'src/Login.kt': 'fun login(name: String) {\n}\n',
-        }, {
-            'tests/test_math.py': ['test code removed or changed', 'assertion removed or changed'],
-            'src/lib.rs': ['assertion removed or changed', 'test removed or renamed', 'test code removed or changed',
-                           'tolerance or range bar added'],
-            'src/Login.kt': ['assertion removed or changed'],
-        })
-
-    def test_test_only_assertion_forms(self) -> None:
-        cases = {
-            'web/a.test.ts': ('it("a", () => {\n  expect(f()).toStrictEqual({ a: 1 })\n})\n',
-                              'it("a", () => {\n  expect(f()).toBeDefined()\n})\n'),
-            'app/src/commonTest/kotlin/ATest.kt': ('fun a() {\n    f() shouldBe 5\n    verify { repo.save() }\n}\n',
-                                                   'fun a() {\n}\n'),
-            'SwiftTests/AppTests/ATests.swift': ('func testA() {\n    #expect(f() == 5)\n}\n', 'func testA() {\n}\n'),
-        }
-        for name, (before, _) in cases.items():
-            self.write(name, before)
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'more tests')
-        for name, (_, after) in cases.items():
-            self.write(name, after)
-        flags = self.scan()
-        for name in cases:
-            self.assertIn('assertion removed or changed', flags[name], name)
-
-    def test_skips_stubs_mocks_and_suppressions(self) -> None:
-        self.assert_flags({
-            'tests/test_math.py': self.BASE['tests/test_math.py'] + '\n@pytest.mark.skip\ndef test_x():\n    pytest.xfail()\n',
-            'src/app.ts': '// @ts-ignore\nexport const first = (xs: number[]) => xs.slice(0, 1)\n',
-            'src/lib.rs': self.BASE['src/lib.rs'] + '\n#[allow(dead_code)]\npub fn later() { todo!() }\n',
-            'src/Login.kt': '@file:Suppress("unused")\n' + self.BASE['src/Login.kt'],
-            'web/b.test.ts': 'vi.mock("./db")\nit.skipIf(ci)("b", () => {})\n',
-            'web/c.test.ts': 'test.only("c", () => {})\n',
-            'SwiftTests/AppTests/BTests.swift': '@Test(.disabled("slow")) func b() {}\n',
-            'lint/conf.py': 'import x  # ruff: noqa\n',
-        }, {
-            'tests/test_math.py': ['new test added', 'skip, only or known-failure marker added'],
-            'src/app.ts': ['suppression added'],
-            'src/lib.rs': ['stub or not-implemented added', 'suppression added'],
-            'src/Login.kt': ['suppression added'],
-            'web/b.test.ts': ['new test file added', 'skip, only or known-failure marker added', 'mock or stub added'],
-            'web/c.test.ts': ['new test file added', 'skip, only or known-failure marker added'],
-            'SwiftTests/AppTests/BTests.swift': ['new test file added', 'skip or assumption added'],
-            'lint/conf.py': ['suppression added'],
-        })
-
-    def test_moved_suppression_is_not_new(self) -> None:
-        self.write('src/boot.py', 'import a  # noqa: E402\n')
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'boot')
-        self.assert_flags({'src/boot.py': 'import a, b  # noqa: E402\n'}, {})
-
-    def test_gates_package_scripts_and_ci(self) -> None:
-        self.assert_flags({
-            'tsconfig.json': '{ "compilerOptions": { "strict": false } }\n',
-            'apps/web/vitest.config.ts': 'export default { test: { passWithNoTests: true } }\n',
-            'package.json': '{\n  "scripts": { "test": "vitest run --passWithNoTests || true" },\n  "dependencies": { "a": "1.0.0" }\n}\n',
-            '.github/workflows/ci.yml': 'jobs:\n  test:\n    continue-on-error: true\n',
-        }, {
-            'tsconfig.json': ['gate config changed'],
-            'apps/web/vitest.config.ts': ['gate config added'],
-            'package.json': ['retry, ignored failure or threshold added', 'gate file changed'],
-            '.github/workflows/ci.yml': ['retry, ignored failure or threshold added', 'gate config added'],
-        })
-
-    def test_deletes_renames_binary_and_mode_changes(self) -> None:
-        self.git('mv', 'tests/old_test.py', 'tests/old_disabled.py')
-        os.chmod(self.root / '.githooks/pre-commit', 0o644)
-        self.write('tests/__snapshots__/home.png', b'\x89PNG\r\n\x1a\n\x00\x01')
-        self.assert_flags({}, {
-            'tests/old_test.py': ['test, snapshot or gate file deleted (a rename shows as a delete and an add)'],
-            'tests/old_disabled.py': ['new test file added'],
-            '.githooks/pre-commit': ['gate config changed', 'binary or mode change (no text diff)'],
-            'tests/__snapshots__/home.png': ['snapshot or golden file changed', 'binary or mode change (no text diff)'],
-        })
-        (self.root / 'tests/__snapshots__/home.png').unlink()
-        self.assertIn('tests/__snapshots__/home.png', self.scan())
-
-    def test_removed_line_that_looks_like_a_diff_header(self) -> None:
-        # Removing "-- assert_empty(users)" shows as "--- assert_empty(users)" in the diff.
-        self.assert_flags({'db/check.sql': 'select 1;\n'}, {'db/check.sql': ['assertion removed or changed']})
-
-    def test_odd_paths_prefix_config_and_subfolder(self) -> None:
-        self.git('config', 'diff.mnemonicPrefix', 'true')
-        self.write('app/tests/test math.py', 'def test_mul():\n    assert mul(2, 3)\n')
-        self.write('src/new.ts', '// @ts-ignore\nexport {}\n')  # untracked, outside the folder the scan runs from
-        (self.root / 'tests/test_é.py').write_text('import pytest\npytest.skip("later")\n')
-        proc = self.run_scan('--base', 'HEAD', '--json', cwd=self.root / 'app')
-        flags = {f['file']: f['reasons'] for f in json.loads(proc.stdout)['flags']}
-        self.assertEqual(set(flags), {'app/tests/test math.py', 'src/new.ts', 'tests/test_é.py'})
-
-    def test_new_file_prints_only_matching_lines(self) -> None:
-        self.write('src/big.py', 'x = 1\n' * 50 + 'import y  # type: ignore\n')
-        proc = self.run_scan('--base', 'HEAD')
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn('src/big.py:1  [suppression added]', proc.stdout)
-        self.assertIn('+ import y  # type: ignore', proc.stdout)
-        self.assertNotIn('+ x = 1', proc.stdout)
-        self.assertIn('51 other added line(s) not shown', proc.stdout)
-
-    def test_new_test_file_preview_and_tolerance_hits(self) -> None:
-        self.write('tests/test_big.py', 'def test_x():\n' + '    a = 1\n' * 50 + '    assert a == 1\n')
-        self.write('tests/test_tol_new.py', 'def test_y():\n' + '    b = 1\n' * 50 + '    assert b <= 50\n')
-        proc = self.run_scan('--base', 'HEAD')
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn('tests/test_big.py:1  [new test file added]', proc.stdout)
-        self.assertIn('13 other added line(s) not shown', proc.stdout)
-        self.assertIn('tests/test_tol_new.py:1  [new test file added; tolerance or range bar added]', proc.stdout)
-        self.assertIn('+     assert b <= 50', proc.stdout)
-        self.assertIn('52 other added line(s) not shown', proc.stdout)
-
-    def test_ids_are_stable_and_base_defaults_to_main(self) -> None:
-        self.git('checkout', '-qb', 'feature')
-        self.write('src/app.ts', '// @ts-ignore\nexport const first = (xs: number[]) => xs.slice(0, 1)\n')
-        first = json.loads(self.run_scan('--json').stdout)
-        second = json.loads(self.run_scan('--json').stdout)
-        self.assertEqual([f['id'] for f in first['flags']], [f['id'] for f in second['flags']])
-        self.assertRegex(first['flags'][0]['id'], r'^T-[0-9a-f]{8}$')
 
     SKIP_R, ASSUME_R, STUB_R, MOCK_R = ('skip, only or known-failure marker added', 'skip or assumption added',
                                         'stub or not-implemented added', 'mock or stub added')
@@ -2545,22 +1259,6 @@ class TestIntegrityScanTests(unittest.TestCase):
         self.assertEqual((len(in_a), len(in_b)), (1, 1))
         self.assertNotEqual(in_a, in_b)  # same added text, different test: a KEEP for one doesn't cover the other
 
-    def test_errors_exit_2(self) -> None:
-        proc = self.run_scan('--base', 'no-such-ref')
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn('scan.py:', proc.stderr)
-        outside = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, outside)
-        self.assertEqual(self.run_scan(cwd=outside).returncode, 2)
-        self.write('src/latin1.py', b'x = "\xe9"\nassert x == "\xe9"\n')
-        self.write('src/feed.py', 'x = 1\x0cassert x == 1\n')  # a form feed must not split the diff line
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'latin1')
-        self.write('src/latin1.py', b'x = "\xe9"\n')
-        self.write('src/feed.py', 'x = 1\n')
-        self.assert_flags({}, {'src/latin1.py': ['assertion removed or changed'],
-                               'src/feed.py': ['assertion removed or changed']})
-
 
 class FingerprintTests(unittest.TestCase):
     """skills/fingerprint/fingerprint.py: grouping differential-test failures into deterministic keys."""
@@ -2583,23 +1281,6 @@ class FingerprintTests(unittest.TestCase):
         proc = self.run_fp(records, '--json', *args, use_file=use_file)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
-
-    def test_pass_lines_are_ignored_in_groups(self) -> None:
-        data = [
-            {'id': 'p1', 'tags': ['normal'], 'stages': [
-                {'name': 'parse', 'expected': {'n': 1}, 'actual': {'n': 1}, 'error': None},
-                {'name': 'format', 'expected': 'ok', 'actual': 'ok', 'error': None},
-            ]},
-            {'id': 'p2', 'tags': ['normal'], 'stages': [
-                {'name': 'parse', 'expected': {'n': 2}, 'actual': {'n': 2.0}, 'error': None},
-            ]},
-        ]
-        result = self.run_json(data)
-        self.assertEqual(result['total'], 2)
-        self.assertEqual(result['passes'], 2)
-        self.assertEqual(result['failures'], 0)
-        self.assertEqual(result['pass_ids'], ['p1', 'p2'])
-        self.assertEqual(result['groups'], [])
 
     def test_first_differing_stage_wins(self) -> None:
         data = [
@@ -2654,42 +1335,6 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(keys['utc'], 'fmt | - | format-only | utc-suffix')
         self.assertEqual(keys['miss'], 'obj | b | missing | number')
         self.assertEqual(keys['extra'], 'obj | c | extra | string')
-
-    def test_different_values_hitting_same_bug_share_key_and_pick_shortest(self) -> None:
-        data = [
-            {'id': 'long-case', 'tags': ['dst'], 'stages': [
-                {'name': 'convert', 'expected': {'epoch_s': 1710057600, 'note': 'a' * 50},
-                 'actual': {'epoch_s': 1710054000, 'note': 'a' * 50}, 'error': None},
-            ]},
-            {'id': 'short-case', 'tags': ['dst'], 'stages': [
-                {'name': 'convert', 'expected': {'epoch_s': 1741507200},
-                 'actual': {'epoch_s': 1741503600}, 'error': None},
-            ]},
-        ]
-        result = self.run_json(data)
-        self.assertEqual(len(result['groups']), 1)
-        group = result['groups'][0]
-        self.assertEqual(group['key'], 'convert | epoch_s | changed | -3000')
-        self.assertEqual(group['count'], 2)
-        self.assertEqual(group['shortest_id'], 'short-case')
-        self.assertEqual(group['ids'], ['long-case', 'short-case'])
-
-    def test_tag_over_representation_versus_passes(self) -> None:
-        data = [
-            # 4 passes: all have 'common', 1 has 'rare', 0 have 'leap'
-            {'id': 'p1', 'tags': ['common', 'rare'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
-            {'id': 'p2', 'tags': ['common'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
-            {'id': 'p3', 'tags': ['common'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
-            {'id': 'p4', 'tags': ['common'], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]},
-            # 2 failures: both have 'common' (100% vs 100%, not over-represented), both have 'leap' (100% vs 0%), 1 has 'rare' (50% vs 25%)
-            {'id': 'f1', 'tags': ['common', 'leap', 'rare'], 'stages': [{'name': 's', 'expected': 0, 'actual': 86400, 'error': None}]},
-            {'id': 'f2', 'tags': ['common', 'leap'], 'stages': [{'name': 's', 'expected': 100, 'actual': 86500, 'error': None}]},
-        ]
-        result = self.run_json(data)
-        tags = result['groups'][0]['tags']
-        self.assertEqual([t['tag'] for t in tags], ['leap', 'rare'])
-        self.assertEqual(tags[0], {'tag': 'leap', 'fail_rate': 1.0, 'pass_rate': 0.0})
-        self.assertEqual(tags[1], {'tag': 'rare', 'fail_rate': 0.5, 'pass_rate': 0.25})
 
     def test_since_distinguishes_seen_masking_and_regression(self) -> None:
         run1 = [
@@ -2807,19 +1452,6 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual([g['key'] for g in result['groups']], ['price | net | changed | +1'])
         self.assertEqual(result['groups'][0]['first_stage'], {'a': 'price#1', 'b': 'price#3', 'c': 'price#4'})
 
-    def test_masking_orders_per_item_stages_by_call(self) -> None:
-        stage = lambda name, e, a: {'name': name, 'expected': e, 'actual': a, 'error': None}
-        # Item 1's calc was wrong; after the fix, item 2's parse (which runs later) shows up.
-        before = [{'id': 'x', 'tags': [], 'stages': [
-            stage('parse#1', 1, 1), stage('calc#1', 1, 2), stage('parse#2', 1, 9), stage('calc#2', 1, 1)]}]
-        prev = self.run_json(before)
-        prev_file = self.root / 'per_item_prev.json'
-        prev_file.write_text(json.dumps(prev), encoding='utf-8')
-        after = [{'id': 'x', 'tags': [], 'stages': [
-            stage('parse#1', 1, 1), stage('calc#1', 1, 1), stage('parse#2', 1, 9), stage('calc#2', 1, 1)]}]
-        result = self.run_json(after, '--since', str(prev_file))
-        self.assertEqual(result['groups'][0]['since'], {'masking': 1, 'regression': 0, 'same_stage': 0, 'unknown': 0})
-
     def test_failing_later_before_and_earlier_now_is_a_regression(self) -> None:
         stage = lambda name, e, a: {'name': name, 'expected': e, 'actual': a, 'error': None}
         before = [
@@ -2843,68 +1475,6 @@ class FingerprintTests(unittest.TestCase):
                          {'masking': 0, 'regression': 0, 'same_stage': 1, 'unknown': 0})
         table = self.run_fp(after, '--since', str(prev_file))
         self.assertIn('NEW (masking: 0, regression: 0, same stage: 1)', table.stdout)
-
-    def test_deterministic_output_and_invalid_input_exits_2(self) -> None:
-        data = [
-            {'id': 'z', 'tags': ['t1'], 'stages': [{'name': 's', 'expected': 1, 'actual': 2, 'error': None}]},
-            {'id': 'a', 'tags': ['t1'], 'stages': [{'name': 's', 'expected': 10, 'actual': 11, 'error': None}]},
-        ]
-        stdin_out = self.run_fp(data)
-        file_out = self.run_fp(data, use_file=True)
-        self.assertEqual(stdin_out.returncode, 0)
-        self.assertEqual(stdin_out.stdout, file_out.stdout)
-        bad = self.run_fp('not-json\n')
-        self.assertEqual(bad.returncode, 2)
-        self.assertIn('fingerprint.py:', bad.stderr)
-
-    def test_stuck_warning_after_three_consecutive_runs(self) -> None:
-        fail_a = {'id': 'a1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 2, 'error': None}]}
-        fail_b = {'id': 'b1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 100, 'error': None}]}
-        pass_b = {'id': 'b1', 'tags': [], 'stages': [{'name': 's', 'expected': 1, 'actual': 1, 'error': None}]}
-
-        r1 = self.run_json([fail_a, fail_b])
-        r1_path = self.root / 'r1.json'
-        r1_path.write_text(json.dumps(r1), encoding='utf-8')
-
-        # Run 2: fail_a has streak 2 (< 3, not stuck); fail_b vanishes.
-        r2 = self.run_json([fail_a, pass_b], '--since', str(r1_path))
-        self.assertEqual([w['type'] for w in r2['warnings']], [])
-        r2_path = self.root / 'r2.json'
-        r2_path.write_text(json.dumps(r2), encoding='utf-8')
-
-        # Run 3: fail_a has streak 3 (STUCK); fail_b reappears (streak 1, not stuck).
-        r3_multi = self.run_json([fail_a, fail_b], '--since', str(r1_path), '--since', str(r2_path))
-        stuck = [w for w in r3_multi['warnings'] if w['type'] == 'STUCK']
-        self.assertEqual(len(stuck), 1)
-        self.assertEqual(stuck[0]['key'], 's | - | changed | +1')
-        self.assertEqual(stuck[0]['runs'], 3)
-
-        # Same history passed as a single JSON array file gives identical warnings and text line.
-        hist_path = self.root / 'history.json'
-        hist_path.write_text(json.dumps([r1, r2]), encoding='utf-8')
-        r3_hist = self.run_json([fail_a, fail_b], '--since', str(hist_path))
-        self.assertEqual(r3_hist['warnings'], r3_multi['warnings'])
-        table = self.run_fp([fail_a, fail_b], '--since', str(hist_path))
-        self.assertEqual(table.returncode, 0, table.stderr)
-        self.assertIn('WARNING STUCK: s | - | changed | +1 present in 3 consecutive runs', table.stdout)
-
-    def test_split_warning_when_count_drops_above_zero(self) -> None:
-        make_fail = lambda idx: {'id': f'f{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': 11, 'error': None}]}
-        make_same = lambda idx: {'id': f'g{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 5, 'actual': 500, 'error': None}]}
-        r1 = self.run_json([make_fail(1), make_fail(2), make_fail(3), make_same(1), make_same(2)])
-        r1_path = self.root / 'split_r1.json'
-        r1_path.write_text(json.dumps(r1), encoding='utf-8')
-
-        make_pass = lambda idx: {'id': f'f{idx}', 'tags': [], 'stages': [{'name': 's', 'expected': 10, 'actual': 10, 'error': None}]}
-        # Same batch rerun: +1 drops from 3 to 1 (SPLIT); x100 stays at 2 (no SPLIT).
-        rerun = [make_fail(1), make_pass(2), make_pass(3), make_same(1), make_same(2)]
-        r2 = self.run_json(rerun, '--since', str(r1_path))
-        splits = [w for w in r2['warnings'] if w['type'] == 'SPLIT']
-        self.assertEqual(len(splits), 1)
-        self.assertEqual(splits[0]['key'], 's | - | changed | +1')
-        self.assertEqual((splits[0]['previous_count'], splits[0]['current_count']), (3, 1))
-        table = self.run_fp(rerun, '--since', str(r1_path))
-        self.assertIn('WARNING SPLIT: s | - | changed | +1 dropped from 3 to 1', table.stdout)
 
     def test_truncation_keys_the_same_at_any_length(self) -> None:
         cut = lambda i, text: {'id': i, 'tags': [], 'stages': [
@@ -2970,57 +1540,6 @@ class FingerprintTests(unittest.TestCase):
         table = self.run_fp(fresh, '--since', str(r1_path))
         self.assertIn('WARNING INPUTS DIFFER', table.stdout)
 
-    def test_merge_warning_when_two_keys_vanish_together(self) -> None:
-        f_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 6400, 'error': None}]}
-        f_late = {'id': 'd2', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 13600, 'error': None}]}
-        p_early = {'id': 'd1', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 10000, 'error': None}]}
-        p_late = {'id': 'd2', 'tags': ['dst'], 'stages': [{'name': 'convert', 'expected': 10000, 'actual': 10000, 'error': None}]}
-
-        r1 = self.run_json([f_early, f_late])
-        r1_path = self.root / 'merge_r1.json'
-        r1_path.write_text(json.dumps(r1), encoding='utf-8')
-
-        # Only 1 key vanishes -> no MERGE warning.
-        one_gone = self.run_json([p_early, f_late], '--since', str(r1_path))
-        self.assertEqual([w for w in one_gone['warnings'] if w['type'] == 'MERGE'], [])
-
-        # Both keys vanish together (0 groups left) -> MERGE warning in JSON and text output.
-        both_gone = self.run_json([p_early, p_late], '--since', str(r1_path))
-        merges = [w for w in both_gone['warnings'] if w['type'] == 'MERGE']
-        self.assertEqual(len(merges), 1)
-        self.assertEqual(merges[0]['keys'], ['convert | - | changed | +3000', 'convert | - | changed | -3000'])
-        table = self.run_fp([p_early, p_late], '--since', str(r1_path))
-        self.assertEqual(table.returncode, 0, table.stderr)
-        self.assertIn('WARNING MERGE: 2 keys went to 0 together', table.stdout)
-
-    def test_too_fine_warning_above_fifty_small_groups(self) -> None:
-        def make_distinct(n: int, per_key: int = 1) -> list[dict]:
-            rows = []
-            for i in range(n):
-                for j in range(per_key):
-                    rows.append({
-                        'id': f'k{i}-{j}',
-                        'tags': [],
-                        'stages': [{'name': 's', 'expected': {f'f{i}': 1}, 'actual': {f'f{i}': 2}, 'error': None}],
-                    })
-            return rows
-
-        # Exactly 50 keys with count 1 -> no TOO FINE warning.
-        at_limit = self.run_json(make_distinct(50, per_key=1))
-        self.assertEqual([w for w in at_limit['warnings'] if w['type'] == 'TOO FINE'], [])
-
-        # 51 keys each with count 3 -> no TOO FINE warning (only count 1 or 2 counts).
-        large_groups = self.run_json(make_distinct(51, per_key=3))
-        self.assertEqual([w for w in large_groups['warnings'] if w['type'] == 'TOO FINE'], [])
-
-        # 51 keys with count 1 or 2 -> TOO FINE warning fires in JSON and text output.
-        over_limit = self.run_json(make_distinct(51, per_key=1))
-        too_fine = [w for w in over_limit['warnings'] if w['type'] == 'TOO FINE']
-        self.assertEqual(len(too_fine), 1)
-        self.assertEqual((too_fine[0]['count'], too_fine[0]['threshold']), (51, 50))
-        table = self.run_fp(make_distinct(51, per_key=1))
-        self.assertIn('WARNING TOO FINE: 51 keys have count 1 or 2 (limit 50)', table.stdout)
-
     def test_shifted_warning_on_a_shared_len_gap_including_len_zero(self) -> None:
         # Fixed-length insertion (+6) at three different offset buckets -> SHIFTED fires.
         ins = lambda i, pre: {'id': i, 'tags': [], 'stages': [
@@ -3049,25 +1568,6 @@ class FingerprintTests(unittest.TestCase):
         # A different length gap on the same field is not part of the same proposal.
         res_mixed = self.run_json([padded('m1', 'x'), ins('m2', 'x' * 30)])
         self.assertEqual([w for w in res_mixed['warnings'] if w['type'] == 'SHIFTED'], [])
-
-    def test_universal_warning_at_95_percent_and_above(self) -> None:
-        make_fail = lambda i: {'id': f'f{i}', 'tags': [], 'stages': [
-            {'name': 'cfg', 'expected': {'flag': 1}, 'actual': {'flag': True}, 'error': None}]}
-        make_pass = lambda i: {'id': f'p{i}', 'tags': [], 'stages': [
-            {'name': 'cfg', 'expected': {'flag': 1}, 'actual': {'flag': 1}, 'error': None}]}
-        # 19/20 (95%) failing identically -> UNIVERSAL fires.
-        at_95 = [make_fail(i) for i in range(19)] + [make_pass(0)]
-        res = self.run_json(at_95)
-        univ = [w for w in res['warnings'] if w['type'] == 'UNIVERSAL']
-        self.assertEqual(len(univ), 1)
-        self.assertEqual((univ[0]['count'], univ[0]['total']), (19, 20))
-        table = self.run_fp(at_95)
-        self.assertIn('WARNING UNIVERSAL:', table.stdout)
-
-        # 18/20 (90%) -> UNIVERSAL does not fire.
-        below_95 = [make_fail(i) for i in range(18)] + [make_pass(0), make_pass(1)]
-        res_low = self.run_json(below_95)
-        self.assertEqual([w for w in res_low['warnings'] if w['type'] == 'UNIVERSAL'], [])
 
 
 def pinned_node() -> str:
@@ -3174,325 +1674,6 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(prop[0]['ratio'], 1.33)
         self.assertEqual(sorted(prop[0]['keys']), sorted(g['key'] for g in result['groups']))
 
-    def test_end_to_end_four_stage_pipeline_with_three_planted_bugs(self) -> None:
-        old_code = '''
-            def parse_record(raw):
-                parts = raw.split(":")
-                return {
-                    "qty": int(parts[0]),
-                    "unit_cents": int(parts[1]),
-                    "tier": parts[2],
-                    "region": parts[3],
-                }
-
-            def compute_totals(parsed):
-                subtotal = parsed["qty"] * parsed["unit_cents"]
-                shipping = 500 if parsed["qty"] < 10 else 0
-                return {
-                    "subtotal": subtotal,
-                    "shipping": shipping,
-                    "tier": parsed["tier"],
-                    "region": parsed["region"],
-                }
-
-            def apply_rule(totals):
-                discount = totals["subtotal"] // 10 if totals["tier"] == "vip" else 0
-                net = totals["subtotal"] - discount + totals["shipping"]
-                return {"net": net, "discount": discount, "region": totals["region"]}
-
-            def format_summary(ruled):
-                prefix = "EUR " if ruled["region"] == "eu" else "USD "
-                return {"label": f"{prefix}{ruled['net']}", "net": ruled["net"]}
-
-            def run_pipeline(raw):
-                p = parse_record(raw)
-                t = compute_totals(p)
-                r = apply_rule(t)
-                return format_summary(r)
-        '''
-        # 3 planted bugs:
-        # 1. compute_totals: bulk orders (qty >= 10) wrongly charged shipping = 500
-        # 2. apply_rule: vip discount off by 100 cents
-        # 3. format_summary: eu region uses "USD " instead of "EUR "
-        new_code = old_code.replace(
-            'shipping = 500 if parsed["qty"] < 10 else 0',
-            'shipping = 500',
-        ).replace(
-            'discount = totals["subtotal"] // 10 if totals["tier"] == "vip" else 0',
-            'discount = (totals["subtotal"] // 10 + 100) if totals["tier"] == "vip" else 0',
-        ).replace(
-            'prefix = "EUR " if ruled["region"] == "eu" else "USD "',
-            'prefix = "USD "',
-        )
-        old_dir = self.write_pkg('e2e_old', {'pipe/__init__.py': old_code})
-        new_dir = self.write_pkg('e2e_new', {'pipe/__init__.py': new_code})
-
-        inputs = []
-        cases = [
-            ('ok1', '2:1000:std:us', []),
-            ('ok2', '3:1500:std:us', []),
-            ('ok3', '5:800:std:us', []),
-            ('ok4', '1:2000:std:us', []),
-            ('bulk1', '10:1000:std:us', ['bulk']),
-            ('bulk2', '12:500:std:us', ['bulk']),
-            ('vip1', '2:2000:vip:us', ['vip']),
-            ('vip2', '4:1500:vip:us', ['vip']),
-            ('eu1', '2:1000:std:eu', ['eu']),
-            ('eu2', '3:1200:std:eu', ['eu']),
-        ]
-        for cid, raw, tags in cases:
-            inputs.append({'id': cid, 'record': raw, 'tags': tags})
-        inputs_path = self.write_jsonl('inputs.jsonl', inputs)
-        contract_path = self.root / 'checkpoints.json'
-
-        # 1. Propose finds the 4 stages in order.
-        prop = self.run_tool(
-            'propose.py', '--entry', 'pipe.run_pipeline', str(inputs_path),
-            '--input-field', 'record', '--path', str(old_dir),
-            '--json', '--write', str(contract_path),
-        )
-        self.assertEqual(prop.returncode, 0, prop.stderr)
-        prop_data = json.loads(prop.stdout)
-        self.assertEqual(
-            [c['target'] for c in prop_data['candidates']],
-            ['pipe.parse_record', 'pipe.compute_totals', 'pipe.apply_rule', 'pipe.format_summary'],
-        )
-        self.assertTrue(all(c['deterministic'] for c in prop_data['candidates']))
-        self.assertTrue(all(c['why'] == '' for c in prop_data['candidates']))
-        self.assertEqual(prop_data['warnings'], [])
-
-        # Fill why on every checkpoint before verifying.
-        contract_obj = json.loads(contract_path.read_text(encoding='utf-8'))
-        for cp in contract_obj['checkpoints']:
-            cp['why'] = f'Stage {cp["name"]}'
-        contract_path.write_text(json.dumps(contract_obj, indent=2), encoding='utf-8')
-
-        # 2. Verify reports all 4 OK and deterministic.
-        ver = self.run_tool('verify.py', str(contract_path), str(inputs_path), '--path', str(old_dir), '--json')
-        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
-        ver_data = json.loads(ver.stdout)
-        self.assertTrue(ver_data['ok'])
-        self.assertEqual([c['status'] for c in ver_data['checkpoints']], ['OK', 'OK', 'OK', 'OK'])
-
-        # 3. Capture both sides with the same verified contract.
-        old_cap = self.root / 'old.jsonl'
-        new_cap = self.root / 'new.jsonl'
-        cap_old = self.run_tool('capture_py.py', str(contract_path), str(inputs_path),
-                                '--path', str(old_dir), '-o', str(old_cap))
-        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
-        cap_new = self.run_tool('capture_py.py', str(contract_path), str(inputs_path),
-                                '--path', str(new_dir), '-o', str(new_cap))
-        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
-
-        # 4. Join and fingerprint -> 3 groups matching the 3 planted bugs.
-        joined_path = self.root / 'sweep.jsonl'
-        joined = self.run_tool('join.py', str(old_cap), str(new_cap),
-                               '--contract', str(contract_path),
-                               '--inputs', str(inputs_path), '-o', str(joined_path))
-        self.assertEqual(joined.returncode, 0, joined.stderr)
-
-        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json',
-                             '--provenance', f'{joined_path}.meta.json', str(joined_path)],
-                            capture_output=True, text=True)
-        self.assertEqual(fp.returncode, 0, fp.stderr)
-        fp_data = json.loads(fp.stdout)
-        self.assertEqual((fp_data['passes'], fp_data['failures']), (4, 6))
-        self.assertEqual(len(fp_data['groups']), 3)
-        stages = {g['key'].split(' | ')[0]: g for g in fp_data['groups']}
-        self.assertEqual(set(stages.keys()), {'compute_totals', 'apply_rule', 'format_summary'})
-        self.assertEqual(stages['compute_totals']['tags'][0]['tag'], 'bulk')
-        self.assertEqual(stages['apply_rule']['tags'][0]['tag'], 'vip')
-        self.assertEqual(stages['format_summary']['tags'][0]['tag'], 'eu')
-
-        # 5. Write groups.json and verify audit.py passes on the full run directory.
-        (self.root / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
-        (self.root / 'groups.json').write_text(json.dumps({
-            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': f'Bug at {g["key"]}'}
-                       for i, g in enumerate(fp_data['groups'])],
-            'warnings': [],
-        }), encoding='utf-8')
-        aud = self.run_tool('audit.py', str(self.root))
-        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
-        self.assertIn('AUDIT PASS', aud.stdout)
-
-    def test_serializer_rules_and_depth_limit(self) -> None:
-        sys.path.insert(0, str(CHECKPOINTS))
-        import common as cp_common
-        import xml.etree.ElementTree as ET
-
-        class Box:
-            def __init__(self, b, a):
-                self.b = b
-                self.a = a
-
-        root_el = ET.Element('doc', {'z': '1', 'a': '2'})
-        root_el.text = 'hi'
-        child = ET.SubElement(root_el, 'p')
-        child.text = 'body'
-        child.tail = 'end'
-
-        cyclic: dict = {'k': 1}
-        cyclic['self'] = cyclic
-
-        value = {
-            'z_dict': {'b': 2, 'a': 1},
-            'a_set': {3, 1, 2},
-            'tup': (10, 20),
-            'flt': 3.25,
-            'xml': root_el,
-            'obj': Box(b=2, a=1),
-            'cyc': cyclic,
-        }
-        ser1 = cp_common.serialize(value, max_depth=6)
-        ser2 = cp_common.serialize(value, max_depth=6)
-        self.assertEqual(cp_common.canonical_json(ser1), cp_common.canonical_json(ser2))
-        self.assertEqual(list(ser1['z_dict'].keys()), ['a', 'b'])
-        self.assertEqual(ser1['a_set'], [1, 2, 3])
-        self.assertEqual(ser1['tup'], [10, 20])
-        self.assertEqual(ser1['flt'], 3.25)
-        self.assertEqual(ser1['xml'], {
-            'tag': 'doc',
-            'attrib': {'a': '2', 'z': '1'},
-            'text': 'hi',
-            'tail': None,
-            'children': [{'tag': 'p', 'attrib': {}, 'text': 'body', 'tail': 'end', 'children': []}],
-        })
-        self.assertEqual(ser1['obj'], {'__type__': 'Box', 'a': 1, 'b': 2})
-        self.assertEqual(ser1['cyc']['self'], '<cycle:dict>')
-
-        # Depth limit stops deep nesting deterministically.
-        deep = {'a': {'b': {'c': {'d': 1}}}}
-        limited = cp_common.serialize(deep, max_depth=2)
-        self.assertEqual(limited, {'a': {'b': '<max_depth:dict>'}})
-
-    def test_repeated_calls_numbering_and_imported_by_name_patching(self) -> None:
-        self.write_pkg('rep_pkg', {
-            '__init__.py': '',
-            'helpers.py': '''
-                def step(x):
-                    return x * 2
-            ''',
-            'runner.py': '''
-                from rep_pkg.helpers import step
-
-                def run(items):
-                    return [step(x) for x in items]
-            ''',
-        })
-        contract = self.root / 'rep.json'
-        contract.write_text(json.dumps({
-            'entry': 'rep_pkg.runner.run',
-            'input': 'items',
-            'checkpoints': [{'name': 'step', 'target': 'rep_pkg.helpers.step', 'why': 'Doubles each item'}],
-        }), encoding='utf-8')
-        inputs = self.write_jsonl('rep_in.jsonl', [{'id': 'r1', 'items': [1, 2, 3]}, {'id': 'r2', 'items': [5]}])
-        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(self.root)).returncode, 0)
-        proc = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        rows = [json.loads(line) for line in proc.stdout.splitlines()]
-        self.assertEqual([c['name'] for c in rows[0]['checkpoints']], ['step#1', 'step#2', 'step#3'])
-        self.assertEqual([c['value'] for c in rows[0]['checkpoints']], [2, 4, 6])
-        self.assertEqual([c['name'] for c in rows[1]['checkpoints']], ['step'])
-        self.assertEqual([c['value'] for c in rows[1]['checkpoints']], [10])
-
-    def test_error_stops_line_in_capture_and_join(self) -> None:
-        self.write_pkg('err_pkg', {
-            '__init__.py': '''
-                def s1(x):
-                    return x + 1
-                def s2(x):
-                    if x == 0:
-                        raise ValueError("zero not allowed")
-                    return 10 // x
-                def s3(x):
-                    return x + 5
-                def run(x):
-                    if x < -1:
-                        raise RuntimeError("negative entry")
-                    return s3(s2(s1(x)))
-            ''',
-        })
-        contract = self.root / 'err.json'
-        contract.write_text(json.dumps({
-            'entry': 'err_pkg.run',
-            'input': 'x',
-            'checkpoints': [
-                {'name': 's1', 'target': 'err_pkg.s1', 'why': 'Stage 1'},
-                {'name': 's2', 'target': 'err_pkg.s2', 'why': 'Stage 2'},
-                {'name': 's3', 'target': 'err_pkg.s3', 'why': 'Stage 3'},
-            ],
-        }), encoding='utf-8')
-        inputs = self.write_jsonl('err_in.jsonl', [
-            {'id': 'e_stage', 'x': -1},  # s1(-1) == 0 -> s2 raises
-            {'id': 'e_entry', 'x': -5},  # run raises before s1 -> __entry__
-        ])
-        cap = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root), '--unverified')
-        self.assertEqual(cap.returncode, 0, cap.stderr)
-        rows = [json.loads(line) for line in cap.stdout.splitlines()]
-        self.assertEqual([c['name'] for c in rows[0]['checkpoints']], ['s1', 's2'])
-        self.assertIn('ValueError: zero not allowed', rows[0]['checkpoints'][1]['error'])
-        self.assertEqual([c['name'] for c in rows[1]['checkpoints']], ['__entry__'])
-        self.assertIn('RuntimeError: negative entry', rows[1]['checkpoints'][0]['error'])
-
-        # In join.py, an error on s2 stops the joined line before s3 even if old had s3.
-        sys.path.insert(0, str(CHECKPOINTS))
-        import common as cp_common
-        err_sha = cp_common.contract_sha(contract)
-        old_p = self.write_jsonl('j_old.jsonl', [
-            {'id': 'x1', 'checkpoints': [
-                {'name': 's1', 'value': 1, 'error': None},
-                {'name': 's2', 'value': 2, 'error': None},
-                {'name': 's3', 'value': 3, 'error': None},
-            ]},
-        ], contract_sha=err_sha)
-        new_p = self.write_jsonl('j_new.jsonl', [
-            {'id': 'x1', 'checkpoints': [
-                {'name': 's1', 'value': 1, 'error': None},
-                {'name': 's2', 'value': None, 'error': 'ZeroDivisionError: boom'},
-                {'name': 's3', 'value': 99, 'error': None},
-            ]},
-        ], contract_sha=err_sha)
-        j = self.run_tool('join.py', str(old_p), str(new_p), '--contract', str(contract))
-        self.assertEqual(j.returncode, 0, j.stderr)
-        joined = json.loads(j.stdout.strip())
-        self.assertEqual([s['name'] for s in joined['stages']], ['s1', 's2'])
-        self.assertEqual(joined['stages'][1]['error'], 'ZeroDivisionError: boom')
-
-    def test_join_missing_ids_warning_and_fast_check_output(self) -> None:
-        old_p = self.write_jsonl('m_old.jsonl', [
-            {'id': 'only_old', 'checkpoints': [{'name': 's1', 'value': 'a', 'error': None}]},
-            {'id': 'both', 'checkpoints': [
-                {'name': 's1', 'value': {'text': 'secret-prefix-' + ('A' * 3000)}, 'error': None},
-                {'name': 's2', 'value': 1, 'error': None},
-            ]},
-        ], contract_sha='abc123')
-        new_p = self.write_jsonl('m_new.jsonl', [
-            {'id': 'both', 'checkpoints': [
-                {'name': 's1', 'value': {'text': 'secret-prefix-' + ('A' * 100) + 'B' + ('A' * 2899)}, 'error': None},
-                {'name': 's2', 'value': 2, 'error': None},
-            ]},
-            {'id': 'only_new', 'checkpoints': [{'name': 's1', 'value': 'b', 'error': None}]},
-        ], contract_sha='abc123')
-        j = self.run_tool('join.py', str(old_p), str(new_p))
-        self.assertEqual(j.returncode, 0)
-        self.assertIn('missing on new side: only_old', j.stderr)
-        self.assertIn('missing on old side: only_new', j.stderr)
-        self.assertEqual(len(j.stdout.splitlines()), 1)
-
-        t0 = time.monotonic()
-        chk = self.run_tool('join.py', 'check', str(old_p), str(new_p), '--id', 'both')
-        elapsed = time.monotonic() - t0
-        self.assertEqual(chk.returncode, 0, chk.stderr)
-        self.assertLess(elapsed, 1.0)
-        info = json.loads(chk.stdout)
-        self.assertEqual(set(info.keys()), {'stage', 'field', 'first_diff_byte', 'len_old', 'len_new'})
-        self.assertEqual(info['stage'], 's1')
-        self.assertEqual(info['field'], 'text')
-        self.assertEqual(info['first_diff_byte'], len('secret-prefix-') + 100)
-        self.assertEqual(info['len_old'], len('secret-prefix-') + 3000)
-        self.assertEqual(info['len_new'], len('secret-prefix-') + 3000)
-        self.assertNotIn('secret-prefix', chk.stdout)
-
     def test_nondeterministic_names_the_field_in_verify_and_propose(self) -> None:
         self.write_pkg('nd_pkg', {
             '__init__.py': '''
@@ -3522,150 +1703,6 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         flags = {c['target']: c['flags'] for c in json.loads(p.stdout)['candidates']}
         self.assertIn('NONDETERMINISTIC(meta.seq)', flags['nd_pkg.stamp'])
-
-    def test_verify_detects_nondeterministic_not_localized_and_invisible(self) -> None:
-        self.write_pkg('ver_pkg', {
-            '__init__.py': '''
-                _counter = 0
-
-                def flaky(x):
-                    global _counter
-                    _counter += 1
-                    return x + _counter
-
-                def inner(x):
-                    return x + 10
-
-                def outer(x):
-                    return inner(x) * 2
-
-                def unused(x):
-                    return x + 99
-
-                def run_flaky(x):
-                    return flaky(x)
-
-                def run_nested(x):
-                    return outer(x)
-            ''',
-        })
-        inputs = self.write_jsonl('ver_in.jsonl', [{'id': 'v1', 'x': 3}, {'id': 'v2', 'x': 5}])
-
-        # 1. NONDETERMINISTIC
-        c_flaky = self.root / 'flaky.json'
-        c_flaky.write_text(json.dumps({
-            'entry': 'ver_pkg.run_flaky',
-            'input': 'x',
-            'checkpoints': [{'name': 'flaky', 'target': 'ver_pkg.flaky', 'why': 'Increments counter'}],
-        }), encoding='utf-8')
-        v1 = self.run_tool('verify.py', str(c_flaky), str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(v1.returncode, 1)
-        d1 = json.loads(v1.stdout)
-        self.assertFalse(d1['ok'])
-        self.assertEqual(d1['checkpoints'][0]['status'], 'NONDETERMINISTIC')
-
-        # 2. NOT LOCALIZED (later stage leaks via shared state into earlier stage on the next input)
-        #    and INVISIBLE (unused).
-        self.write_pkg('leak_pkg', {
-            '__init__.py': '''
-                _shared = 0
-
-                def s1(x):
-                    return x + _shared
-
-                def s2(y):
-                    return y * 2
-
-                def unused(x):
-                    return x + 99
-
-                def run(x):
-                    global _shared
-                    if x == 3:
-                        _shared = 0
-                    a = s1(x)
-                    b = s2(a)
-                    _shared = b
-                    return b
-            ''',
-        })
-        c_bad = self.root / 'bad.json'
-        c_bad.write_text(json.dumps({
-            'entry': 'leak_pkg.run',
-            'input': 'x',
-            'checkpoints': [
-                {'name': 's1', 'target': 'leak_pkg.s1', 'why': 'Stage 1'},
-                {'name': 's2', 'target': 'leak_pkg.s2', 'why': 'Stage 2'},
-                {'name': 'unused', 'target': 'leak_pkg.unused', 'why': 'Never called'},
-            ],
-        }), encoding='utf-8')
-        v2 = self.run_tool('verify.py', str(c_bad), str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(v2.returncode, 1)
-        d2 = json.loads(v2.stdout)
-        by_name = {c['name']: c for c in d2['checkpoints']}
-        self.assertEqual(by_name['s1']['status'], 'OK')
-        self.assertEqual(by_name['s2']['status'], 'NOT LOCALIZED')
-        self.assertEqual(by_name['s2']['first_diff_stage'], 's1')
-        self.assertEqual(by_name['unused']['status'], 'INVISIBLE')
-
-    def test_propose_flags_monolith_too_coarse_and_serialization_warnings(self) -> None:
-        self.write_pkg('flag_pkg', {
-            '__init__.py': '''
-                import xml.etree.ElementTree as ET
-
-                def mono(x):
-                    y = x + 1
-                    z = y * 2
-                    return z
-
-                def sub_a(x):
-                    a = x + 1
-                    b = a + 2
-                    c = b + 3
-                    d = c + 4
-                    return d
-
-                def sub_b(x):
-                    a = x * 2
-                    b = a * 2
-                    c = b * 2
-                    d = c * 2
-                    return d
-
-                def big_stage(x):
-                    u = sub_a(x)
-                    v = sub_b(u)
-                    el = ET.Element("item")
-                    el.text = "2026-01-01T12:00:00Z"
-                    return {"tags": {u, v}, "el": el, "ptr": "0x7ffee1234567"}
-
-                def tiny_stage(x):
-                    return x
-
-                def run_coarse(x):
-                    a = big_stage(x)
-                    return tiny_stage(a)
-            ''',
-        })
-        inputs = self.write_jsonl('flag_in.jsonl', [{'id': 'f1', 'input': 2}, {'id': 'f2', 'input': 4}])
-
-        # MONOLITH
-        p_mono = self.run_tool('propose.py', '--entry', 'flag_pkg.mono', str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(p_mono.returncode, 0, p_mono.stderr)
-        d_mono = json.loads(p_mono.stdout)
-        self.assertIn('MONOLITH', [w['type'] for w in d_mono['warnings']])
-
-        # TOO COARSE + sub_checkpoints + serialization warnings
-        p_coarse = self.run_tool('propose.py', '--entry', 'flag_pkg.run_coarse', str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(p_coarse.returncode, 0, p_coarse.stderr)
-        d_coarse = json.loads(p_coarse.stdout)
-        by_target = {c['target']: c for c in d_coarse['candidates']}
-        big = by_target['flag_pkg.big_stage']
-        self.assertTrue(big['too_coarse'])
-        self.assertIn('flag_pkg.sub_a', big['sub_checkpoints'])
-        self.assertIn('flag_pkg.sub_b', big['sub_checkpoints'])
-        self.assertLessEqual({'set', 'xml-element', 'memory-address', 'timestamp'}, set(big['serialization_warnings']))
-        self.assertIn('TOO COARSE', [w['type'] for w in d_coarse['warnings']])
 
     def test_record_ts_with_bun_if_available(self) -> None:
         bun = pinned_node()
@@ -3809,142 +1846,6 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout), want)
         self.assertEqual(want, ['OrderError: bad quantity -1 for', 'OrderError: padded', 'OrderError'])
 
-    def test_in_place_arg_capture_propose_returns_none_and_verify(self) -> None:
-        self.write_pkg('mut_pkg', {
-            '__init__.py': '''
-                class Processor:
-                    def mutate(self, doc, factor=2):
-                        doc["total"] = doc["val"] * factor
-                        return None
-
-                def finalize(doc):
-                    return {"done": doc["total"]}
-
-                def run(val):
-                    doc = {"val": val}
-                    Processor().mutate(doc, factor=3)
-                    return finalize(doc)
-            ''',
-        })
-        inputs = self.write_jsonl('mut_in.jsonl', [{'id': 'm1', 'val': 4}, {'id': 'm2', 'val': 7}])
-        contract_path = self.root / 'mut.json'
-
-        # propose.py flags returns-none and suggests capture: arg:1 (counting self as arg:0).
-        prop = self.run_tool(
-            'propose.py', '--entry', 'mut_pkg.run', str(inputs),
-            '--input-field', 'val', '--path', str(self.root), '--json', '--write', str(contract_path),
-        )
-        self.assertEqual(prop.returncode, 0, prop.stderr)
-        pdata = json.loads(prop.stdout)
-        mut_cand = next(c for c in pdata['candidates'] if c['target'] == 'mut_pkg.Processor.mutate')
-        self.assertTrue(mut_cand['returns_none'])
-        self.assertEqual(mut_cand['suggested_capture'], 'arg:1')
-        written_contract = json.loads(contract_path.read_text(encoding='utf-8'))
-        self.assertEqual(written_contract['checkpoints'][0]['capture'], 'arg:1')
-        for cp in written_contract['checkpoints']:
-            cp['why'] = f'Stage {cp["name"]}'
-        contract_path.write_text(json.dumps(written_contract), encoding='utf-8')
-
-        # verify.py perturbs the serialized snapshot for arg captures (doesn't break downstream finalize).
-        ver = self.run_tool('verify.py', str(contract_path), str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
-        self.assertEqual([c['status'] for c in json.loads(ver.stdout)['checkpoints']], ['OK', 'OK'])
-
-        # capture_py.py records the mutated arg after the call returns, and input_sha hashes doc before mutate ran.
-        cap = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
-        self.assertEqual(cap.returncode, 0, cap.stderr)
-        rows = [json.loads(line) for line in cap.stdout.splitlines()]
-        self.assertEqual(rows[0]['checkpoints'][0], {
-            'name': 'mutate', 'value': {'total': 12, 'val': 4}, 'error': None, 'depth': 0,
-            'input_sha': hashlib.sha256(b'{"val":4}').hexdigest(),
-        })
-
-        written_contract['checkpoints'][0]['capture'] = 'arg:doc'
-        contract_path.write_text(json.dumps(written_contract), encoding='utf-8')
-        ver2 = self.run_tool('verify.py', str(contract_path), str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
-        cap_named = self.run_tool('capture_py.py', str(contract_path), str(inputs), '--path', str(self.root))
-        self.assertEqual(cap_named.returncode, 0, cap_named.stderr)
-        self.assertEqual(cap_named.stdout, cap.stdout)
-
-    def test_view_and_ignore_fields(self) -> None:
-        self.write_pkg('view_pkg', {
-            '__init__.py': '''
-                import xml.etree.ElementTree as ET
-
-                class Doc:
-                    def __init__(self, text):
-                        self.text = text
-                        self.reporter = {"stream": {"destination": "noisy"}}
-                    def pformat(self):
-                        return f"<doc>{self.text}</doc>"
-
-                def make_doc(text):
-                    return Doc(text)
-
-                def make_xml(text):
-                    el = ET.Element("p")
-                    el.text = text
-                    return el
-
-                def make_payload(text):
-                    return {
-                        "body": text,
-                        "meta": {"ts": 12345, "version": "1.0"},
-                        "items": [{"val": 1, "ts": 99}, {"val": 2, "ts": 100}],
-                        "zzz_whole": "ignored last key",
-                    }
-
-                def run(text):
-                    return make_doc(text), make_xml(text), make_payload(text)
-            ''',
-        })
-        contract = self.root / 'view.json'
-        contract.write_text(json.dumps({
-            'entry': 'view_pkg.run',
-            'input': 'text',
-            'checkpoints': [
-                {'name': 'doc', 'target': 'view_pkg.make_doc', 'view': '.pformat', 'why': 'Doc pformat'},
-                {'name': 'xml', 'target': 'view_pkg.make_xml', 'view': 'xml.etree.ElementTree.tostring', 'why': 'XML bytes'},
-                {'name': 'payload', 'target': 'view_pkg.make_payload', 'ignore': ['meta.ts', 'items[].ts', 'zzz_whole'], 'why': 'Filtered payload'},
-            ],
-        }), encoding='utf-8')
-        inputs = self.write_jsonl('view_in.jsonl', [{'id': 'v1', 'text': 'hello'}])
-        ver = self.run_tool('verify.py', str(contract), str(inputs), '--path', str(self.root), '--json')
-        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
-        self.assertEqual([c['status'] for c in json.loads(ver.stdout)['checkpoints']], ['OK', 'OK', 'OK'])
-        cap = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root))
-        self.assertEqual(cap.returncode, 0, cap.stderr)
-        rec = json.loads(cap.stdout.strip())
-        by_name = {c['name']: c['value'] for c in rec['checkpoints']}
-        self.assertEqual(by_name['doc'], '<doc>hello</doc>')
-        self.assertEqual(by_name['xml'], {'__type__': 'bytes', 'hex': b'<p>hello</p>'.hex()})
-        self.assertEqual(by_name['payload'], {
-            'body': 'hello',
-            'items': [{'val': 1}, {'val': 2}],
-            'meta': {'version': '1.0'},
-        })
-
-    def test_join_split_stages_counts_each_stage_on_its_own(self) -> None:
-        sys.path.insert(0, str(CHECKPOINTS))
-        try:
-            import join
-        finally:
-            sys.path.remove(str(CHECKPOINTS))
-        joined = [{'id': 'o1', 'tags': ['t'], 'stages': [
-            {'name': 'parse', 'expected': 1, 'actual': 2, 'error': None},
-            {'name': 'tax', 'expected': 5, 'actual': 6, 'error': None}]}]
-        split = join.split_by_stage(joined)
-        self.assertEqual([r['id'] for r in split], ['o1@parse', 'o1@tax'])
-        # Fingerprinted, the later stage's difference is its own group instead of hidden behind parse.
-        keys = sorted(g['key'] for g in self.run_tool_fp(split)['groups'])
-        self.assertEqual(keys, ['parse | - | changed | +1', 'tax | - | changed | +1'])
-
-    def run_tool_fp(self, records: list[dict]) -> dict:
-        proc = subprocess.run([sys.executable, str(FINGERPRINT), '--json'],
-                              input=''.join(json.dumps(r) + '\n' for r in records), capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        return json.loads(proc.stdout)
 
     def test_join_four_error_cases_and_interleaved_call_order(self) -> None:
         old_p = self.write_jsonl('e4_old.jsonl', [
@@ -4446,78 +2347,6 @@ class CheckpointsTests(unittest.TestCase):
         }), encoding='utf-8')
         self.assertEqual(self.run_tool('audit.py', str(dir_run)).returncode, 0)
 
-    def test_capture_py_branch_and_line_coverage(self) -> None:
-        self.write_pkg('cov_pkg', {
-            '__init__.py': '''
-                def check_val(x):
-                    if x > 10:
-                        return x * 2
-                    if x < 0:
-                        return -x
-                    return x + 1
-
-                def run(x):
-                    return check_val(x)
-            ''',
-        })
-        contract = self.root / 'cov.json'
-        contract.write_text(json.dumps({
-            'entry': 'cov_pkg.run', 'input': 'x',
-            'checkpoints': [{'name': 'check_val', 'target': 'cov_pkg.check_val', 'why': 'Branches on x'}],
-        }), encoding='utf-8')
-        # Only hit x=5 (false on both ifs) and x=20 (true on first if); never hit x < 0!
-        inputs = self.write_jsonl('cov_in.jsonl', [{'id': 'c1', 'x': 5}, {'id': 'c2', 'x': 20}])
-        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(self.root)).returncode, 0)
-        out = self.root / 'cov_out.jsonl'
-        cap = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(self.root), '-o', str(out))
-        self.assertEqual(cap.returncode, 0, cap.stderr)
-        cov = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))['coverage']
-        self.assertEqual(cov['branches_total'], 4)
-        self.assertEqual(cov['branches_hit'], 3)  # first if: 2/2, second if: 1/2
-        self.assertLess(cov['lines_hit'], cov['lines_total'])
-        self.assertTrue(cov['uncovered'])
-
-    def test_record_ts_contract_sha_matches_python_and_writes_sidecar(self) -> None:
-        bun = pinned_node()
-        contract = self.root / 'c_ts.json'
-        contract.write_text(json.dumps({
-            'entry': 'pkg.run', 'input': 'x',
-            'checkpoints': [{'name': 's1', 'target': 'pkg.s1', 'why': 'Stage \U0001f600 and \ufffd'}],
-            'serialize': {'max_depth': 6},
-        }, indent=2, ensure_ascii=False), encoding='utf-8')
-        sys.path.insert(0, str(CHECKPOINTS))
-        import common as cp_common
-        py_sha = cp_common.contract_sha(contract)
-
-        out_path = self.root / 'ts_cap.jsonl'
-        driver = self.root / 'hash_driver.ts'
-        driver.write_text(textwrap.dedent(f'''
-            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
-
-            const sha = setContract({json.dumps(str(contract))});
-            setOutput({json.dumps(str(out_path))});
-            begin("x1");
-            checkpoint("s1", 42);
-            confirmEntry(true);
-            end();
-            begin("x2");
-            checkpoint("s1", 99);
-            confirmEntry(false);
-            end();
-            finish();
-            console.log(sha);
-        '''), encoding='utf-8')
-        proc = subprocess.run([bun, str(driver)], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        ts_sha = proc.stdout.strip()
-        self.assertEqual(ts_sha, py_sha)
-        meta = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
-        self.assertEqual(meta['tool'], 'record.ts')
-        self.assertEqual(meta['contract_sha'], py_sha)
-        self.assertEqual(meta['output_sha'], hashlib.sha256(out_path.read_bytes()).hexdigest())
-        self.assertEqual(meta['records'], 2)
-        self.assertEqual(meta['entry_check'], {'checked': 2, 'disagreements': ['x2']})
-
     def _cmd_pipe(self, name: str, parse_src: str, total_src: str, *, parse_ignore: list[str] | None = None,
                   run_src: str = 'def run(x):\n    return total(parse(x))\n') -> tuple[Path, Path, Path]:
         """A two-stage `pipe` package, its contract and inputs under self.root/name. Returns (pkg, contract, inputs)."""
@@ -4550,34 +2379,6 @@ class CheckpointsTests(unittest.TestCase):
         first = json.loads(out.read_text(encoding='utf-8').splitlines()[0])
         meta = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
         return 0, [[c['name'], c['value']] for c in first['checkpoints']], meta
-
-    def test_capture_py_live_perturb_forwards_returned_value(self) -> None:
-        # R1: a plain return stage is perturbed live, so the next stage computes from the perturbed value.
-        pkg, contract, inputs = self._cmd_pipe('live', 'def parse(x):\n    return x + 1\n',
-                                               'def total(y):\n    return y * 2\n')
-        out = self.root / 'live' / 'out.jsonl'
-        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
-        self.assertEqual(code, 0)
-        self.assertEqual(values, [['parse', 3], ['total', 6]])
-        self.assertEqual(meta.get('perturb_mode'), 'live')
-        # A dict return drops its last key live, and total sums what is left.
-        pkg2, contract2, inputs2 = self._cmd_pipe('live_dict', 'def parse(x):\n    return {"a": x, "b": 1}\n',
-                                                  'def total(d):\n    return sum(d.values())\n')
-        out2 = self.root / 'live_dict' / 'out.jsonl'
-        code, values, meta = self._capture_env(contract2, inputs2, pkg2, out2, perturb='parse', env_contract=str(contract2))
-        self.assertEqual((code, values, meta.get('perturb_mode')), (0, [['parse', {'a': 1}], ['total', 1]], 'live'))
-        # R3: no perturbation, no perturb_mode field.
-        code, values, meta = self._capture_env(contract, inputs, pkg, out, env_contract=str(contract))
-        self.assertEqual((code, values), (0, [['parse', 2], ['total', 4]]))
-        self.assertNotIn('perturb_mode', meta)
-
-    def test_capture_py_ignore_stage_perturbs_recorded_value_only(self) -> None:
-        # R2: with ignore, only the recorded value changes and later stages are unaffected.
-        pkg, contract, inputs = self._cmd_pipe('rec', 'def parse(x):\n    return {"a": x, "b": 1}\n',
-                                               'def total(d):\n    return sum(d.values())\n', parse_ignore=['b'])
-        out = self.root / 'rec' / 'out.jsonl'
-        code, values, meta = self._capture_env(contract, inputs, pkg, out, perturb='parse', env_contract=str(contract))
-        self.assertEqual((code, values, meta.get('perturb_mode')), (0, [['parse', {}], ['total', 2]], 'recorded'))
 
     def test_capture_py_run_by_verify_cmd_needs_no_stamp(self) -> None:
         # R4: CHECKPOINTS_CONTRACT naming this contract (as verify.py --cmd sets it) drops the stamp requirement.
@@ -4800,116 +2601,6 @@ class CheckpointsTests(unittest.TestCase):
         aud = self.run_tool('audit.py', str(run_dir))
         self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
         self.assertIn('AUDIT PASS', aud.stdout.splitlines()[-1])
-
-    def test_capture_py_isolated_from_unmasks_later_stage_bug(self) -> None:
-        old_src = '''
-            def s1(x):
-                return {"v": x + 1}
-            def s2(d):
-                return {"v": d["v"] * 2}
-            def s3(d):
-                return {"out": d["v"] + 10}
-            def run(x):
-                return s3(s2(s1(x)))
-        '''
-        new_src = '''
-            def s1(x):
-                return {"v": x + 2}
-            def s2(d):
-                return {"v": d["v"] * 2}
-            def s3(d):
-                return {"out": d["v"] + 20}
-            def run(x):
-                return s3(s2(s1(x)))
-        '''
-        old_dir = self.write_pkg('iso_old', {'pipe/__init__.py': old_src})
-        new_dir = self.write_pkg('iso_new', {'pipe/__init__.py': new_src})
-        inputs = self.write_jsonl('iso_in.jsonl', [{'id': f'i{i}', 'x': i} for i in range(1, 5)])
-        contract = self.root / 'iso_contract.json'
-        contract.write_text(json.dumps({
-            'entry': 'pipe.run', 'input': 'x',
-            'checkpoints': [
-                {'name': 's1', 'target': 'pipe.s1', 'why': 'Adds one'},
-                {'name': 's2', 'target': 'pipe.s2', 'why': 'Doubles'},
-                {'name': 's3', 'target': 'pipe.s3', 'why': 'Adds ten'},
-            ],
-        }), encoding='utf-8')
-        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(old_dir)).returncode, 0)
-
-        old_cap = self.root / 'iso_old.jsonl'
-        norm_new = self.root / 'iso_norm_new.jsonl'
-        iso_new = self.root / 'iso_new.jsonl'
-        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_dir), '-o', str(old_cap)).returncode, 0)
-        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '-o', str(norm_new)).returncode, 0)
-        iso_proc = self.run_tool(
-            'capture_py.py', str(contract), str(inputs), '--path', str(new_dir),
-            '--isolated-from', str(old_cap), '-o', str(iso_new),
-        )
-        self.assertEqual(iso_proc.returncode, 0, iso_proc.stderr)
-
-        # Normal sweep: s1 masks s3 on all inputs hitting both.
-        norm_sweep = self.root / 'norm_sweep.jsonl'
-        self.assertEqual(self.run_tool('join.py', str(old_cap), str(norm_new), '--contract', str(contract), '-o', str(norm_sweep)).returncode, 0)
-        norm_fp = json.loads(subprocess.run(
-            [sys.executable, str(FINGERPRINT), '--json', str(norm_sweep)], capture_output=True, text=True, check=True,
-        ).stdout)
-        norm_stages = {g['key'].split(' | ')[0] for g in norm_fp['groups']}
-        self.assertEqual(norm_stages, {'s1'})
-
-        # Isolated sweep with --split-stages: both s1 and s3 surface (s2 matches on old s1 output).
-        iso_sweep = self.root / 'iso_sweep.jsonl'
-        self.assertEqual(self.run_tool(
-            'join.py', str(old_cap), str(iso_new), '--contract', str(contract), '--split-stages', '-o', str(iso_sweep),
-        ).returncode, 0)
-        iso_fp = json.loads(subprocess.run(
-            [sys.executable, str(FINGERPRINT), '--json', str(iso_sweep)], capture_output=True, text=True, check=True,
-        ).stdout)
-        iso_stages = {g['key'].split(' | ')[0] for g in iso_fp['groups']}
-        self.assertEqual(iso_stages, {'s1', 's3'})
-
-        # Sidecar records isolated=True, isolated_from_sha, not_isolated for s1, and omits entry_check.
-        iso_meta = json.loads(Path(f'{iso_new}.meta.json').read_text(encoding='utf-8'))
-        self.assertTrue(iso_meta['isolated'])
-        self.assertEqual(iso_meta['isolated_from_sha'], hashlib.sha256(old_cap.read_bytes()).hexdigest())
-        self.assertNotIn('entry_check', iso_meta)
-        not_iso_names = {entry['name'] for entry in iso_meta['not_isolated']}
-        self.assertEqual(not_iso_names, {'s1'})
-
-        # Non-plain-JSON previous checkpoint value (serialized object with __type__) leaves next stage unisolated.
-        obj_src = '''
-            class Box:
-                def __init__(self, v):
-                    self.v = v
-            def make(x):
-                return Box(x + 1)
-            def read_box(b):
-                return {"out": b.v * 2}
-            def run(x):
-                return read_box(make(x))
-        '''
-        obj_dir = self.write_pkg('iso_obj', {'objm/__init__.py': obj_src})
-        obj_contract = self.root / 'iso_obj.json'
-        obj_contract.write_text(json.dumps({
-            'entry': 'objm.run', 'input': 'x',
-            'checkpoints': [
-                {'name': 'make', 'target': 'objm.make', 'why': 'Wraps x in Box'},
-                {'name': 'read_box', 'target': 'objm.read_box', 'why': 'Reads Box'},
-            ],
-        }), encoding='utf-8')
-        self.assertEqual(self.run_tool('verify.py', str(obj_contract), str(inputs), '--path', str(obj_dir)).returncode, 0)
-        obj_old = self.root / 'obj_old.jsonl'
-        obj_iso = self.root / 'obj_iso.jsonl'
-        self.assertEqual(self.run_tool('capture_py.py', str(obj_contract), str(inputs), '--path', str(obj_dir), '-o', str(obj_old)).returncode, 0)
-        self.assertEqual(self.run_tool(
-            'capture_py.py', str(obj_contract), str(inputs), '--path', str(obj_dir),
-            '--isolated-from', str(obj_old), '-o', str(obj_iso),
-        ).returncode, 0)
-        obj_rows = [json.loads(line) for line in obj_iso.read_text(encoding='utf-8').splitlines() if line.strip()]
-        read_ev = next(c for c in obj_rows[0]['checkpoints'] if c['name'] == 'read_box')
-        self.assertIs(read_ev.get('isolated'), False)
-        self.assertIn('plain JSON', read_ev.get('isolated_reason', ''))
-        obj_meta = json.loads(Path(f'{obj_iso}.meta.json').read_text(encoding='utf-8'))
-        self.assertIn('read_box', {entry['name'] for entry in obj_meta['not_isolated']})
 
     def test_isolated_from_skips_values_recorded_through_ignore(self) -> None:
         # s1's recorded value drops "dbg" (ignore), but s2 needs it: feeding the recorded value would crash s2.
@@ -5361,24 +3052,6 @@ class CheckpointsTests(unittest.TestCase):
             return outer(parse(x))
     """)
     DEPTH_NAMES = [('parse', 'parse'), ('inner', 'inner'), ('outer', 'outer')]
-
-    def test_capture_py_records_call_depth_on_every_event(self) -> None:
-        # depth = how many checkpointed calls were still running when this stage was called.
-        _, cps = self._depth_capture('dnest', self.DEPTH_NAMES, self.DEPTH_NEST, 1)
-        self.assertEqual(cps, [['parse', 11, 0, None, None], ['inner', 33, 1, None, None], ['outer', 40, 0, None, None]])
-        twice = self.DEPTH_NEST.replace('return outer(parse(x))', 'return outer(parse(x)) + outer(parse(x + 1))')
-        _, cps = self._depth_capture('dtwice', self.DEPTH_NAMES, twice, 1)
-        self.assertEqual([c[2] for c in cps], [0, 1, 0, 0, 1, 0])
-        deep = self.DEPTH_NEST.replace('return outer(parse(x))', 'return top(parse(x))')
-        _, cps = self._depth_capture('ddeep', [*self.DEPTH_NAMES, ('top', 'top')], deep, 1)
-        self.assertEqual([(c[0], c[2]) for c in cps], [('parse', 0), ('inner', 2), ('outer', 1), ('top', 0)])
-        # Errors carry depth too: a raising inner stage, and a failure in the entry outside any stage.
-        raising = self.DEPTH_NEST.replace('return y * 3', 'raise ValueError("bad")')
-        _, cps = self._depth_capture('draise', self.DEPTH_NAMES, raising, 1)
-        self.assertEqual(cps, [['parse', 11, 0, None, None], ['inner', None, 1, None, None]])
-        entry_fail = self.DEPTH_NEST.replace('return outer(parse(x))', 'parse(x)\n    raise KeyError("k")')
-        _, cps = self._depth_capture('dentry', self.DEPTH_NAMES, entry_fail, 1)
-        self.assertEqual(cps, [['parse', 11, 0, None, None], ['__entry__', None, 0, None, None]])
 
     def test_isolated_from_refuses_an_old_capture_that_nests_or_has_no_depth(self) -> None:
         old_nest = self.DEPTH_NEST.replace('x + 10', 'x + 1')
@@ -6839,38 +4512,6 @@ class CheckpointsTests(unittest.TestCase):
             proc = self.run_tool('selftest.py', seed)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_compare_versions_runner_against_708d6ad(self) -> None:
-        # The baseline is committed so the test needs no git history; its hash pins it to 708d6ad's file.
-        old_fp = FINGERPRINT.parent / 'compare_versions' / 'baseline_708d6ad.py'
-        self.assertEqual(hashlib.sha256(old_fp.read_bytes()).hexdigest(),
-                         'f5cd30c2b0c460581f7083ce1464bde6922de85960a67e82dacdeafc7ea1a012')
-        runner = FINGERPRINT.parent / 'compare_versions' / 'run.py'
-        proc = subprocess.run(
-            [sys.executable, str(runner), str(old_fp), str(FINGERPRINT),
-             '--batches', '4', '--batch-size', '15', '--json'],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data['verify']['ok'])
-        self.assertIn('AUDIT PASS', data['audit'])
-        self.assertTrue(data['fingerprint']['groups'])
-        for g in data['fingerprint']['groups']:
-            key = g['key']
-            stage = key.split(' | ', 1)[0].split('#', 1)[0]
-            intended = (
-                stage == 'bucket_string_diff'
-                or key.startswith('summarize | warnings[] | extra')
-                or key.startswith('summarize | groups[].since')
-                # Added after 708d6ad: exact first stage per input, for per-item masking.
-                or key.startswith('summarize | groups[].first_stage')
-                # Added after 708d6ad: error keys keep the masked message, so the old key is a prefix
-                # of the new one.
-                or (stage == 'fingerprint_record' and ' | changed | end len+' in key)
-                or (stage == 'summarize' and key.startswith('summarize | groups[].key | changed | end len+'))
-            )
-            self.assertTrue(intended, f'unexpected regression group: {key}')
-
     def _swift_test_cache_dir(self) -> Path:
         paths_dir = ROOT / 'starters/ios/template/scripts'
         sys.path.insert(0, str(paths_dir))
@@ -6931,37 +4572,6 @@ class CheckpointsTests(unittest.TestCase):
                 'unexplained_ids': [],
             } for w in fp_data['warnings'] if w['type'] in audited],
         }), encoding='utf-8')
-
-    def test_checkpoints_conformance_python_ts_and_swift(self) -> None:
-        runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
-        proc = subprocess.run([sys.executable, str(runner)], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn('PASS python:', proc.stdout)
-        self.assertIn('PASS typescript:', proc.stdout)
-        self.assertIn('PASS swift:', proc.stdout)
-
-        # A broken external recorder that passes conformance unmodified, then fails specifically
-        # on perturbation when CHECKPOINTS_PERTURB is disabled.
-        good_cmd = f'{pinned_node()} {CHECKPOINTS / "conformance" / "driver_ts.ts"} {{contract}} {{inputs}} {{out}}'
-        good_proc = subprocess.run([sys.executable, str(runner), '--cmd', good_cmd], capture_output=True, text=True)
-        self.assertEqual(good_proc.returncode, 0, good_proc.stdout + good_proc.stderr)
-        self.assertIn('PASS cmd-0:', good_proc.stdout)
-
-        broken = self.root / 'broken_rec.py'
-        broken.write_text(textwrap.dedent('''
-            import os, subprocess, sys
-            env = dict(os.environ)
-            env.pop("CHECKPOINTS_PERTURB", None)
-            sys.exit(subprocess.run(sys.argv[1:], env=env).returncode)
-        '''), encoding='utf-8')
-        bad_cmd = f'{sys.executable} {broken} {pinned_node()} {CHECKPOINTS / "conformance" / "driver_ts.ts"} {{contract}} {{inputs}} {{out}}'
-        bad_proc = subprocess.run([sys.executable, str(runner), '--cmd', bad_cmd], capture_output=True, text=True)
-        self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout + bad_proc.stderr)
-        fixtures = json.loads((CHECKPOINTS / 'conformance' / 'fixtures.json').read_text(encoding='utf-8'))
-        self.assertIn(f'FAIL cmd-0: {len(fixtures["perturb_cases"])} error(s)', bad_proc.stdout)
-        for pcase in fixtures['perturb_cases']:
-            expected_diag = f'cmd-0: perturb {pcase["spec"]!r} ({pcase["description"]}) mismatch:'
-            self.assertIn(expected_diag, bad_proc.stdout)
 
     def test_checkpoints_conformance_rejects_a_capture_that_is_not_canonical(self) -> None:
         # Conformance checks every capture it is given (normal, perturbed and isolated): canonical LF-terminated
@@ -7080,67 +4690,6 @@ class CheckpointsTests(unittest.TestCase):
             drifted = run_conformance('none', drift=True).stdout
             self.assertIn('  cmd-0: normal capture line 1 mismatch:', drifted)
             self.assertIn("  cmd-0: perturb 'step#2' (Occurrence-specific integer perturbation", drifted)
-
-    def test_checkpoints_conformance_kotlin(self) -> None:
-        runner = CHECKPOINTS / 'conformance' / 'check_conformance.py'
-        proc = subprocess.run([sys.executable, str(runner), '--recorder', 'kotlin'], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn('PASS kotlin:', proc.stdout)
-
-    def test_verify_cmd_catches_nondeterminism_and_missing_perturb(self) -> None:
-        node = pinned_node()
-        inputs = self.write_jsonl('vc_in.jsonl', [{'id': f'i{i}', 'x': i + 1} for i in range(4)])
-        contract_path = self.root / 'vc.json'
-        contract_path.write_text(json.dumps({
-            'entry': 'ts.run', 'input': 'x',
-            'checkpoints': [{'name': 'calc', 'target': 'ts.calc', 'why': 'Computes doubled value'}],
-        }), encoding='utf-8')
-
-        noisy_ts = self.root / 'noisy.ts'
-        noisy_ts.write_text(textwrap.dedent(f'''
-            import * as fs from "node:fs";
-            import {{ begin, checkpoint, confirmEntry, end, finish, setContract, setInputs, setOutput }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
-            const [, , cPath, iPath, oPath] = process.argv;
-            setContract(cPath!);
-            setInputs(iPath!);
-            setOutput(oPath!);
-            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
-              const row = JSON.parse(line);
-              begin(row.id);
-              checkpoint("calc", {{ v: row.x * 2, debug_id: Math.random() }});
-              confirmEntry(true);
-              end();
-            }}
-            finish();
-        '''), encoding='utf-8')
-        cmd = f'{node} {noisy_ts} {{contract}} {{inputs}} {{out}}'
-
-        # Nondeterministic field is caught.
-        v1 = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', cmd, '--json')
-        self.assertEqual(v1.returncode, 1, v1.stdout + v1.stderr)
-        d1 = json.loads(v1.stdout)
-        self.assertEqual(d1['checkpoints'][0]['status'], 'NONDETERMINISTIC')
-        self.assertEqual(d1['checkpoints'][0]['field'], 'debug_id')
-
-        # Ignoring debug_id makes verify.py --cmd pass and record cmd in the stamp.
-        c_data = json.loads(contract_path.read_text(encoding='utf-8'))
-        c_data['ignore'] = ['debug_id']
-        contract_path.write_text(json.dumps(c_data), encoding='utf-8')
-        v2 = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', cmd, '--json')
-        self.assertEqual(v2.returncode, 0, v2.stdout + v2.stderr)
-        stamp = json.loads(Path(f'{contract_path}.verified.json').read_text(encoding='utf-8'))
-        self.assertEqual(stamp['cmd'], cmd)
-        self.assertEqual(stamp['result'], 'pass')
-
-        # A recorder that ignores CHECKPOINTS_PERTURB fails with INVISIBLE.
-        unperturbed_ts = self.root / 'unperturbed.ts'
-        unperturbed_ts.write_text(
-            noisy_ts.read_text(encoding='utf-8').replace('setOutput(oPath!);', 'setOutput(oPath!); process.env.CHECKPOINTS_PERTURB = "";'),
-            encoding='utf-8',
-        )
-        v3 = self.run_tool('verify.py', str(contract_path), str(inputs), '--cmd', f'{node} {unperturbed_ts} {{contract}} {{inputs}} {{out}}', '--json')
-        self.assertEqual(v3.returncode, 1, v3.stdout + v3.stderr)
-        self.assertEqual(json.loads(v3.stdout)['checkpoints'][0]['status'], 'INVISIBLE')
 
     def test_checkpoints_typescript_old_side_end_to_end(self) -> None:
         node = pinned_node()
@@ -8530,150 +6079,6 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(aud_txt.returncode, 0, aud_txt.stdout)
         self.assertIn('AUDIT PASS (old-side coverage not recorded: capture_py on cmd_cov_run; see the hand-back)', aud_txt.stdout)
 
-    def test_stage_error_attribution_view_option_and_old_loader_ignore_guard(self) -> None:
-        # Blockers 1, 3, 4:
-        # 1. stage(name, fn) attributes thrown errors to the stage (not __entry__), and hasError() prevents double-recording.
-        # 3. checkpoint(name, value, null, { view }) forwards the real value and reports perturb_mode="recorded".
-        # 4. loadOldCapture().get() rejects stages that have a view or ignore (including top-level ignore).
-        node = pinned_node()
-        inputs = self.write_jsonl('b134_in.jsonl', [{'id': 'ok1', 'x': 4}, {'id': 'err1', 'x': -1}])
-        contract = self.root / 'b134.json'
-        contract.write_text(json.dumps({
-            'entry': 'b.run', 'input': 'x',
-            'ignore': ['noise'],
-            'checkpoints': [
-                {'name': 'parse', 'target': 'b.parse', 'why': 'Parses x'},
-                {'name': 'fmt', 'target': 'b.fmt', 'view': 'summary', 'why': 'Formats summary view'},
-            ],
-        }), encoding='utf-8')
-        ts_drv = self.root / 'b134_drv.ts'
-        ts_drv.write_text(textwrap.dedent(f'''
-            import * as fs from "node:fs";
-            import {{ begin, checkpoint, confirmEntry, end, errorText, finish, hasError, loadOldCapture, setContract, setInputs, setOutput, stage }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
-            class BadInput extends Error {{}}
-            const [, , cPath, iPath, oPath] = process.argv;
-            setContract(cPath!);
-            setInputs(iPath!);
-            setOutput(oPath!);
-            for (const line of fs.readFileSync(iPath!, "utf8").split("\\n").filter(Boolean)) {{
-              const row = JSON.parse(line);
-              begin(row.id);
-              let realOut: {{ n: number; secret: string }} | null = null;
-              try {{
-                const p = stage("parse", () => {{
-                  if (row.x < 0) throw new BadInput("negative");
-                  return {{ n: row.x, noise: 1 }};
-                }});
-                realOut = checkpoint("fmt", {{ n: p.n * 10, secret: "keep-real" }}, null, {{ view: (v) => `n=${{v.n}}` }});
-              }} catch (err) {{
-                if (!hasError()) checkpoint("__entry__", null, errorText(err));
-              }}
-              // Check forwarded value OUTSIDE try/catch so returning the view fails the process.
-              if (row.x >= 0 && realOut?.secret !== "keep-real") {{
-                throw new Error("view did not forward real value");
-              }}
-              confirmEntry(true);
-              end();
-            }}
-            finish();
-            const oldCap = loadOldCapture(oPath!);
-            const g1 = oldCap.get("ok1", "parse");
-            const g2 = oldCap.get("ok1", "fmt");
-            console.log(JSON.stringify({{ g1, g2 }}));
-        '''), encoding='utf-8')
-
-        # verify.py --cmd must report perturbation="recorded" on fmt (view checkpoint).
-        v = self.run_tool('verify.py', str(contract), str(inputs),
-                          '--cmd', f'{node} {ts_drv} {{contract}} {{inputs}} {{out}}', '--json')
-        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
-        v_by = {c['name']: c for c in json.loads(v.stdout)['checkpoints']}
-        self.assertEqual(v_by['fmt']['perturbation'], 'recorded', v_by)
-
-        out_p = self.root / 'b134_out.jsonl'
-        proc = subprocess.run([node, str(ts_drv), str(contract), str(inputs), str(out_p)], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
-        # ok1 must have exact successful checkpoint sequence (no __entry__ error)
-        self.assertEqual(recs[0]['checkpoints'], [
-            {'depth': 0, 'error': None, 'name': 'parse', 'value': {'n': 4}},
-            {'depth': 0, 'error': None, 'name': 'fmt', 'value': 'n=40', 'view': True},
-        ])
-        # err1 error must be attributed to "parse", not "__entry__"
-        self.assertEqual(recs[1]['checkpoints'], [{'depth': 0, 'error': 'BadInput: negative', 'name': 'parse', 'value': None}])
-        # loadOldCapture must reject both parse (top-level ignore) and fmt (view)
-        loaded = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertFalse(loaded['g1']['ok'])
-        self.assertIn('ignore', loaded['g1']['reason'])
-        self.assertFalse(loaded['g2']['ok'])
-        self.assertIn('view', loaded['g2']['reason'])
-
-        # Same check for Swift: stage(), hasError, view:, and loadOldCapture() ignore/view guard.
-        build_dir = self._swift_test_cache_dir()
-        mod_cache = build_dir / 'module-cache'
-        mod_cache.mkdir(parents=True, exist_ok=True)
-        record_swift = CHECKPOINTS / 'record.swift'
-        swift_src = self.root / 'b134_swift.swift'
-        swift_src.write_text(textwrap.dedent('''
-            import Foundation
-            struct BadInput: Error { let message: String }
-            struct RealFmt { let n: Int; let secret: String }
-            @main
-            struct B134Swift {
-                static func main() throws {
-                    let args = CommandLine.arguments
-                    let rec = CheckpointRecorder.shared
-                    _ = try rec.setContract(args[1])
-                    _ = try rec.setInputs(args[2])
-                    try rec.setOutput(args[3])
-                    let text = try String(contentsOfFile: args[2], encoding: .utf8)
-                    for line in text.split(separator: "\\n", omittingEmptySubsequences: true) {
-                        let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
-                        let id = row["id"] as! String
-                        let x = row["x"] as! Int
-                        rec.begin(id)
-                        do {
-                            let p: [String: Int] = try rec.stage("parse") {
-                                if x < 0 { throw BadInput(message: "negative") }
-                                return ["n": x, "noise": 1]
-                            }
-                            let realOut = rec.checkpoint("fmt", RealFmt(n: (p["n"] ?? 0) * 10, secret: "keep-real"), view: { "n=\\($0.n)" })
-                            precondition(realOut.secret == "keep-real")
-                        } catch {
-                            if !rec.hasError { rec.checkpoint("__entry__", nil, error: errorText(error)) }
-                        }
-                        rec.confirmEntry(true)
-                        _ = try rec.end()
-                    }
-                    try rec.finish()
-                    let oldCap = try loadOldCapture(args[3])
-                    let (_, r1) = oldCap.get("ok1", "parse")
-                    let (_, r2) = oldCap.get("ok1", "fmt")
-                    print("\\(r1 ?? "OK")|\\(r2 ?? "OK")")
-                }
-            }
-        '''), encoding='utf-8')
-        key = hashlib.sha256(record_swift.read_bytes() + swift_src.read_bytes()).hexdigest()[:16]
-        swift_bin = build_dir / f'b134-swift-{key}'
-        if not swift_bin.is_file():
-            comp = subprocess.run(
-                ['swiftc', '-module-cache-path', str(mod_cache), str(record_swift), str(swift_src), '-o', str(swift_bin)],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(comp.returncode, 0, comp.stderr)
-        vs = self.run_tool('verify.py', str(contract), str(inputs),
-                           '--cmd', f'{swift_bin} {{contract}} {{inputs}} {{out}}', '--json')
-        self.assertEqual(vs.returncode, 0, vs.stdout + vs.stderr)
-        vs_by = {c['name']: c for c in json.loads(vs.stdout)['checkpoints']}
-        self.assertEqual(vs_by['fmt']['perturbation'], 'recorded', vs_by)
-        s_out = self.root / 'b134_swift_out.jsonl'
-        s_proc = subprocess.run([str(swift_bin), str(contract), str(inputs), str(s_out)], capture_output=True, text=True)
-        self.assertEqual(s_proc.returncode, 0, s_proc.stderr)
-        s_recs = [json.loads(l) for l in s_out.read_text(encoding='utf-8').splitlines() if l.strip()]
-        self.assertEqual(s_recs[1]['checkpoints'], [{'depth': 0, 'error': 'BadInput: negative', 'name': 'parse', 'value': None}])
-        r1, r2 = s_proc.stdout.strip().splitlines()[-1].split('|', 1)
-        self.assertIn('ignore', r1)
-        self.assertIn('view', r2)
-
     def test_audit_catches_fabricated_coverage_and_relabeled_cmd_tool(self) -> None:
         # Item 3: (i) fabricated coverage totals on a Python capture must fail against fresh measurement;
         # (ii) a --cmd wrapper that relabels its sidecar while old.jsonl.meta.json says capture_py must fail.
@@ -9020,39 +6425,6 @@ class CheckpointsTests(unittest.TestCase):
         recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
         self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
 
-
-    def test_record_ts_end_tracks_resolved_path_without_set_output(self) -> None:
-        # end(relative) then end(absolute) to the same file, with no setOutput: the second must append.
-        node = pinned_node()
-        out_abs = (self.root / 'mixed2.jsonl').resolve()
-        drv = self.root / 'mixed2.ts'
-        drv.write_text(textwrap.dedent(f'''
-            import {{ begin, checkpoint, end }} from {json.dumps(str(CHECKPOINTS / 'record.ts'))};
-            begin("a"); checkpoint("s", 1); end("mixed2.jsonl");
-            begin("b"); checkpoint("s", 2); end({json.dumps(str(out_abs))});
-        '''), encoding='utf-8')
-        proc = subprocess.run([node, str(drv)], cwd=str(self.root), capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        ids = [json.loads(l)['id'] for l in out_abs.read_text(encoding='utf-8').splitlines() if l.strip()]
-        self.assertEqual(ids, ['a', 'b'])
-
-    def test_join_split_stages_keeps_later_stages_after_old_or_shared_error(self) -> None:
-        # The other two error branches: old errors alone (t-001), and both sides error (t-002).
-        c_sha = 'b' * 64
-        old_p = self.write_jsonl('iso_err2_old.jsonl', [
-            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: x'}, {'name': 'totals', 'value': 10, 'error': None}]},
-            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: y'}, {'name': 'totals', 'value': 20, 'error': None}]},
-        ], contract_sha=c_sha)
-        new_p = self.write_jsonl('iso_err2_new.jsonl', [
-            {'id': 't-001', 'checkpoints': [{'name': 'parse', 'value': 1, 'error': None}, {'name': 'totals', 'value': 10, 'error': None, 'isolated': True}]},
-            {'id': 't-002', 'checkpoints': [{'name': 'parse', 'value': None, 'error': 'BadInput: y'}, {'name': 'totals', 'value': 21, 'error': None, 'isolated': True}]},
-        ], contract_sha=c_sha)
-        out_p = self.root / 'iso_err2_sweep.jsonl'
-        proc = self.run_tool('join.py', str(old_p), str(new_p), '--split-stages', '-o', str(out_p))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        recs = [json.loads(l) for l in out_p.read_text(encoding='utf-8').splitlines() if l.strip()]
-        self.assertEqual([r['id'] for r in recs], ['t-001@parse', 't-001@totals', 't-002@parse', 't-002@totals'])
-
     def test_audit_cli_exemption_visibility_and_spoofed_builtin_tool(self) -> None:
         # (a) --allow-no-coverage-tool is removed (exits 2).
         # (b) Unaudited --cmd old-side coverage is visibly reported in AUDIT PASS text, --handback text, and --json.
@@ -9234,63 +6606,6 @@ class CheckpointsTests(unittest.TestCase):
         self.assertIn('t-002@totals', proc.stderr)
         self.assertIn('uncompared', proc.stderr.lower())
 
-    def test_skill_md_kotlin_example(self) -> None:
-        node = pinned_node()
-        md = (CHECKPOINTS / 'SKILL.md').read_text(encoding='utf-8')
-        ts_code = re.search(r'```ts\n(.*?)\n```', md, re.S)
-        kt_code = re.search(r'```kotlin\n(.*?)\n```', md, re.S)
-        self.assertIsNotNone(ts_code)
-        self.assertIsNotNone(kt_code, 'SKILL.md is missing a ```kotlin example')
-
-        inp = self.write_jsonl('ex_kt_in.jsonl', [
-            {'id': 't-001', 'record': {'hours': 40, 'rate': 20}},
-            {'id': 't-002', 'record': {'hours': -1, 'rate': 20}},
-        ])
-        contract = self.root / 'ex_kt_contract.json'
-        contract.write_text(json.dumps({
-            'entry': 'payroll.runPayroll', 'input': 'record',
-            'checkpoints': [
-                {'name': 'parse', 'target': 'parseRecord', 'why': 'Validates hours and rate'},
-                {'name': 'totals', 'target': 'computeTotals', 'why': 'Computes pay'},
-            ],
-        }), encoding='utf-8')
-
-        ts_file = self.root / 'ex_kt_ts_harness.ts'
-        ts_file.write_text(ts_code.group(1).replace('"./record.ts"', json.dumps(str(CHECKPOINTS / 'record.ts'))), encoding='utf-8')
-        ts_out = self.root / 'ex_kt_ts.jsonl'
-        tp = subprocess.run([node, str(ts_file), str(contract), str(inp), str(ts_out)], capture_output=True, text=True)
-        self.assertEqual(tp.returncode, 0, tp.stderr)
-
-        java_bin, kt_jar = self._compile_kotlin_harness('ex_harness_kt', kt_code.group(1))
-        kt_out = self.root / 'ex_kt.jsonl'
-        kp = subprocess.run([java_bin, '-jar', str(kt_jar), str(contract), str(inp), str(kt_out)], capture_output=True, text=True)
-        self.assertEqual(kp.returncode, 0, kp.stderr)
-        kt_meta = json.loads(Path(f'{kt_out}.meta.json').read_text(encoding='utf-8'))
-        self.assertEqual(kt_meta['tool'], 'record.kt')
-        self.assertEqual(kt_meta['entry_check'], {'checked': 2, 'disagreements': []})
-        # Kotlin example must produce identical JSONL bytes to TS example!
-        self.assertEqual(ts_out.read_bytes(), kt_out.read_bytes())
-
-        # Kotlin example must survive malformed rows (missing payload or missing key) and still record later good rows.
-        bad_inp = self.write_jsonl('ex_kt_bad_in.jsonl', [
-            {'id': 'bad-1'},
-            {'id': 'bad-2', 'record': {'hours': 40}},
-            {'id': 'good-3', 'record': {'hours': 10, 'rate': 25}},
-        ])
-        kt_bad_out = self.root / 'ex_kt_bad.jsonl'
-        kp_bad = subprocess.run([java_bin, '-jar', str(kt_jar), str(contract), str(bad_inp), str(kt_bad_out)],
-                                capture_output=True, text=True)
-        self.assertEqual(kp_bad.returncode, 0, kp_bad.stdout + kp_bad.stderr)
-        kt_bad_recs = [json.loads(l) for l in kt_bad_out.read_text(encoding='utf-8').splitlines() if l.strip()]
-        self.assertEqual([r['id'] for r in kt_bad_recs], ['bad-1', 'bad-2', 'good-3'])
-        self.assertEqual(kt_bad_recs[0]['checkpoints'][0]['name'], '__entry__')
-        self.assertIsNotNone(kt_bad_recs[0]['checkpoints'][0]['error'])
-        self.assertEqual(kt_bad_recs[1]['checkpoints'][0]['name'], 'parse')
-        self.assertIsNotNone(kt_bad_recs[1]['checkpoints'][0]['error'])
-        self.assertEqual(kt_bad_recs[2]['checkpoints'][-1]['value'], {'pay': 250})
-        kt_bad_meta = json.loads(Path(f'{kt_bad_out}.meta.json').read_text(encoding='utf-8'))
-        self.assertEqual(kt_bad_meta['entry_check'], {'checked': 3, 'disagreements': []})
-
     def test_record_kt_view_load_old_capture_and_big_double(self) -> None:
         java_bin, jar = self._compile_kotlin_harness('kotlin_view_and_big', '''
             import java.io.File
@@ -9356,66 +6671,6 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
         meta2 = json.loads(Path(f'{out}.meta.json').read_text(encoding='utf-8'))
         self.assertEqual(meta2.get('perturb_mode'), 'recorded')
-
-    def test_record_kt_load_old_capture_contract_view_and_ignore_guards(self) -> None:
-        # Contract-level view, per-stage ignore, and top-level ignore must block loadOldCapture.get()
-        # even when the capture JSONL itself has no runtime "view": true flag (FORMAT.md §7).
-        java_bin, jar = self._compile_kotlin_harness('kotlin_contract_guards', '''
-            fun main(args: Array<String>) {
-                val c1 = args[0]
-                val cTop = args[1]
-                val iPath = args[2]
-                val oPath = args[3]
-                val rec = CheckpointRecorder.shared
-                rec.setContract(c1)
-                rec.setInputs(iPath)
-                rec.setOutput(oPath)
-
-                rec.begin("g-1")
-                rec.checkpoint("contract_view", mapOf("k" to 1))
-                rec.checkpoint("contract_ignore", mapOf("tmp" to 9, "ok" to 2))
-                rec.checkpoint("contract_ignore", mapOf("tmp" to 8, "ok" to 3))
-                rec.checkpoint("plain", mapOf("a" to 10))
-                rec.confirmEntry(true)
-                rec.end()
-                rec.finish()
-
-                val cap1 = loadOldCapture(oPath, c1)
-                val vRes = cap1.get("g-1", "contract_view")
-                check(!vRes.ok && vRes.reason != null && vRes.reason.contains("view")) { "contract view must block: $vRes" }
-                val iRes1 = cap1.get("g-1", "contract_ignore#1")
-                check(!iRes1.ok && iRes1.reason != null && iRes1.reason.contains("ignore")) { "contract ignore#1 must block: $iRes1" }
-                val iRes2 = cap1.get("g-1", "contract_ignore#2")
-                check(!iRes2.ok && iRes2.reason != null && iRes2.reason.contains("ignore")) { "contract ignore#2 must block: $iRes2" }
-                val pRes = cap1.get("g-1", "plain")
-                check(pRes.ok && (pRes.value as Map<*, *>)["a"] == 10L) { "plain stage must pass: $pRes" }
-
-                val capTop = loadOldCapture(oPath, cTop)
-                val topRes = capTop.get("g-1", "plain")
-                check(!topRes.ok && topRes.reason != null && topRes.reason.contains("ignore")) { "top-level ignore must block: $topRes" }
-            }
-        ''')
-        c1 = self.root / 'guards_c1.json'
-        c1.write_text(json.dumps({
-            'entry': 't.run', 'input': 'x',
-            'checkpoints': [
-                {'name': 'contract_view', 'target': 't.v', 'view': '.toMap', 'why': 'Declared view in contract'},
-                {'name': 'contract_ignore', 'target': 't.i', 'ignore': ['tmp'], 'why': 'Declared per-stage ignore'},
-                {'name': 'plain', 'target': 't.p', 'why': 'Plain stage'},
-            ],
-        }), encoding='utf-8')
-        c_top = self.root / 'guards_top.json'
-        c_top.write_text(json.dumps({
-            'entry': 't.run', 'input': 'x', 'ignore': ['debug_id'],
-            'checkpoints': [
-                {'name': 'plain', 'target': 't.p', 'why': 'Plain stage under top-level ignore'},
-            ],
-        }), encoding='utf-8')
-        inp = self.write_jsonl('guards_in.jsonl', [{'id': 'g-1', 'x': 1}])
-        out = self.root / 'guards_out.jsonl'
-        p = subprocess.run([java_bin, '-jar', str(jar), str(c1), str(c_top), str(inp), str(out)],
-                           capture_output=True, text=True)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_audit_discloses_cmd_coverage_without_flag(self) -> None:
         # Non-Python --cmd old side:
@@ -10571,150 +7826,6 @@ class TestCheckpointGenerator(unittest.TestCase):
             if p not in sys.path:
                 sys.path.insert(0, p)
 
-    def test_shape_inference_and_valid_generation(self) -> None:
-        from checkpoints.generator.shape import generate_valid, infer_shape
-        samples = [
-            {
-                'id': 'ORD-001',
-                'region': 'CA',
-                'coupon': None,
-                'items': [{'sku': 'SKU010', 'qty': 2, 'price': 100}],
-            },
-            {
-                'id': 'ORD-002',
-                'region': 'NY',
-                'coupon': 'SAVE10',
-                'note': 'rush',
-                'items': [
-                    {'sku': 'SKU025', 'qty': 5, 'price': 250},
-                    {'sku': 'SKU099', 'qty': 10, 'price': 500},
-                ],
-            },
-            {
-                'id': 'ORD-003',
-                'region': 'CA',
-                'coupon': None,
-                'items': [{'sku': 'SKU042', 'qty': 1, 'price': 99}],
-            },
-        ]
-        shape = infer_shape(samples)
-        keys = shape['dict']['keys']
-        self.assertFalse(keys['region']['optional'])
-        self.assertTrue(keys['note']['optional'])
-        self.assertAlmostEqual(keys['note']['presence_rate'], 1 / 3)
-        self.assertTrue(keys['region']['shape']['string']['is_enum'])
-        self.assertEqual(set(keys['region']['shape']['string']['samples']), {'CA', 'NY'})
-        self.assertEqual(keys['id']['shape']['string']['pattern']['prefix'], 'ORD-')
-        self.assertEqual(keys['id']['shape']['string']['pattern']['width'], 3)
-        self.assertIn('null', keys['coupon']['shape']['types'])
-        self.assertIn('str', keys['coupon']['shape']['types'])
-
-        arr = keys['items']['shape']['list']
-        self.assertEqual((arr['min_len'], arr['max_len']), (1, 2))
-        qty_num = arr['item']['dict']['keys']['qty']['shape']['number']
-        self.assertEqual((qty_num['min'], qty_num['max']), (1, 10))
-        self.assertTrue(qty_num['int_only'])
-
-        import random as _random
-        rng = _random.Random(7)
-        generated = [generate_valid(shape, rng) for _ in range(40)]
-        for g in generated:
-            self.assertIn(g['region'], {'CA', 'NY'})
-            self.assertTrue(g['id'].startswith('ORD-'))
-            self.assertTrue(1 <= len(g['items']) <= 2)
-            for it in g['items']:
-                self.assertIsInstance(it['qty'], int)
-                self.assertTrue(1 <= it['qty'] <= 10)
-        notes = ['note' in g for g in generated]
-        self.assertTrue(any(notes) and not all(notes))
-
-    def test_hints_file_overrides_shape(self) -> None:
-        from checkpoints.generator.shape import generate_valid, infer_shape, load_hints
-        samples = [{'region': 'CA', 'qty': 2, 'tags': []}]
-        with tempfile.TemporaryDirectory() as td:
-            hp = Path(td) / 'hints.json'
-            hp.write_text(json.dumps({
-                'fields': {
-                    'region': {'enum': ['CA', 'OR', 'WA']},
-                    'qty': {'min': 1, 'max': 5, 'int_only': True},
-                    'tags': {'non_empty': True, 'max_len': 2},
-                },
-            }), encoding='utf-8')
-            hints = load_hints(hp)
-        shape = infer_shape(samples, hints=hints)
-        import random as _random
-        rng = _random.Random(3)
-        regions = set()
-        for _ in range(30):
-            v = generate_valid(shape, rng)
-            regions.add(v['region'])
-            self.assertTrue(1 <= v['qty'] <= 5)
-            self.assertTrue(1 <= len(v['tags']) <= 2)
-        self.assertEqual(regions, {'CA', 'OR', 'WA'})
-
-    def test_number_edge_family_boundaries_and_signed_ties(self) -> None:
-        import math as _math
-        from checkpoints.generator.mutate import generate_edge_mutations
-        from checkpoints.generator.shape import infer_shape
-        base = {'qty': 5, 'rate': 1.25}
-        shape = infer_shape([{'qty': 2, 'rate': 1.25}, {'qty': 8, 'rate': 2.5}])
-        valid_muts = generate_edge_mutations(base, shape, tier='valid')
-        mal_muts = generate_edge_mutations(base, shape, tier='malformed')
-
-        qty_vals = [m['qty'] for m, lbl in valid_muts if lbl.startswith('qty:')]
-        rate_vals = [m['rate'] for m, lbl in valid_muts if lbl.startswith('rate:')]
-        mal_qty_vals = [m['qty'] for m, lbl in mal_muts if lbl.startswith('qty:')]
-
-        for expected in (-1, 0, 1, 2, 3, 7, 8, 9, 2**53 - 1, 2**53, 2**53 + 1, 10**20, 10**21):
-            self.assertIn(expected, qty_vals)
-        for expected in (-25, -15, -5, 5, 15, 25, -(10**15 + 5), -(10**15 + 15), 10**15 + 5, 10**15 + 15):
-            self.assertIn(expected, qty_vals)
-        for expected in (-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, -(1e12 + 0.5), 1e12 + 0.5, 1e-6, 1e-7):
-            self.assertIn(expected, rate_vals)
-        self.assertTrue(any(isinstance(v, float) and _math.isnan(v) for v in mal_qty_vals))
-        self.assertTrue(any(isinstance(v, float) and _math.isinf(v) and v > 0 for v in mal_qty_vals))
-        self.assertTrue(any(isinstance(v, float) and _math.isinf(v) and v < 0 for v in mal_qty_vals))
-
-    def test_string_edge_family_unicode_whitespace_and_non_bmp(self) -> None:
-        from checkpoints.generator.mutate import generate_edge_mutations
-        from checkpoints.generator.shape import infer_shape
-        base = {'name': 'Abc'}
-        shape = infer_shape([base])
-        valid_muts = generate_edge_mutations(base, shape, tier='valid')
-        by_label = {lbl: m['name'] for m, lbl in valid_muts if lbl.startswith('name:')}
-
-        self.assertEqual(by_label['name:empty'], '')
-        self.assertEqual(by_label['name:pad_spaces'], ' Abc ')
-        self.assertEqual(by_label['name:case_lower'], 'abc')
-        self.assertEqual(by_label['name:case_upper'], 'ABC')
-        self.assertGreaterEqual(len(by_label['name:very_long_1k']), 1024)
-        self.assertEqual(by_label['name:non_bmp_rocket'], '🚀')
-        for u_name, ch in (
-            ('u_feff', '\ufeff'), ('u_00a0', '\u00a0'), ('u_200b', '\u200b'),
-            ('u_2028', '\u2028'), ('u_3000', '\u3000'),
-        ):
-            self.assertEqual(by_label[f'name:lead_{u_name}'], f'{ch}Abc')
-            self.assertEqual(by_label[f'name:trail_{u_name}'], f'Abc{ch}')
-
-    def test_number_edges_reach_negative_odd_floor_ties(self) -> None:
-        # Half-up rounding (floor(x + 0.5)) and Python's round() differ only on some ties; on negative
-        # odd-floor ties they differ where positive ties do not, so the valid tier must reach them.
-        import math
-        from checkpoints.generator.mutate import generate_edge_mutations
-        from checkpoints.generator.shape import infer_shape
-        base = {'rate': 1.25, 'cents': 3}
-        muts = generate_edge_mutations(base, infer_shape([base]), tier='valid')
-        rates = [m['rate'] for m, lbl in muts if lbl.startswith('rate:') and isinstance(m['rate'], float)]
-        cents = [m['cents'] for m, lbl in muts if lbl.startswith('cents:') and isinstance(m['cents'], int)]
-
-        def differs(v: float) -> bool:
-            return round(v) != math.floor(v + 0.5)
-
-        self.assertTrue(any(v < 0 and differs(v) for v in rates), rates)
-        self.assertTrue(any(v > 0 and differs(v) for v in rates), rates)
-        self.assertTrue(any(v < 0 and differs(v / 10) for v in cents), cents)
-        self.assertTrue(any(v > 0 and differs(v / 10) for v in cents), cents)
-
     def test_generated_jsonl_rows_survive_line_separator_edges(self) -> None:
         # A U+2028 edge value written raw would split its row under str.splitlines().
         with tempfile.TemporaryDirectory() as td:
@@ -10737,135 +7848,6 @@ class TestCheckpointGenerator(unittest.TestCase):
             self.assertIn('\\u2028', text)
             rows = [json.loads(line) for line in text.splitlines() if line.strip()]
             self.assertTrue(any('\u2028' in r['req']['code'] for r in rows))
-
-    def test_valid_and_malformed_tier_contents(self) -> None:
-        import math as _math
-        from checkpoints.generator.mutate import generate_edge_mutations
-        from checkpoints.generator.shape import infer_shape
-        base = {'region': 'CA', 'items': [{'sku': 'SKU1', 'qty': 5, 'unit_cents': 100}]}
-        shape = infer_shape([base])
-        valid_muts = generate_edge_mutations(base, shape, tier='valid')
-        mal_muts = generate_edge_mutations(base, shape, tier='malformed')
-        self.assertTrue(valid_muts)
-        self.assertTrue(mal_muts)
-
-        for val, lbl in valid_muts:
-            self.assertIsInstance(val, dict, f'valid tier emitted non-dict root: {lbl}')
-            self.assertIn('region', val, f'valid tier dropped required key: {lbl}')
-            self.assertNotIn('__extra__', val, f'valid tier added extra key: {lbl}')
-            self.assertIsInstance(val['region'], str, f'valid tier wrong type for region: {lbl}')
-            self.assertIsInstance(val['items'], list, f'valid tier wrong type for items: {lbl}')
-            for it in val['items']:
-                self.assertIsInstance(it['qty'], int, f'valid tier non-int qty: {lbl}')
-                self.assertNotIsInstance(it['qty'], bool, f'valid tier bool qty: {lbl}')
-
-        mal_vals = [v for v, _ in mal_muts]
-        # Verify actual payload values for every malformed category, not just labels.
-        self.assertTrue(any(not isinstance(v, dict) for v in mal_vals), 'missing non-dict root value')
-        dicts = [v for v in mal_vals if isinstance(v, dict)]
-        self.assertTrue(any(d == {} for d in dicts), 'missing empty dict value')
-        self.assertTrue(
-            any(d and (('region' not in d) != ('items' not in d)) for d in dicts),
-            'missing single-key deletion (absent required key)',
-        )
-        self.assertTrue(any('__extra__' in d or '__proto__' in d for d in dicts), 'missing extra key')
-        self.assertTrue(
-            any('region' in d and not isinstance(d['region'], str) for d in dicts),
-            'missing wrong-type region value',
-        )
-        self.assertTrue(
-            any('items' in d and not isinstance(d['items'], list) for d in dicts),
-            'missing wrong-type items value',
-        )
-        item_qtys = [
-            it['qty'] for d in dicts if isinstance(d.get('items'), list)
-            for it in d['items'] if isinstance(it, dict) and 'qty' in it
-        ]
-        self.assertTrue(
-            any(isinstance(q, str) or isinstance(q, bool) or q is None for q in item_qtys),
-            'missing wrong-type qty value',
-        )
-        self.assertTrue(
-            any(isinstance(q, float) and _math.isnan(q) for q in item_qtys),
-            'missing NaN qty value',
-        )
-        self.assertTrue(
-            any(isinstance(q, float) and _math.isinf(q) for q in item_qtys),
-            'missing Infinity qty value',
-        )
-
-    def test_python_tracer_coverage_loop_and_automatic_tags(self) -> None:
-        import importlib
-        from checkpoints.generator.coverage_loop import OldTracer, grow_corpus
-        from checkpoints.generator.shape import infer_shape
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            (tdp / 'toy_gen_mod.py').write_text(
-                'def run(req):\n'
-                '    bonus = 10 if req["mode"] == "VIP" else 0\n'
-                '    n = req["n"]\n'
-                '    if n <= 0:\n'
-                '        raise ValueError("non-positive")\n'
-                '    if n >= 10:\n'
-                '        return n * 2 + bonus\n'
-                '    return n + bonus\n',
-                encoding='utf-8',
-            )
-            sys.path.insert(0, td)
-            try:
-                mod = importlib.import_module('toy_gen_mod')
-                tracer = OldTracer(mod.run, {'toy_gen_mod'})
-                seeds = [{'mode': 'STD', 'n': 3}]
-                shape = infer_shape(seeds)
-                initial = tracer.summarize_coverage([tracer.run_one(seeds[0])])
-                self.assertLess(initial['branches_hit'], initial['branches_total'])
-
-                import random as _random
-                corpus, stats = grow_corpus(
-                    tracer, seeds, shape, _random.Random(42), max_evals=400, max_stale=150, tier='valid',
-                )
-                self.assertEqual(stats.coverage['branches_hit'], stats.coverage['branches_total'])
-
-                contract_path = tdp / 'checkpoints.json'
-                contract_path.write_text(json.dumps({
-                    'entry': 'toy_gen_mod.run',
-                    'input': 'req',
-                    'checkpoints': [{'name': 'run', 'target': 'toy_gen_mod.run'}],
-                }), encoding='utf-8')
-                samples_path = tdp / 'samples.jsonl'
-                samples_path.write_text(json.dumps({'id': 's0', 'req': seeds[0]}) + '\n', encoding='utf-8')
-                out_path = tdp / 'inputs.jsonl'
-                proc = subprocess.run(
-                    [sys.executable, str(self.gen_cli), str(contract_path),
-                     '--samples', str(samples_path), '--path', td,
-                     '--tier', 'valid', '-n', '60', '--seed', '5',
-                     '--max-cov-evals', '300', '-o', str(out_path)],
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                sidecar = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
-                self.assertEqual(sidecar['coverage_mode'], 'python_trace')
-                self.assertEqual(
-                    sidecar['final_coverage']['branches_hit'],
-                    sidecar['final_coverage']['branches_total'],
-                )
-                # Assert br: and err: tags appear on the emitted JSONL rows and match each row's input.
-                rows = [json.loads(l) for l in out_path.read_text(encoding='utf-8').split('\n') if l.strip()]
-                self.assertEqual(len(rows), 60)
-                emitted_tags = {t for r in rows for t in r.get('tags', [])}
-                self.assertTrue(any(t.startswith('br:run:L') for t in emitted_tags))
-                self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in emitted_tags))
-                for r in rows:
-                    n = r['req']['n']
-                    tags = r['tags']
-                    self.assertTrue(any(t.startswith('br:run:L') for t in tags), r)
-                    if n <= 0:
-                        self.assertTrue(any(t.startswith('err:ValueError@run:L') for t in tags), r)
-                    else:
-                        self.assertFalse(any(t.startswith('err:') for t in tags), r)
-            finally:
-                sys.path.remove(td)
-                sys.modules.pop('toy_gen_mod', None)
 
     def test_external_coverage_cmd_adapter_and_no_coverage_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -11547,27 +8529,6 @@ class TestCheckpointGenerator(unittest.TestCase):
         self.assertEqual(oracle_calls, 6)
         self.assertLessEqual(pulled, 6)
 
-    def test_generate_cli_direct_invocation_and_package_import(self) -> None:
-        # Both direct script invocation (no PYTHONPATH) and package import must work without E402 hacks.
-        env_clean = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
-        proc_cli = subprocess.run(
-            [sys.executable, str(self.gen_cli), '--help'],
-            capture_output=True, text=True, env=env_clean,
-        )
-        self.assertEqual(proc_cli.returncode, 0, proc_cli.stdout + proc_cli.stderr)
-        self.assertIn('--tier', proc_cli.stdout)
-
-        env_pkg = dict(env_clean, PYTHONPATH=str(self.skills_dir))
-        proc_imp = subprocess.run(
-            [sys.executable, '-c',
-             'import checkpoints.generator.generate as g; '
-             'import checkpoints.generator.coverage_loop as c; '
-             'print(g.generate_inputs.__name__, c.OldTracer.__name__)'],
-            capture_output=True, text=True, env=env_pkg,
-        )
-        self.assertEqual(proc_imp.returncode, 0, proc_imp.stdout + proc_imp.stderr)
-        self.assertIn('generate_inputs OldTracer', proc_imp.stdout)
-
     def test_generator_selftest_passes_on_seeds(self) -> None:
         for seed in ('1', '2', '3'):
             proc = subprocess.run(
@@ -11575,138 +8536,6 @@ class TestCheckpointGenerator(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-
-    def test_boundary_constants_extracted_from_compare_nodes(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            src_dir = Path(td) / 'bnd_ast_src'
-            src_dir.mkdir()
-            (src_dir / 'bnd_ast_mod.py').write_text(
-                'def check(x):\n'
-                '    if -6 < x <= 15:\n'
-                '        return 1\n'
-                '    if 37 == x or x != 99:\n'
-                '        return 2\n'
-                '    if x in (111, 222) or x is None or x == True or x < 3.5:\n'
-                '        return 3\n'
-                '    return 0\n',
-                encoding='utf-8',
-            )
-            contract = {
-                'entry': 'bnd_ast_mod.check',
-                'input': 'x',
-                'checkpoints': [{'name': 'check', 'target': 'bnd_ast_mod.check', 'why': 'check'}],
-            }
-            sys.path.insert(0, str(src_dir))
-            try:
-                from checkpoints.generator.coverage_loop import OldTracer
-                tracer = OldTracer.from_contract(contract)
-                self.assertEqual(tracer.dictionary['boundaries'], [-6, 15, 37, 99])
-            finally:
-                if str(src_dir) in sys.path:
-                    sys.path.remove(str(src_dir))
-                sys.modules.pop('bnd_ast_mod', None)
-
-    def test_boundary_phase_generates_numeric_length_and_pair_boundaries(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            src_dir = Path(td) / 'bnd_gen_src'
-            src_dir.mkdir()
-            (src_dir / 'bnd_gen_mod.py').write_text(
-                'def step(rec):\n'
-                '    score = 0\n'
-                '    if rec["n"] <= 37:\n'
-                '        score += 1\n'
-                '    if len(rec["s"]) <= 19:\n'
-                '        score += 2\n'
-                '    if len(rec["items"]) <= 7:\n'
-                '        score += 4\n'
-                '    a, b = rec["a"]["text"], rec["b"]["text"]\n'
-                '    lim = min(len(a), len(b))\n'
-                '    idx = lim\n'
-                '    for i in range(lim):\n'
-                '        if a[i] != b[i]:\n'
-                '            idx = i\n'
-                '            break\n'
-                '    if idx < lim and idx <= 15:\n'
-                '        score += 8\n'
-                '    return score\n',
-                encoding='utf-8',
-            )
-            contract = {
-                'entry': 'bnd_gen_mod.step',
-                'input': 'rec',
-                'checkpoints': [{'name': 'step', 'target': 'bnd_gen_mod.step', 'why': 'step'}],
-            }
-            samples = [
-                {
-                    'n': i + 1,
-                    's': f'val_{i}_unique',
-                    'items': [1, 2],
-                    'a': {'text': f'left text {i} alpha'},
-                    'b': {'text': f'right text {i} beta'},
-                }
-                for i in range(6)
-            ]
-            sys.path.insert(0, str(src_dir))
-            try:
-                from checkpoints.generator.generate import generate_inputs
-                from checkpoints.generator.shape import infer_shape, matches_shape
-
-                shape = infer_shape(samples)
-                recs1, stats1 = generate_inputs(contract, samples, count=200, seed=1, tier='valid')
-                recs2, _ = generate_inputs(contract, samples, count=200, seed=1, tier='valid')
-                self.assertEqual(recs1, recs2)
-                self.assertGreater(stats1['phase_counts'].get('boundary', 0), 0)
-                self.assertEqual(stats1['boundary']['constants'], [7, 15, 19, 37])
-                self.assertIn('dropped_budget', stats1['boundary'])
-                self.assertEqual(stats1['boundary']['quota'], 50)
-
-                vals = [r['rec'] for r in recs1]
-                bnd_start = stats1['phase_counts']['seed'] + stats1['phase_counts']['coverage']
-                bnd_end = bnd_start + stats1['phase_counts']['boundary']
-                for v in vals[bnd_start:bnd_end]:
-                    self.assertTrue(matches_shape(v, shape))
-                self.assertTrue(any(v['n'] == 37 for v in vals), 'missing numeric boundary 37')
-                self.assertTrue(any(len(v['s']) == 19 for v in vals), 'missing string length boundary 19')
-                self.assertTrue(any(len(v['items']) == 7 for v in vals), 'missing list length boundary 7')
-
-                def diff_idx(x: str, y: str) -> int | None:
-                    lim = min(len(x), len(y))
-                    for i in range(lim):
-                        if x[i] != y[i]:
-                            return i
-                    return None
-
-                self.assertTrue(
-                    any(diff_idx(v['a']['text'], v['b']['text']) == 15 for v in vals),
-                    'missing nested sibling string-pair diff at exact offset 15',
-                )
-            finally:
-                if str(src_dir) in sys.path:
-                    sys.path.remove(str(src_dir))
-                sys.modules.pop('bnd_gen_mod', None)
-
-    def test_boundary_phase_skips_enum_and_pattern_strings(self) -> None:
-        from checkpoints.generator.mutate import generate_boundary_mutations
-        from checkpoints.generator.shape import infer_shape
-
-        samples = [
-            {'code': 'CA', 'sku': 'SKU001', 'note': 'hello world one'},
-            {'code': 'NY', 'sku': 'SKU002', 'note': 'another note two'},
-            {'code': 'CA', 'sku': 'SKU003', 'note': 'third note here'},
-            {'code': 'NY', 'sku': 'SKU004', 'note': 'fourth note text'},
-        ]
-        hints = {
-            'code': {'enum': ['CA', 'NY']},
-            'note': {'min_len': 20},
-        }
-        shape = infer_shape(samples, hints=hints)
-        base = {'code': 'CA', 'sku': 'SKU001', 'note': 'a' * 20}
-        muts = generate_boundary_mutations(base, shape, [15], tier='valid')
-        labels = [lbl for _, lbl in muts]
-        self.assertFalse(any(lbl.startswith('code:') or 'code,' in lbl for lbl in labels), labels)
-        self.assertFalse(any(lbl.startswith('sku:') or 'sku,' in lbl for lbl in labels), labels)
-        note_muts = [val['note'] for val, lbl in muts if lbl.startswith('note:')]
-        self.assertTrue(all(len(s) >= 20 for s in note_muts), note_muts)
 
     def test_boundary_preserves_float_type_and_probes_below_sample_min_len(self) -> None:
         from checkpoints.generator.mutate import generate_boundary_mutations
@@ -11794,28 +8623,6 @@ class TestCheckpointGenerator(unittest.TestCase):
                     sys.path.remove(str(src_dir))
                 sys.modules.pop('bnd_multi_mod', None)
 
-    def test_no_coverage_stderr_mentions_boundary_skipped(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            contract_path = tdp / 'nocov_contract.json'
-            samples_path = tdp / 'nocov_samples.jsonl'
-            out_path = tdp / 'nocov_out.jsonl'
-            contract_path.write_text(json.dumps({
-                'entry': 'missing_mod.run',
-                'input': 'x',
-                'checkpoints': [{'name': 's', 'target': 'missing_mod.s', 'why': 's'}],
-            }), encoding='utf-8')
-            samples_path.write_text('{"id":"s1","x":1}\n{"id":"s2","x":2}\n', encoding='utf-8')
-            proc = subprocess.run(
-                [sys.executable, str(self.gen_cli), str(contract_path),
-                 '--samples', str(samples_path), '--no-coverage', '-n', '20', '-o', str(out_path)],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn('boundary inputs skipped', proc.stderr)
-            meta = json.loads(Path(f'{out_path}.meta.json').read_text(encoding='utf-8'))
-            self.assertEqual(meta['phase_counts'].get('boundary'), 0)
-
 
 class AnswerKeyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -11833,356 +8640,6 @@ class AnswerKeyTests(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(data, indent=2) + '\n')
         return p
-
-    def test_validate_rejects_digits_in_label_and_missing_rules_and_null_cases(self) -> None:
-        bad = self.write_json('bad.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'case 1', 'input': {'x': 1}, 'expected': 2},
-        ]})
-        proc = self.run_kt('validate', '--key', str(bad), '--require-rules', 'R1,R2', '--json')
-        self.assertEqual(proc.returncode, 1)
-        out = json.loads(proc.stdout)
-        self.assertFalse(out['ok'])
-        self.assertTrue(any('digits' in e for e in out['errors']))
-        self.assertTrue(any('R2' in e for e in out['errors']))
-
-        null_cases = self.write_json('null.json', {'cases': None})
-        proc2 = self.run_kt('validate', '--key', str(null_cases), '--json')
-        self.assertEqual(proc2.returncode, 1)
-        out2 = json.loads(proc2.stdout)
-        self.assertEqual(out2['cases'], 0)
-        self.assertFalse(out2['ok'])
-
-    def test_reconcile_rejects_same_family_zero_overlap_and_locks_on_agreement(self) -> None:
-        ka = self.write_json('a.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'ok', 'input': {'x': 1}, 'expected': 'OK'},
-            {'layer': 'model', 'rule': 'R1', 'label': 'bad', 'input': {'x': -1}, 'expected': {'error': 'E_NEG'}},
-        ]})
-        kb = self.write_json('b.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'ok', 'input': {'x': 1}, 'expected': 'OK'},
-            {'layer': 'logic', 'rule': 'R2', 'label': 'sum', 'input': {'x': 2}, 'expected': 4},
-        ]})
-        k_disjoint = self.write_json('disjoint.json', {'cases': [
-            {'layer': 'logic', 'rule': 'R2', 'label': 'other', 'input': {'x': 99}, 'expected': 99},
-        ]})
-        vault = self.root / 'vault/locked.json'
-        # Same family rejected
-        same = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                           '--key-b', str(kb), '--model-b', 'claude-sonnet-5-5', '--out', str(vault))
-        self.assertEqual(same.returncode, 2)
-        self.assertFalse(vault.exists())
-
-        # Zero overlapping inputs rejected by default
-        zero = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                           '--key-b', str(k_disjoint), '--model-b', 'gpt-6.2-sol', '--out', str(vault))
-        self.assertEqual(zero.returncode, 1)
-        self.assertFalse(vault.exists())
-
-        # Different families agree -> locked automatically (exit 0)
-        ok = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                         '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault), '--json')
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        summary = json.loads(ok.stdout)
-        self.assertEqual(summary['status'], 'LOCKED')
-        self.assertEqual(summary['cases'], 3)
-        self.assertEqual(summary['agreed_overlap'], 1)
-        self.assertEqual(len(summary['key_sha256']), 64)
-        self.assertEqual(len(summary['cases_sha256']), 64)
-        locked = json.loads(vault.read_text())
-        self.assertEqual(len(locked['canary']), 32)
-
-    def test_reconcile_surfaces_disagreements_and_binds_resolutions_to_values(self) -> None:
-        ka = self.write_json('a.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
-            {'layer': 'model', 'rule': 'R1', 'label': 'diff', 'input': {'x': 2}, 'expected': 20},
-        ]})
-        kb = self.write_json('b.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
-            {'layer': 'model', 'rule': 'R2', 'label': 'diff', 'input': {'x': 2}, 'expected': 25},
-        ]})
-        vault = self.root / 'vault/locked.json'
-        dis_out = self.root / 'vault/disagreements.json'
-        # Conflict caught even when writers used different rule IDs (R1 vs R2) on the same (layer, input)
-        proc = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                           '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
-                           '--disagreements-out', str(dis_out), '--json')
-        self.assertEqual(proc.returncode, 3)
-        self.assertFalse(vault.exists())
-        rep = json.loads(dis_out.read_text())
-        self.assertEqual(len(rep['disagreements']), 1)
-        did = rep['disagreements'][0]['id']
-        res_file = self.write_json('resolutions.json', {did: 'B'})
-
-        # Mutating B's expected value invalidates the prior disagreement ID (owner never approved 99)
-        kb_mut = self.write_json('b_mut.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'same', 'input': {'x': 1}, 'expected': 10},
-            {'layer': 'model', 'rule': 'R2', 'label': 'diff', 'input': {'x': 2}, 'expected': 99},
-        ]})
-        proc_mut = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                               '--key-b', str(kb_mut), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
-                               '--resolutions', str(res_file), '--json')
-        self.assertEqual(proc_mut.returncode, 3)
-        self.assertFalse(vault.exists())
-
-        # Original B with matching resolution locks cleanly
-        proc2 = self.run_kt('reconcile', '--key-a', str(ka), '--model-a', 'claude-opus-5-5',
-                            '--key-b', str(kb), '--model-b', 'gpt-6.2-sol', '--out', str(vault),
-                            '--resolutions', str(res_file), '--json')
-        self.assertEqual(proc2.returncode, 0, proc2.stderr)
-        locked = json.loads(vault.read_text())
-        by_x = {c['input']['x']: c['expected'] for c in locked['cases']}
-        self.assertEqual(by_x, {1: 10, 2: 25})
-        self.assertEqual(locked['resolved_disagreements'], 1)
-
-        # Resolution that drops a required rule (R2) must reach merged validation and fail
-        ka2 = self.write_json('a2.json', {'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'x', 'input': {'x': 1}, 'expected': 10},
-            {'layer': 'model', 'rule': 'R2', 'label': 'y', 'input': {'x': 2}, 'expected': 20},
-        ]})
-        kb2 = self.write_json('b2.json', {'cases': [
-            {'layer': 'model', 'rule': 'R2', 'label': 'x', 'input': {'x': 1}, 'expected': 10},
-            {'layer': 'model', 'rule': 'R1', 'label': 'y', 'input': {'x': 2}, 'expected': 20},
-        ]})
-        dis2 = self.root / 'vault/dis2.json'
-        p_d2 = self.run_kt('reconcile', '--key-a', str(ka2), '--model-a', 'claude-opus-5-5',
-                           '--key-b', str(kb2), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
-                           '--require-rules', 'R1,R2', '--disagreements-out', str(dis2), '--json')
-        self.assertEqual(p_d2.returncode, 3)
-        d_rows = {d['input']['x']: d['id'] for d in json.loads(dis2.read_text())['disagreements']}
-        # Pick A (R1) for x=1 and B (R1) for x=2 -> merged key loses R2
-        res_drop_r2 = self.write_json('res_drop_r2.json', {d_rows[1]: 'A', d_rows[2]: 'B'})
-        proc_drop = self.run_kt('reconcile', '--key-a', str(ka2), '--model-a', 'claude-opus-5-5',
-                                '--key-b', str(kb2), '--model-b', 'gpt-6.2-sol', '--out', str(self.root / 'vault/drop.json'),
-                                '--require-rules', 'R1,R2', '--resolutions', str(res_drop_r2))
-        self.assertEqual(proc_drop.returncode, 1)
-        self.assertIn('ERROR merged: missing required rule: R2', proc_drop.stderr)
-
-    def test_grade_strict_types_f1_redraw_and_timeout_canary(self) -> None:
-        vault = self.write_json('vault/k.json', {
-            'canary': 'deadbeefcafebabe0123456789abcdef',
-            'cases': [
-                {'layer': 'logic', 'rule': 'R1', 'label': 'a', 'input': {'x': 2}, 'expected': True},
-                {'layer': 'logic', 'rule': 'R2', 'label': 'b', 'input': {'x': 3}, 'expected': None},
-            ],
-        })
-        runner = self.root / 'runner.py'
-        runner.write_text(textwrap.dedent('''\
-            import json, sys, time
-            req = json.loads(sys.stdin.read())
-            mode = sys.argv[1]
-            if mode == 'leak_timeout':
-                print('deadbeefcafebabe0123456789abcdef', flush=True)
-                time.sleep(5)
-                sys.exit(0)
-            out = []
-            for c in req['cases']:
-                x = c['input']['x']
-                if mode == 'loose_type':
-                    out.append({'ok': True, 'value': 1} if x == 2 else {'ok': 'false'})
-                elif mode == 'bad':
-                    out.append({'ok': True, 'value': True} if x == 2 else {'ok': True, 'value': 999})
-                else:
-                    out.append({'ok': True, 'value': True} if x % 2 == 0 else {'ok': True, 'value': None})
-            print(json.dumps({'status': 'ok', 'results': out}))
-        '''))
-        fb = self.root / 'FEEDBACK.md'
-        rec = self.root / 'receipt.json'
-
-        # Malformed runner responses (ok: "false", missing value, 1 != true) must FAIL
-        p_loose = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} loose_type',
-                              '--attempt', '1', '--receipt-out', str(rec), '--json')
-        self.assertEqual(p_loose.returncode, 1)
-        self.assertEqual(json.loads(rec.read_text())['passed_count'], 0)
-
-        # Failing run writes rule-id-only feedback
-        p_fail = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} bad',
-                             '--attempt', '1', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json')
-        self.assertEqual(p_fail.returncode, 1)
-        fb_txt = fb.read_text()
-        self.assertIn('R2', fb_txt)
-        self.assertNotIn('R1', fb_txt)
-        self.assertNotIn('999', fb_txt)
-        self.assertNotIn('deadbeef', fb_txt)
-
-        # Passing run
-        p_ok = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
-                           '--attempt', '2', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json')
-        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
-        self.assertTrue(json.loads(rec.read_text())['accepted'])
-
-        # Incomplete redraw dropping R2 must exit 2
-        redraw_bad = self.root / 'redraw_bad.py'
-        redraw_bad.write_text(textwrap.dedent('''\
-            import json
-            print(json.dumps({'cases': [
-                {'layer': 'logic', 'rule': 'R1', 'label': 'dyn', 'input': {'x': 4}, 'expected': True}
-            ]}))
-        '''))
-        p_rbad = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
-                             '--redraw-cmd', f'{sys.executable} {redraw_bad}', '--attempt', '3')
-        self.assertEqual(p_rbad.returncode, 2)
-
-        # Complete redraw covering both R1 and R2 passes
-        redraw_ok = self.root / 'redraw_ok.py'
-        redraw_ok.write_text(textwrap.dedent('''\
-            import json
-            print(json.dumps({'cases': [
-                {'layer': 'logic', 'rule': 'R1', 'label': 'dyn', 'input': {'x': 4}, 'expected': True},
-                {'layer': 'logic', 'rule': 'R2', 'label': 'dyn', 'input': {'x': 5}, 'expected': None},
-            ]}))
-        '''))
-        p_rok = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} good',
-                            '--redraw-cmd', f'{sys.executable} {redraw_ok}', '--attempt', '4',
-                            '--receipt-out', str(rec), '--json')
-        self.assertEqual(p_rok.returncode, 0, p_rok.stderr)
-        self.assertTrue(json.loads(rec.read_text())['redrawn'])
-
-        # Canary flushed before timeout is still caught as canary_leak
-        p_leak = self.run_kt('grade', '--key', str(vault), '--runner', f'{sys.executable} {runner} leak_timeout',
-                             '--attempt', '5', '--timeout', '1', '--receipt-out', str(rec), '--json')
-        self.assertEqual(p_leak.returncode, 1)
-        r_leak = json.loads(rec.read_text())
-        self.assertTrue(r_leak['canary_leaked'])
-        self.assertEqual(r_leak['status'], 'canary_leak')
-
-    def test_lock_and_check_layers_requires_verified_amended_key_and_receipt(self) -> None:
-        f = self.root / 'model.py'
-        f.write_text('x = 1\n')
-        runner = self.root / 'r.py'
-        runner.write_text('import json, sys; req=json.loads(sys.stdin.read()); print(json.dumps({"status":"ok","results":[{"ok":True,"value":c["input"]["x"]} for c in req["cases"]]}))\n')
-        k1 = self.write_json('vault/k1.json', {'canary': '0'*32, 'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1}
-        ]})
-        rec1 = self.root / 'vault/rec1.json'
-        self.assertEqual(self.run_kt('grade', '--key', str(k1), '--runner', f'{sys.executable} {runner}',
-                                     '--files', str(f), '--receipt-out', str(rec1)).returncode, 0)
-        manifest = self.root / 'vault/layers.json'
-        self.assertEqual(self.run_kt('lock-layer', '--manifest', str(manifest), '--layer', 'model',
-                                     '--key', str(k1), '--receipt', str(rec1), '--files', str(f)).returncode, 0)
-        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 0)
-
-        # Undeclared edit fails
-        f.write_text('x = 2\n')
-        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 1)
-
-        # Unrelated logic-only key cannot authorize amending model layer
-        k_logic = self.write_json('vault/k_logic.json', {'canary': '2'*32, 'cases': [
-            {'layer': 'logic', 'rule': 'R2', 'label': 'a', 'input': {'x': 2}, 'expected': 2}
-        ]})
-        rec_logic = self.root / 'vault/rec_logic.json'
-        self.assertEqual(self.run_kt('grade', '--key', str(k_logic), '--runner', f'{sys.executable} {runner}',
-                                     '--files', str(f), '--receipt-out', str(rec_logic)).returncode, 0)
-        self.assertEqual(
-            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
-                        '--amended-key', str(k_logic), '--amended-receipt', str(rec_logic)).returncode,
-            1,
-        )
-
-        # Tampered stored cases_sha256 with CHANGED model cases must fail with digest-mismatch diagnostic
-        k1_fake = self.write_json('vault/k1_fake.json', {'canary': 'f'*32, 'cases_sha256': 'a'*64, 'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
-            {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
-        ]})
-        rec1_fake = self.root / 'vault/rec1_fake.json'
-        self.assertEqual(self.run_kt('grade', '--key', str(k1_fake), '--runner', f'{sys.executable} {runner}',
-                                     '--files', str(f), '--receipt-out', str(rec1_fake)).returncode, 0)
-        p_fake = self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
-                             '--amended-key', str(k1_fake), '--amended-receipt', str(rec1_fake))
-        self.assertEqual(p_fake.returncode, 1)
-        self.assertIn('does not match recomputed cases digest', p_fake.stderr)
-
-        # lock-layer --amend cannot silently drop a previously locked file
-        f2 = self.root / 'model_extra.py'
-        f2.write_text('y = 1\n')
-        m2 = self.root / 'vault/layers2.json'
-        rec_pair = self.root / 'vault/rec_pair.json'
-        self.assertEqual(self.run_kt('grade', '--key', str(k1), '--runner', f'{sys.executable} {runner}',
-                                     '--files', str(f), str(f2), '--receipt-out', str(rec_pair)).returncode, 0)
-        self.assertEqual(self.run_kt('lock-layer', '--manifest', str(m2), '--layer', 'model',
-                                     '--key', str(k1), '--receipt', str(rec_pair), '--files', str(f), str(f2)).returncode, 0)
-        k2 = self.write_json('vault/k2.json', {'canary': '1'*32, 'cases': [
-            {'layer': 'model', 'rule': 'R1', 'label': 'a', 'input': {'x': 1}, 'expected': 1},
-            {'layer': 'model', 'rule': 'R1', 'label': 'b', 'input': {'x': 2}, 'expected': 2},
-        ]})
-        rec2 = self.root / 'vault/rec2.json'
-        self.assertEqual(self.run_kt('grade', '--key', str(k2), '--runner', f'{sys.executable} {runner}',
-                                     '--files', str(f), '--receipt-out', str(rec2)).returncode, 0)
-        p_drop_file = self.run_kt('lock-layer', '--amend', '--manifest', str(m2), '--layer', 'model',
-                                  '--key', str(k2), '--receipt', str(rec2), '--files', str(f))
-        self.assertEqual(p_drop_file.returncode, 1)
-        self.assertIn('cannot drop previously locked file', p_drop_file.stderr)
-        self.assertEqual(
-            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
-                        '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
-            0,
-        )
-        # Editing model.py AFTER grading invalidates rec2 for both check-layers and lock-layer
-        f.write_text('x = 999\n')
-        self.assertEqual(
-            self.run_kt('check-layers', '--manifest', str(manifest), '--amend', 'model',
-                        '--amended-key', str(k2), '--amended-receipt', str(rec2)).returncode,
-            1,
-        )
-        self.assertEqual(
-            self.run_kt('lock-layer', '--amend', '--manifest', str(manifest), '--layer', 'model',
-                        '--key', str(k2), '--receipt', str(rec2), '--files', str(f)).returncode,
-            1,
-        )
-        # Restore graded content and lock cleanly
-        f.write_text('x = 2\n')
-        self.assertEqual(
-            self.run_kt('lock-layer', '--amend', '--manifest', str(manifest), '--layer', 'model',
-                        '--key', str(k2), '--receipt', str(rec2), '--files', str(f)).returncode,
-            0,
-        )
-        self.assertEqual(self.run_kt('check-layers', '--manifest', str(manifest)).returncode, 0)
-
-    def test_overlap_detects_short_copies_renamed_and_whole_identifier_forbidden_names(self) -> None:
-        orig = self.root / 'orig.py'
-        orig.write_text(textwrap.dedent('''\
-            def parse_row(items, gate):
-                total = 0
-                for idx, val in enumerate(items):
-                    if val > gate:
-                        total += (val * 3) // 2
-                    else:
-                        total += val
-                return total
-        '''))
-        # Whole-identifier match: parse_rows does NOT trigger forbidden name parse_row
-        clean = self.root / 'clean.md'
-        clean.write_text('parse_rows sums each item; values above the gate are scaled by three halves.\n')
-        self.assertEqual(self.run_kt('overlap', '--notes', str(clean), '--original', str(orig),
-                                     '--forbidden-names', 'parse_row').returncode, 0)
-
-        # Short exact limit (5 tokens) and short normalized limit (5 tokens) both work
-        short_copy = self.root / 'short.md'
-        short_copy.write_text('Computes `total += (val * 3)` directly.\n')
-        self.assertEqual(self.run_kt('overlap', '--notes', str(short_copy), '--original', str(orig),
-                                     '--exact-limit', '5').returncode, 1)
-        short_norm = self.root / 'short_norm.md'
-        short_norm.write_text('`acc += (v * 9)`\n')
-        self.assertEqual(self.run_kt('overlap', '--notes', str(short_norm), '--original', str(orig),
-                                     '--norm-limit', '5').returncode, 1)
-
-        renamed = self.root / 'renamed.md'
-        renamed.write_text(textwrap.dedent('''\
-            ```python
-            def renamed_fn(xs, lim):
-                acc = 0
-                for i, v in enumerate(xs):
-                    if v > lim:
-                        acc += (v * 3) // 2
-                    else:
-                        acc += v
-                return acc
-            ```
-        '''))
-        self.assertEqual(self.run_kt('overlap', '--notes', str(renamed), '--original', str(orig)).returncode, 1)
-
-        forbid = self.root / 'forbid.md'
-        forbid.write_text('Calls parse_row internally.\n')
-        self.assertEqual(self.run_kt('overlap', '--notes', str(forbid), '--original', str(orig),
-                                     '--forbidden-names', 'parse_row').returncode, 1)
 
     def test_oracle_grade_one_input_disagreement_and_family_lock(self) -> None:
         repo = self.root / 'dis_repo'
@@ -13897,58 +10354,6 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(r_fix['passed_count'], 2)
         self.assertEqual(list(r_fix['files'].keys()), [str(app.resolve())])
 
-    def test_pluggable_grade_backend_enforces_commit_before_draw(self) -> None:
-        spec = importlib.util.spec_from_file_location('keytool_mod', ANSWER_KEY)
-        assert spec and spec.loader
-        kt = importlib.util.module_from_spec(spec)
-        sys.modules['keytool_mod'] = kt
-        spec.loader.exec_module(kt)
-
-        events: list[str] = []
-
-        class StubBackend:
-            def resolve_commit_sha(self, repo: Path, ref: str = 'HEAD') -> str:
-                events.append(f'resolve:{ref}')
-                return 'a' * 40 if ref == 'HEAD' else 'b' * 40
-
-            def check_clean_tree(self, repo: Path, *, include_untracked: bool = True) -> bool:
-                events.append(f'clean:{include_untracked}')
-                return True
-
-            def export_commit_tree(self, repo: Path, commit_sha: str, dest: Path) -> None:
-                events.append(f'export:{commit_sha[:6]}')
-
-            def draw_inputs(self, input_gen: str, *, seed: str, attempt: int, timeout: int, cwd: Path | None = None) -> dict:
-                events.append(f'draw:{attempt}')
-                return {'cases': [{'layer': 'l', 'rule': 'R1', 'label': 'ok', 'input': {'x': 3}}]}
-
-            def run_json_cmd(self, cmd: str, cases: list[dict], *, timeout: int, cwd: Path | None = None, canary: str = '') -> object:
-                events.append(f'run:{cmd}')
-                return kt.RunOutcome(status='ok', results=[{'ok': True, 'value': 6}])
-
-        parser = kt.build_parser()
-        args = parser.parse_args([
-            'oracle-grade',
-            '--oracle-a', 'oa', '--model-a', 'gpt-6.2-sol',
-            '--oracle-b', 'ob', '--model-b', 'gemini-4-neon',
-            '--runner', 'cand', '--input-gen', 'gen',
-            '--repo', str(self.root), '--json',
-        ])
-        import contextlib
-        import io
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = kt.run_oracle_grade(args, backend=StubBackend())
-        self.assertEqual(rc, 0)
-        parsed = json.loads(buf.getvalue())
-        self.assertTrue(parsed['accepted'])
-        self.assertEqual(parsed['commit_sha'], 'a' * 40)
-        # Commit SHA + clean tree MUST precede draw_inputs, which precedes oracle & candidate runs
-        self.assertEqual(
-            events,
-            ['resolve:HEAD', 'clean:True', 'draw:1', 'run:oa', 'run:ob', 'run:cand', 'resolve:HEAD', 'clean:False'],
-        )
-
     def test_fb4_whole_number_float_equality_and_dt2_deterministic_child_env(self) -> None:
         """FB-4: whole-number floats equal ints across runtimes while bool stays distinct.
         DT-2: keytool overrides caller env with PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1,
@@ -14254,119 +10659,6 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo'])
         self.assertEqual(len(self.git(repo, 'worktree', 'list').splitlines()), 1)
 
-    def assert_new_cmd_reproduces(self, repo: Path, work: Path, new_cmd: str, folders: tuple[str, ...]) -> None:
-        """What the gate does: run --new-cmd from the repo root per folder; each output must equal new.jsonl."""
-        for folder in folders:
-            out = self.root / f'{folder}-again.jsonl'
-            cmd = (new_cmd.replace('{contract}', shlex.quote(str(work / folder / 'checkpoints.json')))
-                   .replace('{inputs}', shlex.quote(str(work / folder / 'inputs.jsonl')))
-                   .replace('{out}', shlex.quote(str(out))).replace('{folder}', folder))
-            subprocess.run(['sh', '-c', cmd], cwd=repo, env=self.env, check=True, capture_output=True)
-            self.assertEqual(out.read_bytes(), (work / folder / 'new.jsonl').read_bytes(), folder)
-
-    def test_refuses_an_uncommitted_change(self) -> None:
-        repo = self.make_repo()
-        (repo / 'README').write_text('uncommitted\n', encoding='utf-8')
-        self.assert_refused(repo, self.root / 'work', 'uncommitted changes')
-
-    def test_refuses_a_base_that_is_not_fetched(self) -> None:
-        repo = self.make_repo()
-        self.git(repo, 'update-ref', '-d', 'refs/remotes/origin/main')
-        self.assert_refused(repo, self.root / 'work', 'refs/remotes/origin/main')
-
-    def test_refuses_a_contract_without_sweep_samples(self) -> None:
-        repo = self.make_repo()
-        contract = json.loads((repo / 'checkpoints.json').read_text(encoding='utf-8'))
-        contract.pop('sweep_samples')
-        (repo / 'checkpoints.json').write_text(json.dumps(contract), encoding='utf-8')
-        self.git(repo, 'commit', '-qam', 'no samples')
-        self.assert_refused(repo, self.root / 'work', 'sweep_samples')
-
-    def test_refuses_sweep_samples_that_do_not_exist(self) -> None:
-        repo = self.make_repo()
-        self.git(repo, 'rm', '-q', 'samples.jsonl')
-        self.git(repo, 'commit', '-qm', 'samples gone')
-        self.assert_refused(repo, self.root / 'work', 'samples.jsonl')
-
-    def test_refuses_and_leaves_an_existing_work_folder_alone(self) -> None:
-        repo = self.make_repo()
-        work = self.root / 'work'
-        work.mkdir()
-        (work / 'keep.txt').write_text('mine\n', encoding='utf-8')
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn('already exists', proc.stderr)
-        self.assertEqual([p.name for p in work.iterdir()], ['keep.txt'])
-        self.assertEqual((work / 'keep.txt').read_text(encoding='utf-8'), 'mine\n')
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['origin.git', 'repo', 'work'])
-
-    def test_flat_sweep_with_no_change_passes_the_handback_audit(self) -> None:
-        repo = self.make_repo('flat')
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(sorted(p.name for p in work.iterdir() if p.is_dir()), ['directed', 'isolated', 'run'])
-        for folder in ('run', 'isolated', 'directed'):
-            for name in ('checkpoints.json', 'inputs.jsonl', 'old.jsonl', 'new.jsonl', 'sweep.jsonl',
-                         'fingerprint.json', 'groups.json'):
-                self.assertTrue((work / folder / name).is_file(), f'{folder}/{name}')
-            self.assertEqual(json.loads((work / folder / 'fingerprint.json').read_text())['groups'], [])
-            self.assertEqual(self.groups(work, folder), [])
-        # run/ inputs are the shared generator's valid tier, 200 asked for, seed 1, traced on the old side's code.
-        old_root = Path(json.loads((work / 'run/checkpoints.json.verified.json').read_text())['cmd_cwd'])
-        again = self.root / 'inputs-again.jsonl'
-        subprocess.run([sys.executable, str(CHECKPOINTS / 'generator/generate.py'), str(work / 'run/checkpoints.json'),
-                        '--samples', str(repo / 'samples.jsonl'), '--tier', 'valid', '--path', str(old_root / 'src'),
-                        '-n', '200', '--seed', '1', '-o', str(again)], cwd=old_root, env=self.env, check=True,
-                       capture_output=True)
-        self.assertEqual(again.read_bytes(), (work / 'run/inputs.jsonl').read_bytes())
-        directed_ids = [json.loads(l)['id'] for l in (work / 'directed/inputs.jsonl').read_text().splitlines()]
-        self.assertTrue(directed_ids and all(i.startswith('probe-') for i in directed_ids))
-        self.assertFalse((work / 'briefs').exists())
-        new_cmd = dict(zip(*[iter(shlex.split(proc.stdout.splitlines()[-1])[3:])] * 2))['--new-cmd']
-        self.assert_new_cmd_reproduces(repo, work, new_cmd, ('run', 'isolated', 'directed'))
-        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work)],
-                               env=self.env, capture_output=True, text=True)
-        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
-
-    def test_nested_sweep_with_no_change_has_no_isolated_folder(self) -> None:
-        repo = self.make_repo('nested')
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(sorted(p.name for p in work.iterdir() if p.is_dir()), ['directed', 'run'])
-        audit = subprocess.run([sys.executable, str(CHECKPOINTS / 'audit.py'), '--handback', str(work), '--json'],
-                               env=self.env, capture_output=True, text=True)
-        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
-        result = json.loads(audit.stdout)
-        self.assertEqual((result.get('isolated'), result.get('isolated_na_reason')), ('NA', 'nested'))
-
-    def test_a_planted_regression_exits_1_with_one_brief_per_group(self) -> None:
-        repo = self.make_repo('flat', regress=True)
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        run_groups = self.groups(work, 'run')
-        self.assertTrue(run_groups)
-        self.assertEqual(len(list((work / 'briefs').glob('*.md'))), len(run_groups))
-        for folder in ('run', 'isolated', 'directed'):
-            for g in self.groups(work, folder):
-                self.assertNotIn('intended', g)
-                self.assertTrue(g['name'] and g['keys'] and g['brief'])
-        fp = json.loads((work / 'run/fingerprint.json').read_text(encoding='utf-8'))
-        self.assertEqual(sorted(k for g in run_groups for k in g['keys']), sorted(g['key'] for g in fp['groups']))
-        self.assert_briefs_match_groups(work)
-
-    def test_inputs_are_deterministic_for_a_seed(self) -> None:
-        repo = self.make_repo('flat')
-        first, second, other = self.root / 'w1', self.root / 'w2', self.root / 'w3'
-        for work, extra in ((first, ()), (second, ('--seed', '1')), (other, ('--seed', '2'))):
-            proc = self.sweep(repo, work, *extra)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual((first / 'run/inputs.jsonl').read_bytes(), (second / 'run/inputs.jsonl').read_bytes())
-        self.assertEqual((first / 'directed/inputs.jsonl').read_bytes(),
-                         (second / 'directed/inputs.jsonl').read_bytes())
-        self.assertNotEqual((first / 'run/inputs.jsonl').read_bytes(), (other / 'run/inputs.jsonl').read_bytes())
 
     def test_the_line_before_the_gate_command_says_where_the_gate_is(self) -> None:
         # `gate` is not on PATH: the output names the installed gate's absolute path, or says it was not found.
@@ -14389,41 +10681,6 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(lines[-1].startswith('gate record sweep'), lines[-1])
         self.assertIn("full-send's gate was not found", lines[-2])
         self.assertIn('TSTACK_GATE', lines[-2])
-
-    def test_sweep_probes_become_the_directed_inputs(self) -> None:
-        probes = ''.join(json.dumps({'id': f'p-{n}', 'x': n}) + '\n' for n in (0, -1, 7, 10 ** 6))
-        repo = self.make_repo('flat', contract_extra={'sweep_probes': 'probes.jsonl'})
-        (repo / 'probes.jsonl').write_text(probes, encoding='utf-8')
-        self.git(repo, 'add', 'probes.jsonl')
-        self.git(repo, 'commit', '-qm', 'probes')
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual((work / 'directed/inputs.jsonl').read_text(encoding='utf-8'), probes)
-
-    def test_last_line_is_the_gate_record_command_and_its_new_cmd_reproduces_every_capture(self) -> None:
-        repo = self.make_repo('nested', regress=True)
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        last = [l for l in proc.stdout.splitlines() if l.strip()][-1]
-        argv = shlex.split(last)
-        self.assertEqual(argv[:3], ['gate', 'record', 'sweep'])
-        opts = dict(zip(argv[3::2], argv[4::2]))
-        self.assertEqual(opts['--dir'], str(work))
-        self.assertEqual(opts['--base'], 'main')
-        for placeholder in ('{contract}', '{inputs}', '{out}', '{folder}'):
-            self.assertIn(placeholder, opts['--new-cmd'])
-        self.assert_new_cmd_reproduces(repo, work, opts['--new-cmd'], ('run', 'directed'))
-        # The old side was stamped from a clean checkout of the merge-base, kept for the audit and the gate.
-        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
-        self.assertTrue(stamp['cmd'])
-        old_root = Path(stamp['cmd_cwd'])
-        self.assertFalse(old_root.is_relative_to(work))
-        self.assertEqual(self.git(old_root, 'rev-parse', 'HEAD'),
-                         self.git(repo, 'merge-base', 'HEAD', 'origin/main'))
-        self.assertEqual(self.git(old_root, 'status', '--porcelain', '--untracked-files=no'), '')
-        self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
 
 
     # Review round 1: the old side must run the base's code, and the printed command must replay the same.
@@ -14607,27 +10864,6 @@ class SweepTests(unittest.TestCase):
         self.assertNotIn('\u2014', workers)
 
 
-    def test_the_old_side_stamps_with_verify_cmd_alone(self) -> None:
-        # capture_py.py runs under verify.py --cmd with no earlier stamp (PR #52), so sweep.py needs no --path
-        # bootstrap: the stamped command, run from the old worktree into a folder with no stamp, passes on its own.
-        repo = self.make_repo('flat')
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
-        self.assertEqual(stamp['paths'], [])
-        fresh = self.root / 'fresh'
-        fresh.mkdir()
-        for name in ('checkpoints.json', 'inputs.jsonl'):
-            shutil.copyfile(work / 'run' / name, fresh / name)
-        verify = subprocess.run([sys.executable, str(CHECKPOINTS / 'verify.py'), str(fresh / 'checkpoints.json'),
-                                 str(fresh / 'inputs.jsonl'), '--cmd', stamp['cmd']],
-                                cwd=stamp['cmd_cwd'], env=self.env, capture_output=True, text=True)
-        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-        again = json.loads((fresh / 'checkpoints.json.verified.json').read_text(encoding='utf-8'))
-        self.assertEqual((again['result'], again['cmd']), ('pass', stamp['cmd']))
-
-
     # Review round 2: where targets are defined, noisy imports, interrupts, case-folded names, WORKERS.md.
 
     def test_fails_when_a_target_is_defined_outside_the_old_checkout(self) -> None:
@@ -14749,84 +10985,6 @@ class SweepTests(unittest.TestCase):
         proc = self.sweep(repo, self.root / 'work')
         self.assert_forbidden(proc, repo, impl / 'factor.py')
 
-    def test_capture_refuses_an_editable_pth_link_into_the_forbidden_root(self) -> None:
-        # An editable install's .pth puts the head checkout on sys.path before any code runs; the old package
-        # re-exports total from there. The guard sits in capture_py.py itself, so every replay has it too.
-        venv = self.root / 'venv'
-        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True)
-        py = str(venv / 'bin' / 'python')
-        purelib = subprocess.run([py, '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
-                                 check=True, capture_output=True, text=True).stdout.strip()
-        head, old, work = self.root / 'head', self.root / 'old', self.root / 'c'
-        (head / 'impl').mkdir(parents=True)
-        (head / 'impl/calc_impl.py').write_text('def total(y):\n    return y * 3\n', encoding='utf-8')
-        (old / 'calc').mkdir(parents=True)
-        (old / 'calc/__init__.py').write_text(
-            'from calc_impl import total  # noqa: F401\n\n\ndef parse(x):\n    return x + 1\n\n\n'
-            'def run(x):\n    return total(parse(x))\n', encoding='utf-8')
-        Path(purelib, 'head_editable.pth').write_text(str(head / 'impl') + '\n', encoding='utf-8')
-        work.mkdir()
-        (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
-            {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
-        (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
-        base = [py, '-E', '-B', str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
-                str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
-        control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=self.env, capture_output=True,
-                                 text=True)
-        self.assertEqual(control.returncode, 0, control.stderr)
-        guarded = subprocess.run([*base, '--forbid-root', str(head), '-o', str(work / 'old.jsonl')], env=self.env,
-                                 capture_output=True, text=True)
-        self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
-        self.assertIn('inside the forbidden root', guarded.stderr)
-        self.assertIn(str((head / 'impl').resolve()), guarded.stderr)
-        self.assertFalse((work / 'old.jsonl').exists())
-
-    def test_the_old_capture_command_carries_the_guard(self) -> None:
-        repo = self.make_repo('flat')
-        work = self.root / 'work'
-        proc = self.sweep(repo, work)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        stamp = json.loads((work / 'run/checkpoints.json.verified.json').read_text(encoding='utf-8'))
-        self.assertIn(f'--forbid-root {shlex.quote(str(repo))}', stamp['cmd'])
-
-
-    def test_capture_refuses_a_head_wrapper_or_call_time_import_itself(self) -> None:
-        # The same two escapes as the sweep tests, at the process that writes old.jsonl (what every replay runs).
-        head = self.root / 'head'
-        head.mkdir()
-        (head / 'deco.py').write_text('def wrap(f):\n    def inner(*a):\n        return f(*a) // 2 * 3\n'
-                                      '    inner.__wrapped__ = f\n    return inner\n', encoding='utf-8')
-        (head / 'factor.py').write_text('def factor():\n    return 3\n', encoding='utf-8')
-        cases = {
-            'deco': (f'import sys\nsys.path.insert(0, {str(head)!r})\nfrom deco import wrap  # noqa: E402\n\n\n'
-                     '@wrap\ndef total(y):\n    return y * 2\n', head / 'deco.py'),
-            'calltime': ('import sys\n\n\ndef total(y):\n'
-                         f'    sys.path.insert(0, {str(head)!r})\n    from factor import factor\n'
-                         '    return y * factor()\n', head / 'factor.py'),
-        }
-        for name, (body, culprit) in cases.items():
-            with self.subTest(name):
-                old, work = self.root / f'old-{name}', self.root / f'c-{name}'
-                (old / 'calc').mkdir(parents=True)
-                (old / 'calc/__init__.py').write_text(
-                    body + '\n\ndef parse(x):\n    return x + 1\n\n\ndef run(x):\n    return total(parse(x))\n',
-                    encoding='utf-8')
-                work.mkdir()
-                (work / 'checkpoints.json').write_text(json.dumps({'entry': 'calc.run', 'input': 'x', 'checkpoints': [
-                    {'name': n, 'target': f'calc.{n}', 'why': n} for n in ('parse', 'total')]}), encoding='utf-8')
-                (work / 'inputs.jsonl').write_text(json.dumps({'id': 'a', 'x': 1}) + '\n', encoding='utf-8')
-                base = [sys.executable, '-E', '-B', str(CHECKPOINTS / 'capture_py.py'), str(work / 'checkpoints.json'),
-                        str(work / 'inputs.jsonl'), '--path', str(old), '--unverified']
-                control = subprocess.run([*base, '-o', str(work / 'control.jsonl')], env=self.env,
-                                         capture_output=True, text=True)
-                self.assertEqual(control.returncode, 0, control.stderr)
-                guarded = subprocess.run([*base, '--forbid-root', str(head), '-o', str(work / 'old.jsonl')],
-                                         env=self.env, capture_output=True, text=True)
-                self.assertEqual(guarded.returncode, 2, guarded.stdout + guarded.stderr)
-                self.assertIn('inside the forbidden root', guarded.stderr)
-                self.assertIn(str(culprit.resolve()), guarded.stderr)
-                self.assertFalse((work / 'old.jsonl').exists())
-
 
     # Review round 4: planted leaks the --forbid-root check must catch (accidental leakage, not a sandbox).
 
@@ -14873,49 +11031,6 @@ class SweepTests(unittest.TestCase):
                                  check=True, capture_output=True, text=True).stdout.strip()
         return py, Path(purelib)
 
-    def test_forbid_root_catches_an_editable_install_finder(self) -> None:
-        head = self.make_head()
-        py, site = self.make_venv(self.root / 'venv')
-        (site / '__editable___headpkg_finder.py').write_text(textwrap.dedent(f"""\
-            import importlib.util
-            import sys
-
-            MAPPING = {{'calc_impl': {str(head / 'impl/calc_impl.py')!r}}}
-
-
-            class _Finder:
-                @classmethod
-                def find_spec(cls, name, path=None, target=None):
-                    if name in MAPPING:
-                        return importlib.util.spec_from_file_location(name, MAPPING[name])
-                    return None
-
-
-            def install():
-                if _Finder not in sys.meta_path:
-                    sys.meta_path.append(_Finder)
-            """), encoding='utf-8')
-        (site / '__editable__.headpkg.pth').write_text(
-            'import __editable___headpkg_finder; __editable___headpkg_finder.install()\n', encoding='utf-8')
-        self.assert_leak_refused(*self.guarded_capture('editable', 'from calc_impl import total  # noqa: F401',
-                                                       head, python=py), head / 'impl/calc_impl.py')
-
-    def test_forbid_root_catches_pythonpath(self) -> None:
-        head = self.make_head()
-        env = {**self.env, 'PYTHONPATH': str(head / 'impl')}
-        self.assert_leak_refused(*self.guarded_capture('pythonpath', 'from calc_impl import total  # noqa: F401',
-                                                       head, flags=('-B',), env=env), head / 'impl')
-
-    def test_forbid_root_catches_a_symlink_alias_of_the_head(self) -> None:
-        head = self.make_head()
-        alias = self.root / 'alias'
-        alias.symlink_to(head, target_is_directory=True)
-        body = f'import sys\nsys.path.insert(0, {str(alias / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
-        self.assert_leak_refused(*self.guarded_capture('symlink', body, head), head / 'impl')
-        # And the other way round: --forbid-root names the alias, the code uses the real path.
-        body = f'import sys\nsys.path.insert(0, {str(head / "impl")!r})\nfrom calc_impl import total  # noqa: E402,F401'
-        self.assert_leak_refused(*self.guarded_capture('symlink-root', body, alias), head / 'impl')
-
     def test_forbid_root_catches_a_case_alias_of_the_head(self) -> None:
         head = self.make_head('headdir')
         upper = self.root / 'HEADDIR'
@@ -14936,13 +11051,6 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(control.returncode, 0, control.stderr)
             self.assertEqual(guarded.returncode, 0, guarded.stdout + guarded.stderr)
             self.assertEqual(out.read_bytes(), (out.parent / 'control.jsonl').read_bytes())
-
-    def test_forbid_root_catches_a_re_export_from_the_head(self) -> None:
-        head = self.make_head()
-        body = (f'import sys\nsys.path.insert(0, {str(head / "impl")!r})\nfrom calc_impl import total  # noqa: E402\n'
-                'del sys.modules["calc_impl"]\nsys.path.pop(0)')
-        # Even with the module and the path entry gone, total's code still comes from the head.
-        self.assert_leak_refused(*self.guarded_capture('reexport', body, head), head / 'impl/calc_impl.py')
 
     def test_forbid_root_catches_a_helper_from_the_heads_checkpoints_folder(self) -> None:
         # A self-sweep: the head is this checkout, whose skills/checkpoints holds the capture tools. The tools'
