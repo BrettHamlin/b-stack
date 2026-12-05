@@ -13951,7 +13951,9 @@ class AnswerKeyTests(unittest.TestCase):
 
     def test_fb4_whole_number_float_equality_and_dt2_deterministic_child_env(self) -> None:
         """FB-4: whole-number floats equal ints across runtimes while bool stays distinct.
-        DT-2: keytool pins PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1 for generators, oracles, and runners."""
+        DT-2: keytool overrides caller env with PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1,
+        PYTHONDONTWRITEBYTECODE=1 across generator, oracles, redraw, and runner, and handles
+        UTF-8 child diagnostics under an ASCII parent locale (LC_ALL=C, PYTHONUTF8=0)."""
         spec = importlib.util.spec_from_file_location('keytool_mod_fb4', ANSWER_KEY)
         assert spec and spec.loader
         kt = importlib.util.module_from_spec(spec)
@@ -13973,57 +13975,119 @@ class AnswerKeyTests(unittest.TestCase):
         subprocess.run(['git', 'config', 'user.email', 'test@example.invalid'], cwd=repo, check=True)
         subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
 
-        # Generator checks deterministic child env (PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1) and emits cases.
-        gen = vault / 'gen.py'
-        gen.write_text(textwrap.dedent('''\
-            import json, os, sys
-            assert os.environ.get('PYTHONHASHSEED') == '0', os.environ.get('PYTHONHASHSEED')
-            assert os.environ.get('TZ') == 'UTC', os.environ.get('TZ')
-            assert os.environ.get('PYTHONUTF8') == '1', os.environ.get('PYTHONUTF8')
-            json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}}]}, sys.stdout)
-        '''))
-        # Two Python oracles return whole-number float `2.0` and verify pinned child env.
-        oracle_src = textwrap.dedent('''\
-            import json, os, sys
-            assert os.environ.get('PYTHONHASHSEED') == '0'
-            assert os.environ.get('TZ') == 'UTC'
-            assert os.environ.get('PYTHONUTF8') == '1'
-            req = json.loads(sys.stdin.read())
-            res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) / 2} for c in req['cases']]
-            json.dump({'status': 'ok', 'results': res}, sys.stdout)
+        env_check = textwrap.dedent('''\
+            expected_env = {
+                'PYTHONHASHSEED': '0',
+                'TZ': 'UTC',
+                'PYTHONUTF8': '1',
+                'PYTHONDONTWRITEBYTECODE': '1',
+            }
+            for k, v in expected_env.items():
+                if os.environ.get(k) != v:
+                    sys.stderr.write(f'bad env {k}={os.environ.get(k)!r} != {v!r}\\n')
+                    sys.exit(9)
         ''')
+
+        # Generator checks all four pinned env vars and exits nonzero on any mismatch.
+        gen = vault / 'gen.py'
+        gen.write_text(
+            'import json, os, sys\n'
+            + env_check
+            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}}]}, sys.stdout)\n"
+        )
+        # Two Python oracles return whole-number float `2.0` and check all four pinned env vars.
+        oracle_src = (
+            'import json, os, sys\n'
+            + env_check
+            + "req = json.loads(sys.stdin.read())\n"
+            + "res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) / 2} for c in req['cases']]\n"
+            + "json.dump({'status': 'ok', 'results': res}, sys.stdout)\n"
+        )
         oa = vault / 'oracle_a.py'
         ob = vault / 'oracle_b.py'
         oa.write_text(oracle_src)
         ob.write_text(oracle_src)
 
-        # Candidate returns integer `2` (as JS/TS/Bun/Node always serialize 2.0 as 2).
+        # Candidate returns integer `2` (as JS/TS/Bun/Node serialize 2.0 as 2), checks all four env vars,
+        # and emits UTF-8 diagnostic bytes to stderr to verify ASCII-locale parent decoding.
         cand = repo / 'runner.py'
-        cand.write_text(textwrap.dedent('''\
-            import json, os, sys
-            assert os.environ.get('PYTHONHASHSEED') == '0'
-            assert os.environ.get('TZ') == 'UTC'
-            assert os.environ.get('PYTHONUTF8') == '1'
-            req = json.loads(sys.stdin.read())
-            res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) // 2} for c in req['cases']]
-            json.dump({'status': 'ok', 'results': res}, sys.stdout)
-        '''))
+        cand.write_text(
+            'import json, os, sys\n'
+            + env_check
+            + "sys.stderr.write('café\\n')\n"
+            + "req = json.loads(sys.stdin.read())\n"
+            + "res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) // 2} for c in req['cases']]\n"
+            + "json.dump({'status': 'ok', 'results': res}, sys.stdout)\n"
+        )
         subprocess.run(['git', 'add', 'runner.py'], cwd=repo, check=True)
         subprocess.run(['git', 'commit', '-q', '-m', 'add runner'], cwd=repo, check=True)
 
-        og = self.run_kt(
-            'oracle-grade',
-            '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
-            '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
-            '--runner', f'{sys.executable} runner.py',
-            '--input-gen', f'{sys.executable} {gen}',
-            '--repo', str(repo),
-            '--json',
+        conflicting_env = dict(os.environ)
+        conflicting_env.update({
+            'PYTHONHASHSEED': '123',
+            'TZ': 'Pacific/Honolulu',
+            'PYTHONUTF8': '0',
+            'PYTHONDONTWRITEBYTECODE': '0',
+            'LC_ALL': 'C',
+        })
+
+        og = subprocess.run(
+            [
+                sys.executable, str(ANSWER_KEY),
+                'oracle-grade',
+                '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+                '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+                '--runner', f'{sys.executable} runner.py',
+                '--input-gen', f'{sys.executable} {gen}',
+                '--repo', str(repo),
+                '--json',
+            ],
+            cwd=repo,
+            env=conflicting_env,
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(og.returncode, 0, og.stdout + og.stderr)
         data = json.loads(og.stdout)
         self.assertTrue(data['accepted'])
         self.assertEqual(data['status'], 'ok')
+
+        # Static `grade` + `--redraw-cmd` under LC_ALL=C & PYTHONUTF8=0 must also override all 4 env vars
+        # and decode UTF-8 child diagnostics without UnicodeDecodeError.
+        key_path = vault / 'locked_key.json'
+        key_path.write_text(json.dumps({
+            'schema_version': 1,
+            'layer': 'core',
+            'rules': ['R-AVG'],
+            'canary': 'fb4-dt2-canary-secret-token',
+            'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 2.0}],
+        }))
+        redraw = vault / 'redraw.py'
+        redraw.write_text(
+            'import json, os, sys\n'
+            + env_check
+            + "sys.stderr.write('redraw-café\\n')\n"
+            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 2.0}]}, sys.stdout)\n"
+        )
+        gr = subprocess.run(
+            [
+                sys.executable, str(ANSWER_KEY),
+                'grade',
+                '--key', str(key_path),
+                '--runner', f'{sys.executable} runner.py',
+                '--redraw-cmd', f'{sys.executable} {redraw}',
+                '--attempt', '1',
+                '--json',
+            ],
+            cwd=repo,
+            env=conflicting_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(gr.returncode, 0, gr.stdout + gr.stderr)
+        gr_data = json.loads(gr.stdout)
+        self.assertTrue(gr_data['accepted'])
+        self.assertEqual(gr_data['status'], 'ok')
 
 
 SWEEP = CHECKPOINTS / 'sweep.py'

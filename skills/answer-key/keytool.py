@@ -489,7 +489,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
         cmd = cmd + ['--attempt', str(args.attempt)]
         try:
             rproc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=args.timeout, env=_deterministic_child_env()
+                cmd, capture_output=True, timeout=args.timeout, env=_deterministic_child_env()
             )
         except subprocess.TimeoutExpired:
             print('keytool: redraw-cmd timed out', file=sys.stderr)
@@ -501,7 +501,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             print(f'keytool: redraw-cmd failed (exit {rproc.returncode})', file=sys.stderr)
             return 2
         try:
-            rd = json.loads(rproc.stdout)
+            rd = json.loads(rproc.stdout.decode('utf-8'))
             rd_obj = rd if isinstance(rd, dict) else {'cases': rd}
         except Exception:
             print('keytool: redraw-cmd returned invalid JSON', file=sys.stderr)
@@ -528,7 +528,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
         graded_files[str(p)] = _sha256_file(p)
 
     graded_cases_sha = _cases_digest(cases)
-    payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]})
+    payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
     runner_argv = shlex.split(args.runner)
     if not runner_argv:
         print('keytool: empty --runner command', file=sys.stderr)
@@ -536,7 +536,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
     canary_leaked = False
     try:
         proc = subprocess.run(
-            runner_argv, input=payload, capture_output=True, text=True, timeout=args.timeout,
+            runner_argv, input=payload, capture_output=True, timeout=args.timeout,
             env=_deterministic_child_env(),
         )
     except subprocess.TimeoutExpired as exc:
@@ -549,7 +549,9 @@ def cmd_grade(args: argparse.Namespace) -> int:
         status = 'crash'
         passed = [False] * len(cases)
     else:
-        canary_leaked = bool(canary and (canary in proc.stdout or canary in proc.stderr))
+        stdout_lossy = proc.stdout.decode('utf-8', errors='replace')
+        stderr_text = proc.stderr.decode('utf-8', errors='replace')
+        canary_leaked = bool(canary and (canary in stdout_lossy or canary in stderr_text))
         if canary_leaked:
             status = 'canary_leak'
             passed = [False] * len(cases)
@@ -558,7 +560,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             passed = [False] * len(cases)
         else:
             try:
-                resp = json.loads(proc.stdout)
+                resp = json.loads(proc.stdout.decode('utf-8'))
                 results = resp.get('results', []) if isinstance(resp, dict) else []
                 if (
                     not isinstance(resp, dict)
