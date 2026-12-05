@@ -14017,7 +14017,8 @@ class AnswerKeyTests(unittest.TestCase):
             + "sys.stderr.write('café\\n')\n"
             + "req = json.loads(sys.stdin.read())\n"
             + "res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) // 2} for c in req['cases']]\n"
-            + "json.dump({'status': 'ok', 'results': res}, sys.stdout)\n"
+            + "json.dump({'status': 'ok', 'results': res}, sys.stdout)\n",
+            encoding='utf-8',
         )
         subprocess.run(['git', 'add', 'runner.py'], cwd=repo, check=True)
         subprocess.run(['git', 'commit', '-q', '-m', 'add runner'], cwd=repo, check=True)
@@ -14052,22 +14053,24 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertTrue(data['accepted'])
         self.assertEqual(data['status'], 'ok')
 
-        # Static `grade` + `--redraw-cmd` under LC_ALL=C & PYTHONUTF8=0 must also override all 4 env vars
-        # and decode UTF-8 child diagnostics without UnicodeDecodeError.
+        # Static `grade` + `--redraw-cmd` under LC_ALL=C & PYTHONUTF8=0 must override all 4 env vars,
+        # decode UTF-8 child diagnostics without UnicodeDecodeError, and actually grade the redrawn case
+        # (locked expected is 3.0 which runner's 2 would fail; redrawn expected is 2.0).
         key_path = vault / 'locked_key.json'
         key_path.write_text(json.dumps({
             'schema_version': 1,
             'layer': 'core',
             'rules': ['R-AVG'],
             'canary': 'fb4-dt2-canary-secret-token',
-            'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 2.0}],
-        }))
+            'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 3.0}],
+        }), encoding='utf-8')
         redraw = vault / 'redraw.py'
         redraw.write_text(
             'import json, os, sys\n'
             + env_check
             + "sys.stderr.write('redraw-café\\n')\n"
-            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 2.0}]}, sys.stdout)\n"
+            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 2.0}]}, sys.stdout)\n",
+            encoding='utf-8',
         )
         gr = subprocess.run(
             [
@@ -14088,6 +14091,39 @@ class AnswerKeyTests(unittest.TestCase):
         gr_data = json.loads(gr.stdout)
         self.assertTrue(gr_data['accepted'])
         self.assertEqual(gr_data['status'], 'ok')
+        self.assertTrue(gr_data['redrawn'])
+
+        # Precision preservation: raw JSON tokens that IEEE 754 float would round to equal (9007199254740993.0
+        # vs 9007199254740992, and 1e-400 vs 0) MUST still fail grading!
+        prec_key = vault / 'precision_key.json'
+        prec_key.write_text(
+            '{"schema_version":1,"layer":"core","rules":["R-BIG","R-TINY"],"canary":"prec-canary-12345",'
+            '"cases":['
+            '{"layer":"core","rule":"R-BIG","input":{"k":"big"},"expected":9007199254740992},'
+            '{"layer":"core","rule":"R-TINY","input":{"k":"tiny"},"expected":0}'
+            ']}\n',
+            encoding='utf-8',
+        )
+        prec_runner = repo / 'prec_runner.py'
+        prec_runner.write_text(
+            'import sys\n'
+            'sys.stdin.read()\n'
+            'sys.stdout.write(\'{"status":"ok","results":[{"ok":true,"value":9007199254740993.0},{"ok":true,"value":1e-400}]}\\n\')\n',
+            encoding='utf-8',
+        )
+        p_prec = self.run_kt(
+            'grade',
+            '--key', str(prec_key),
+            '--runner', f'{sys.executable} {prec_runner}',
+            '--attempt', '1',
+            '--json',
+        )
+        self.assertEqual(p_prec.returncode, 1, p_prec.stdout + p_prec.stderr)
+        prec_data = json.loads(p_prec.stdout)
+        self.assertFalse(prec_data['accepted'])
+        self.assertEqual(prec_data['status'], 'ok')
+        self.assertEqual(prec_data['passed_count'], 0)
+        self.assertEqual(sorted(prec_data['failing_rules']), ['R-BIG', 'R-TINY'])
 
 
 SWEEP = CHECKPOINTS / 'sweep.py'
