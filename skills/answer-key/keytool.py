@@ -87,7 +87,7 @@ def _deterministic_child_env() -> dict[str, str]:
 
 
 def _json_equal(a: Any, b: Any) -> bool:
-    """JSON equality: bool != number, int == float by exact value, recursive on lists and dicts."""
+    """JSON equality: bool != number, decoded non-bool numbers compare via Python ==, recursive on lists and dicts."""
     if type(a) is bool or type(b) is bool:
         return type(a) is type(b) and a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):

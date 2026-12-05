@@ -13993,7 +13993,8 @@ class AnswerKeyTests(unittest.TestCase):
         gen.write_text(
             'import json, os, sys\n'
             + env_check
-            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}}]}, sys.stdout)\n"
+            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}}]}, sys.stdout)\n",
+            encoding='utf-8',
         )
         # Two Python oracles return whole-number float `2.0` and check all four pinned env vars.
         oracle_src = (
@@ -14005,19 +14006,29 @@ class AnswerKeyTests(unittest.TestCase):
         )
         oa = vault / 'oracle_a.py'
         ob = vault / 'oracle_b.py'
-        oa.write_text(oracle_src)
-        ob.write_text(oracle_src)
+        oa.write_text(oracle_src, encoding='utf-8')
+        ob.write_text(oracle_src, encoding='utf-8')
 
         # Candidate returns integer `2` (as JS/TS/Bun/Node serialize 2.0 as 2), checks all four env vars,
-        # and emits UTF-8 diagnostic bytes to stderr to verify ASCII-locale parent decoding.
+        # verifies any UTF-8 `label` input arrives intact as `café`, and emits unescaped UTF-8 JSON + stderr
+        # so both stdout and stderr UTF-8 decoding are exercised under LC_ALL=C.
         cand = repo / 'runner.py'
         cand.write_text(
             'import json, os, sys\n'
             + env_check
             + "sys.stderr.write('café\\n')\n"
             + "req = json.loads(sys.stdin.read())\n"
-            + "res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) // 2} for c in req['cases']]\n"
-            + "json.dump({'status': 'ok', 'results': res}, sys.stdout)\n",
+            + "res = []\n"
+            + "for c in req['cases']:\n"
+            + "    avg = (c['input']['a'] + c['input']['b']) // 2\n"
+            + "    if 'label' in c['input']:\n"
+            + "        if c['input']['label'] != 'café':\n"
+            + "            sys.stderr.write(f\"bad label {c['input']['label']!r}\\n\")\n"
+            + "            sys.exit(8)\n"
+            + "        res.append({'ok': True, 'value': {'avg': avg, 'label': c['input']['label']}})\n"
+            + "    else:\n"
+            + "        res.append({'ok': True, 'value': avg})\n"
+            + "json.dump({'status': 'ok', 'results': res}, sys.stdout, ensure_ascii=False)\n",
             encoding='utf-8',
         )
         subprocess.run(['git', 'add', 'runner.py'], cwd=repo, check=True)
@@ -14066,10 +14077,10 @@ class AnswerKeyTests(unittest.TestCase):
         }), encoding='utf-8')
         redraw = vault / 'redraw.py'
         redraw.write_text(
-            'import json, os, sys\n'
+            'import os, sys\n'
             + env_check
             + "sys.stderr.write('redraw-café\\n')\n"
-            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 2.0}]}, sys.stdout)\n",
+            + 'sys.stdout.write(\'{"cases":[{"layer":"core","rule":"R-AVG","input":{"a":1,"b":3,"label":"café"},"expected":{"avg":2.0,"label":"caf\\\\u00e9"}}]}\' + "\\n")\n',
             encoding='utf-8',
         )
         gr = subprocess.run(
