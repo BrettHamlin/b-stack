@@ -9,7 +9,8 @@ Gates:
   settings  the enforcement settings in effect (compiler arguments per target, Clippy's config, cargo's config,
             deny.toml, toolchain) are the ones recorded in arch/settings.json, and CODEOWNERS covers every enforcement
             path (scripts/settings.py)
-  tests     every test: unit, integration, property and doc tests
+  tests     every test: unit, integration, property and doc tests; then each feature's tests and journeys against the
+            budget its behaviors set (scripts/budget.py)
   verify    the feature map is complete, and every journey passes against the built app (scripts/verify.py)
   release   every journey passes against the app built with the release profile (verify.py release)
 
@@ -27,6 +28,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arch import findings as arch_findings  # noqa: E402
+from budget import check as budget_findings  # noqa: E402
 from handback import record_check, snapshot  # noqa: E402
 from tools import rust_env, tool_path  # noqa: E402
 
@@ -59,7 +61,11 @@ def gate(name: str, env: dict) -> tuple[bool, str]:
         ok, output = run(['cargo', 'test', '--workspace', '--all-targets', '--no-fail-fast'], env)
         if not ok:
             return ok, output
-        return run(['cargo', 'test', '--workspace', '--doc', '--no-fail-fast'], env)
+        ok, output = run(['cargo', 'test', '--workspace', '--doc', '--no-fail-fast'], env)
+        if not ok:
+            return ok, output
+        found = budget_findings(env)
+        return not found, '\n'.join(found)
     return run([sys.executable, str(ROOT / 'scripts/verify.py'), 'release' if name == 'release' else 'run'], env)
 
 

@@ -47,6 +47,8 @@ def map_entry(fid: str, module: str, journey_name: str) -> str:
     return f'''id = "{fid}"
 summary = "Write what the {fid} feature does for the user."
 modules = ["{module}"]
+# The behaviors agreed before any code, one line each; their count sets the test budget (AGENTS.md).
+behaviors = []
 
 [[journeys]]
 name = "{journey_name}"

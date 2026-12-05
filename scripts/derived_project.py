@@ -55,7 +55,8 @@ PLANS = {
     'rust': Plan(
         feature='greeting',
         remove=('crates/features/tally', 'crates/platform/files', 'crates/app/src/main.rs',
-                'crates/app/tests/journeys.rs', 'feature-map/tally.toml'),
+                'crates/app/tests/journeys.rs', 'feature-map/tally.toml', 'arch/test-budget.toml'),
+        named=('arch/test-budget.toml',),  # the test budget's gate names it: where the owner holds a feature
         settle=('scripts/check.py', '--only', 'compiler')),
     'typescript': Plan(
         feature='greeting',
