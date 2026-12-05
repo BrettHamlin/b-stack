@@ -13949,6 +13949,82 @@ class AnswerKeyTests(unittest.TestCase):
             ['resolve:HEAD', 'clean:True', 'draw:1', 'run:oa', 'run:ob', 'run:cand', 'resolve:HEAD', 'clean:False'],
         )
 
+    def test_fb4_whole_number_float_equality_and_dt2_deterministic_child_env(self) -> None:
+        """FB-4: whole-number floats equal ints across runtimes while bool stays distinct.
+        DT-2: keytool pins PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1 for generators, oracles, and runners."""
+        spec = importlib.util.spec_from_file_location('keytool_mod_fb4', ANSWER_KEY)
+        assert spec and spec.loader
+        kt = importlib.util.module_from_spec(spec)
+        sys.modules['keytool_mod_fb4'] = kt
+        spec.loader.exec_module(kt)
+        self.assertTrue(kt._json_equal(2, 2.0))
+        self.assertTrue(kt._json_equal({'avg': 3.0, 'items': [0.0, -4.0]}, {'avg': 3, 'items': [0, -4]}))
+        self.assertFalse(kt._json_equal(True, 1))
+        self.assertFalse(kt._json_equal(True, 1.0))
+        self.assertFalse(kt._json_equal(False, 0))
+        self.assertFalse(kt._json_equal(False, 0.0))
+        self.assertFalse(kt._json_equal(2**53 + 1, float(2**53)))
+
+        vault = self.root / 'fb4_dt2_vault'
+        vault.mkdir()
+        repo = self.root / 'fb4_dt2_repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.invalid'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+
+        # Generator checks deterministic child env (PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1) and emits cases.
+        gen = vault / 'gen.py'
+        gen.write_text(textwrap.dedent('''\
+            import json, os, sys
+            assert os.environ.get('PYTHONHASHSEED') == '0', os.environ.get('PYTHONHASHSEED')
+            assert os.environ.get('TZ') == 'UTC', os.environ.get('TZ')
+            assert os.environ.get('PYTHONUTF8') == '1', os.environ.get('PYTHONUTF8')
+            json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}}]}, sys.stdout)
+        '''))
+        # Two Python oracles return whole-number float `2.0` and verify pinned child env.
+        oracle_src = textwrap.dedent('''\
+            import json, os, sys
+            assert os.environ.get('PYTHONHASHSEED') == '0'
+            assert os.environ.get('TZ') == 'UTC'
+            assert os.environ.get('PYTHONUTF8') == '1'
+            req = json.loads(sys.stdin.read())
+            res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) / 2} for c in req['cases']]
+            json.dump({'status': 'ok', 'results': res}, sys.stdout)
+        ''')
+        oa = vault / 'oracle_a.py'
+        ob = vault / 'oracle_b.py'
+        oa.write_text(oracle_src)
+        ob.write_text(oracle_src)
+
+        # Candidate returns integer `2` (as JS/TS/Bun/Node always serialize 2.0 as 2).
+        cand = repo / 'runner.py'
+        cand.write_text(textwrap.dedent('''\
+            import json, os, sys
+            assert os.environ.get('PYTHONHASHSEED') == '0'
+            assert os.environ.get('TZ') == 'UTC'
+            assert os.environ.get('PYTHONUTF8') == '1'
+            req = json.loads(sys.stdin.read())
+            res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) // 2} for c in req['cases']]
+            json.dump({'status': 'ok', 'results': res}, sys.stdout)
+        '''))
+        subprocess.run(['git', 'add', 'runner.py'], cwd=repo, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'add runner'], cwd=repo, check=True)
+
+        og = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} runner.py',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo),
+            '--json',
+        )
+        self.assertEqual(og.returncode, 0, og.stdout + og.stderr)
+        data = json.loads(og.stdout)
+        self.assertTrue(data['accepted'])
+        self.assertEqual(data['status'], 'ok')
+
 
 SWEEP = CHECKPOINTS / 'sweep.py'
 
