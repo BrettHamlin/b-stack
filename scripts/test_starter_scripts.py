@@ -13949,6 +13949,161 @@ class AnswerKeyTests(unittest.TestCase):
             ['resolve:HEAD', 'clean:True', 'draw:1', 'run:oa', 'run:ob', 'run:cand', 'resolve:HEAD', 'clean:False'],
         )
 
+    def test_fb4_whole_number_float_equality_and_dt2_deterministic_child_env(self) -> None:
+        """FB-4: whole-number floats equal ints across runtimes while bool stays distinct.
+        DT-2: keytool overrides caller env with PYTHONHASHSEED=0, TZ=UTC, PYTHONUTF8=1,
+        PYTHONDONTWRITEBYTECODE=1 across generator, oracles, redraw, and runner, and handles
+        UTF-8 child diagnostics under an ASCII parent locale (LC_ALL=C, PYTHONUTF8=0)."""
+        spec = importlib.util.spec_from_file_location('keytool_mod_fb4', ANSWER_KEY)
+        assert spec and spec.loader
+        kt = importlib.util.module_from_spec(spec)
+        sys.modules['keytool_mod_fb4'] = kt
+        spec.loader.exec_module(kt)
+        self.assertTrue(kt._json_equal(2, 2.0))
+        self.assertTrue(kt._json_equal({'avg': 3.0, 'items': [0.0, -4.0]}, {'avg': 3, 'items': [0, -4]}))
+        self.assertFalse(kt._json_equal(True, 1))
+        self.assertFalse(kt._json_equal(True, 1.0))
+        self.assertFalse(kt._json_equal(False, 0))
+        self.assertFalse(kt._json_equal(False, 0.0))
+        self.assertFalse(kt._json_equal(2**53 + 1, float(2**53)))
+
+        vault = self.root / 'fb4_dt2_vault'
+        vault.mkdir()
+        repo = self.root / 'fb4_dt2_repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.invalid'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+
+        env_check = textwrap.dedent('''\
+            expected_env = {
+                'PYTHONHASHSEED': '0',
+                'TZ': 'UTC',
+                'PYTHONUTF8': '1',
+                'PYTHONDONTWRITEBYTECODE': '1',
+            }
+            for k, v in expected_env.items():
+                if os.environ.get(k) != v:
+                    sys.stderr.write(f'bad env {k}={os.environ.get(k)!r} != {v!r}\\n')
+                    sys.exit(9)
+        ''')
+
+        # Generator checks all four pinned env vars and exits nonzero on any mismatch.
+        gen = vault / 'gen.py'
+        gen.write_text(
+            'import json, os, sys\n'
+            + env_check
+            + "json.dump({'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}}]}, sys.stdout)\n",
+            encoding='utf-8',
+        )
+        # Two Python oracles return whole-number float `2.0` and check all four pinned env vars.
+        oracle_src = (
+            'import json, os, sys\n'
+            + env_check
+            + "req = json.loads(sys.stdin.read())\n"
+            + "res = [{'ok': True, 'value': (c['input']['a'] + c['input']['b']) / 2} for c in req['cases']]\n"
+            + "json.dump({'status': 'ok', 'results': res}, sys.stdout)\n"
+        )
+        oa = vault / 'oracle_a.py'
+        ob = vault / 'oracle_b.py'
+        oa.write_text(oracle_src, encoding='utf-8')
+        ob.write_text(oracle_src, encoding='utf-8')
+
+        # Candidate returns integer `2` (as JS/TS/Bun/Node serialize 2.0 as 2), checks all four env vars,
+        # verifies any UTF-8 `label` input arrives intact as `café`, and emits unescaped UTF-8 JSON + stderr
+        # so both stdout and stderr UTF-8 decoding are exercised under LC_ALL=C.
+        cand = repo / 'runner.py'
+        cand.write_text(
+            'import json, os, sys\n'
+            + env_check
+            + "sys.stderr.write('café\\n')\n"
+            + "req = json.loads(sys.stdin.read())\n"
+            + "res = []\n"
+            + "for c in req['cases']:\n"
+            + "    avg = (c['input']['a'] + c['input']['b']) // 2\n"
+            + "    if 'label' in c['input']:\n"
+            + "        if c['input']['label'] != 'café':\n"
+            + "            sys.stderr.write(f\"bad label {c['input']['label']!r}\\n\")\n"
+            + "            sys.exit(8)\n"
+            + "        res.append({'ok': True, 'value': {'avg': avg, 'label': c['input']['label']}})\n"
+            + "    else:\n"
+            + "        res.append({'ok': True, 'value': avg})\n"
+            + "json.dump({'status': 'ok', 'results': res}, sys.stdout, ensure_ascii=False)\n",
+            encoding='utf-8',
+        )
+        subprocess.run(['git', 'add', 'runner.py'], cwd=repo, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'add runner'], cwd=repo, check=True)
+
+        conflicting_env = dict(os.environ)
+        conflicting_env.update({
+            'PYTHONHASHSEED': '123',
+            'TZ': 'Pacific/Honolulu',
+            'PYTHONUTF8': '0',
+            'PYTHONDONTWRITEBYTECODE': '0',
+            'LC_ALL': 'C',
+        })
+
+        og = subprocess.run(
+            [
+                sys.executable, str(ANSWER_KEY),
+                'oracle-grade',
+                '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+                '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+                '--runner', f'{sys.executable} runner.py',
+                '--input-gen', f'{sys.executable} {gen}',
+                '--repo', str(repo),
+                '--json',
+            ],
+            cwd=repo,
+            env=conflicting_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(og.returncode, 0, og.stdout + og.stderr)
+        data = json.loads(og.stdout)
+        self.assertIs(data['accepted'], True)
+        self.assertEqual(data['status'], 'ok')
+
+        # Static `grade` + `--redraw-cmd` under LC_ALL=C & PYTHONUTF8=0 must override all 4 env vars,
+        # decode UTF-8 child diagnostics without UnicodeDecodeError, and actually grade the redrawn case
+        # (locked expected is 3.0 which runner's 2 would fail; redrawn expected is 2.0).
+        key_path = vault / 'locked_key.json'
+        key_path.write_text(json.dumps({
+            'schema_version': 1,
+            'layer': 'core',
+            'rules': ['R-AVG'],
+            'canary': 'fb4-dt2-canary-secret-token',
+            'cases': [{'layer': 'core', 'rule': 'R-AVG', 'input': {'a': 1, 'b': 3}, 'expected': 3.0}],
+        }), encoding='utf-8')
+        redraw = vault / 'redraw.py'
+        redraw.write_text(
+            'import os, sys\n'
+            + env_check
+            + "sys.stderr.write('redraw-café\\n')\n"
+            + 'sys.stdout.write(\'{"cases":[{"layer":"core","rule":"R-AVG","input":{"a":1,"b":3,"label":"café"},"expected":{"avg":2.0,"label":"caf\\\\u00e9"}}]}\' + "\\n")\n',
+            encoding='utf-8',
+        )
+        gr = subprocess.run(
+            [
+                sys.executable, str(ANSWER_KEY),
+                'grade',
+                '--key', str(key_path),
+                '--runner', f'{sys.executable} runner.py',
+                '--redraw-cmd', f'{sys.executable} {redraw}',
+                '--attempt', '1',
+                '--json',
+            ],
+            cwd=repo,
+            env=conflicting_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(gr.returncode, 0, gr.stdout + gr.stderr)
+        gr_data = json.loads(gr.stdout)
+        self.assertIs(gr_data['accepted'], True)
+        self.assertEqual(gr_data['status'], 'ok')
+        self.assertIs(gr_data['redrawn'], True)
+
 
 SWEEP = CHECKPOINTS / 'sweep.py'
 

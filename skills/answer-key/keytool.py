@@ -34,6 +34,7 @@ import ast
 import hashlib
 import io
 import json
+import os
 import re
 import secrets
 import shlex
@@ -75,8 +76,22 @@ def _canon(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(',', ':'))
 
 
+def _deterministic_child_env() -> dict[str, str]:
+    """Pinned child environment for repeatable oracle, generator, and runner execution."""
+    env = dict(os.environ)
+    env['PYTHONHASHSEED'] = '0'
+    env['TZ'] = 'UTC'
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return env
+
+
 def _json_equal(a: Any, b: Any) -> bool:
-    """Strict JSON equality: bool != int, int != float, recursive on lists and dicts."""
+    """JSON equality: bool != number, decoded non-bool numbers compare via Python ==, recursive on lists and dicts."""
+    if type(a) is bool or type(b) is bool:
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
     if type(a) is not type(b):
         return False
     if isinstance(a, list):
@@ -473,7 +488,9 @@ def cmd_grade(args: argparse.Namespace) -> int:
             return 2
         cmd = cmd + ['--attempt', str(args.attempt)]
         try:
-            rproc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+            rproc = subprocess.run(
+                cmd, capture_output=True, timeout=args.timeout, env=_deterministic_child_env()
+            )
         except subprocess.TimeoutExpired:
             print('keytool: redraw-cmd timed out', file=sys.stderr)
             return 2
@@ -484,7 +501,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             print(f'keytool: redraw-cmd failed (exit {rproc.returncode})', file=sys.stderr)
             return 2
         try:
-            rd = json.loads(rproc.stdout)
+            rd = json.loads(rproc.stdout.decode('utf-8'))
             rd_obj = rd if isinstance(rd, dict) else {'cases': rd}
         except Exception:
             print('keytool: redraw-cmd returned invalid JSON', file=sys.stderr)
@@ -511,14 +528,17 @@ def cmd_grade(args: argparse.Namespace) -> int:
         graded_files[str(p)] = _sha256_file(p)
 
     graded_cases_sha = _cases_digest(cases)
-    payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]})
+    payload = json.dumps({'cases': [{'layer': c['layer'], 'input': c['input']} for c in cases]}).encode('utf-8')
     runner_argv = shlex.split(args.runner)
     if not runner_argv:
         print('keytool: empty --runner command', file=sys.stderr)
         return 2
     canary_leaked = False
     try:
-        proc = subprocess.run(runner_argv, input=payload, capture_output=True, text=True, timeout=args.timeout)
+        proc = subprocess.run(
+            runner_argv, input=payload, capture_output=True, timeout=args.timeout,
+            env=_deterministic_child_env(),
+        )
     except subprocess.TimeoutExpired as exc:
         partial_out = _decode_partial(exc.stdout)
         partial_err = _decode_partial(exc.stderr)
@@ -529,7 +549,9 @@ def cmd_grade(args: argparse.Namespace) -> int:
         status = 'crash'
         passed = [False] * len(cases)
     else:
-        canary_leaked = bool(canary and (canary in proc.stdout or canary in proc.stderr))
+        stdout_lossy = proc.stdout.decode('utf-8', errors='replace')
+        stderr_text = proc.stderr.decode('utf-8', errors='replace')
+        canary_leaked = bool(canary and (canary in stdout_lossy or canary in stderr_text))
         if canary_leaked:
             status = 'canary_leak'
             passed = [False] * len(cases)
@@ -538,7 +560,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             passed = [False] * len(cases)
         else:
             try:
-                resp = json.loads(proc.stdout)
+                resp = json.loads(proc.stdout.decode('utf-8'))
                 results = resp.get('results', []) if isinstance(resp, dict) else []
                 if (
                     not isinstance(resp, dict)
@@ -1667,7 +1689,9 @@ class LocalGradeBackend:
             raise ValueError('empty --input-gen command')
         argv = argv + ['--seed', seed, '--attempt', str(attempt)]
         try:
-            proc = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout)
+            proc = subprocess.run(
+                argv, cwd=cwd, capture_output=True, timeout=timeout, env=_deterministic_child_env()
+            )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError('input-gen timed out') from exc
         except OSError as exc:
@@ -1693,7 +1717,9 @@ class LocalGradeBackend:
         if not argv:
             return RunOutcome(status='protocol_error', results=None, error='empty command')
         try:
-            proc = subprocess.run(argv, input=payload, cwd=cwd, capture_output=True, timeout=timeout)
+            proc = subprocess.run(
+                argv, input=payload, cwd=cwd, capture_output=True, timeout=timeout, env=_deterministic_child_env()
+            )
         except subprocess.TimeoutExpired as exc:
             partial_out = _decode_partial(exc.stdout)
             partial_err = _decode_partial(exc.stderr)
