@@ -54,6 +54,7 @@ Brief:
 Judge only. Do not edit, commit, push, comment, or start subagents.
 Repo: <abs path> Base: <sha>
 User's request (quoted): "<the request>"
+Budget: <feature: n rules -> one journey and k tests; or "no new feature"> Bug-fix tests: <test, and its fail-before run: command and output; or "none">
 Flags: <scan.py text output>
 Earlier rulings: <id, verdict, one line each; or "none">
 Read the code each flagged hunk touches and the tests that cover it; when a new-file flag is truncated, open the full file and any test oracle helpers it calls before ruling. For each flag, apply these rules:
@@ -63,9 +64,9 @@ R3 A deleted or renamed-away test needs a replacement covering the same behavior
 R4 No opt-outs: skips, .only, known-failure markers, assumptions, retries, longer timeouts, ignored failures, lowered thresholds, suppressions, and disabled or relaxed gate rules are rejected unless the user's request is about that exact check. "Flaky" is not a reason.
 R5 Real over fake: a mock or stub replacing a real dependency in a test that used to exercise it, or a stub (todo!, NotImplementedError) in shipped code, is weakening.
 R6 Snapshots and golden files: read the new output and say whether it is what the request describes. Regenerated to pass is not a reason.
-R7 KEEP a flag that strengthens checking or leaves it just as strict: an exact R2 update matching a behavior change the request asks for, a stricter rule, a new test within its feature's budget (R9), or a bug-fix test that fails on the code before the fix, whose assertions and oracle match the request without unjustified tolerance bars, a refactor that keeps every assertion, or a marker moved without being added.
+R7 KEEP a flag that strengthens checking or leaves it just as strict: an exact R2 update matching a behavior change the request asks for, a stricter rule, a new test whose assertions and oracle match the request without unjustified tolerance bars and that is within its feature's budget or is a bug-fix test that fails on the code before the fix (R9), a refactor that keeps every assertion, or a marker moved without being added.
 R8 When genuinely unsure whether a flag weakens checking, REVERT. Do not REPLACE or REVERT solely to demand extra boundary cases beyond what the flagged check covers or to block on an open detail the request left ambiguous.
-R9 Test budget: a new feature's tests are fixed before its code by its rule count (the locked answer key's numbered rules, or the `behaviors` in its feature-map entry): 1 to 3 rules, one journey and one test; 4 to 7, one journey and two tests; 8 or more, one journey and four tests, the cap. The property test counts. A real bug fix adds exactly one test outside the budget, which fails on the code before the fix and passes after. A new test outside the budget, or a bug-fix test that isn't fail-before, is REVERT (drop it); never REPLACE or REVERT to ask for more tests than the budget. Rule cases and the starters' own example tests are exempt.
+R9 Test budget: a new feature's tests are fixed before its logic by its rule count (the numbered rules in the spec, or the `behaviors` in its feature-map entry; fewer than one counts as one): 1 to 3 rules, one journey and one test; 4 to 7, one journey and two tests; 8 or more, one journey and four tests, the cap. A test is one test function; the property test counts. A real bug fix adds exactly one test outside the budget, which fails on the code before the fix and passes after. A new test outside the budget, or a bug-fix test that isn't fail-before, is REVERT (drop it); never REPLACE or REVERT to ask for more tests than the budget. Rule cases and the starters' own example tests are exempt.
 Answer every flag. Reply, one line per flag:
 T-xxxxxxxx KEEP|REPLACE|REVERT R<n> <reason>. Alternative: <the strongest check that passes with correct code> (required for REPLACE and REVERT)
 VERDICT: PASS (every flag KEEP) or CHANGES
@@ -78,7 +79,7 @@ the judge for the missing flags.
 
 - **KEEP:** nothing to do. List it in the PR's Validation section.
 - **REPLACE:** apply the alternative as written.
-- **REVERT:** restore the original check and fix the code instead.
+- **REVERT:** restore the original check and fix the code instead. Under R9, delete the new test; its Alternative is `none (over budget)` or the fail-before run it lacks.
 
 To dispute a ruling, send one rebuttal with evidence (file:line, test output)
 and the judge's reply. Its second answer stands, unless you take the dispute
@@ -96,6 +97,6 @@ Done when every flag is KEEP or was applied as ruled.
 
 In the PR's Validation section: the flag count, the judge's model, and each
 flag's verdict with its one-line reason. A REVERT means the change tried to
-pass by weakening a check. Name why the code couldn't pass the original check;
+pass by weakening a check (an R9 REVERT doesn't, and isn't a `correction-loop` candidate). Name why the code couldn't pass the original check;
 that is the `correction-loop` candidate. If the only answer is "it weakened a
 test", list it and stop: this skill already covers that.

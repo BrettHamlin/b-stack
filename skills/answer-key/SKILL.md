@@ -11,7 +11,7 @@ A builder that writes its own tests after the code can teach to its own test. Th
 
 Use for new features, behavioral changes, ports, or clean-room reimplementations that have a deterministic input/output contract (data/model, logic, or text/UI layers). Skip for pure prose/docs, one-line typo or config edits, or changes with no testable behavioral contract.
 
-The locked key's numbered rules also set the feature's test budget, fixed before any code: 1 to 3 rules, one journey and one test; 4 to 7, one journey and two tests; 8 or more, one journey and four tests, the cap. The key and oracles check the rest while it's built; don't turn them into committed tests beyond the budget. A real bug fix adds one test outside the budget, which fails on the code before the fix and passes after (`test-integrity` R9).
+The numbered rules in the spec the key is written from also set the feature's test budget, fixed before any code (fewer than one counts as one): 1 to 3 rules, one journey and one test; 4 to 7, one journey and two tests; 8 or more, one journey and four tests, the cap. The key and oracles check the rest while it's built; don't turn them into committed tests beyond the budget. A real bug fix adds one test outside the budget, which fails on the code before the fix and passes after (`test-integrity` R9).
 
 ## 1. Author two keys from different model families
 
