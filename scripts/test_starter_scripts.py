@@ -5115,6 +5115,14 @@ class TestCheckpointGenerator(unittest.TestCase):
         self.assertEqual(oracle_calls, 6)
         self.assertLessEqual(pulled, 6)
 
+    def test_generator_selftest_passes_on_seeds(self) -> None:
+        for seed in ('1', '2', '3'):
+            proc = subprocess.run(
+                [sys.executable, str(self.gen_selftest), seed],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_boundary_preserves_float_type_and_probes_below_sample_min_len(self) -> None:
         from checkpoints.generator.mutate import generate_boundary_mutations
         from checkpoints.generator.shape import infer_shape
