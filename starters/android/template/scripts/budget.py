@@ -3,8 +3,8 @@ budget its behaviors set (AGENTS.md).
 
   - a feature's behaviors are the one-line strings in `behaviors` at the top of its feature-map entry; their count
     sets its budget: up to 3, one test; 4 to 7, two; 8 or more, four. Every feature has one journey
-  - a test is one test as the runner reports it (each JUnit result, by class and name, counted once however many
-    test tasks ran it)
+  - a test is one test function as the runner reports it (each JUnit result, by class and name, counted once however
+    many test tasks ran it; a parameterized test is one, however many rows)
   - the tests in a feature's modules (features/<name>/api, logic and ui) count against its budget; features that share
     a module pool their budgets
   - tests outside the feature modules (core, platform, fixtures, the apps), including those kept from new_client.py,
@@ -17,6 +17,7 @@ A module no map entry names isn't counted: the verify gate fails it.
 """
 from pathlib import Path
 import os
+import re
 import sys
 import tomllib
 
@@ -37,7 +38,8 @@ def by_feature(results: dict[str, list[str]]) -> dict[str, list[str]]:
     for folder, names in results.items():
         parts = folder.split('/')
         key = '/'.join(parts[:2]) if parts[0] == FEATURES and len(parts) > 2 else folder
-        found.setdefault(key, []).extend(dict.fromkeys(names))
+        # One test per function: a parameterized test's rows (`name[0]`, `name(int)[1]`) are one.
+        found.setdefault(key, []).extend(dict.fromkeys(re.sub(r'(\([^()]*\))?\[[^\]]*\]$', '', n) for n in names))
     return found
 
 
@@ -78,8 +80,21 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
                           f'example: remove {HELD} with the example (skills/new-project).')
     all_tests = [(folder, name) for folder, names in tests.items() for name in names]
     regression_tests: dict[str, str] = {}
+    seen_ids: dict[str, str] = {}
+    fixed: dict[str, str] = {}
     for feature in features:
         where = feature['file']
+        fid = feature.get('id')
+        if isinstance(fid, str) and fid in seen_ids:
+            errors.append(f'[test-budget] {where}: id `{fid}` is also {seen_ids[fid]}\'s; each feature has one entry, '
+                          'and one budget.')
+        elif isinstance(fid, str):
+            seen_ids[fid] = where
+        listed = feature.get('behaviors')
+        repeated = sorted({b for b in listed if listed.count(b) > 1}) if isinstance(listed, list) else []
+        if repeated:
+            errors.append(f'[test-budget] {where}: `behaviors` lists {", ".join(map(repr, repeated))} more than once; '
+                          'list each agreed behavior once.')
         behaviors = feature.get('behaviors')
         if not behaviors or not isinstance(behaviors, list) or not all(isinstance(b, str) and b.strip() for b in behaviors):
             errors.append(f'[test-budget] {where}: list the behaviors agreed before the feature\'s code in `behaviors`, '
@@ -94,7 +109,8 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
                           + f' {MAKE}')
         for regression in feature.get('regressions', []):
             name = regression.get('test') if isinstance(regression, dict) else None
-            if not isinstance(name, str) or not str(regression.get('fixes', '')).strip():
+            fixes = regression.get('fixes') if isinstance(regression, dict) else None
+            if not isinstance(name, str) or not isinstance(fixes, str) or not fixes.strip():
                 errors.append(f'[test-budget] {where}: each [[regressions]] needs `test` (the name the test runner '
                               'shows) and `fixes` (the bug it caught).')
                 continue
@@ -105,8 +121,12 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             elif name in regression_tests:
                 errors.append(f'[test-budget] {where}: regression test `{name}` is already named in '
                               f'{regression_tests[name]}. One bug fix, one regression test.')
+            elif fixes.strip().lower() in fixed:
+                errors.append(f'[test-budget] {where}: the bug "{fixes.strip()}" already has its regression test, in '
+                              f'{fixed[fixes.strip().lower()]}. One bug fix, one regression test.')
             else:
                 regression_tests[name] = where
+                fixed[fixes.strip().lower()] = where
         journeys = len(feature.get('journeys', []))
         allowed = max(1, held.get(feature.get('id'), {}).get('journeys', 0))
         if journeys > allowed:
@@ -142,7 +162,7 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             behaviors = sum(count(f) for f in members)
             errors.append(f'[test-budget] {names}: {len(used)} tests in {", ".join(sorted(folders))}, over the budget of '
                           f'{allowed} that {behaviors} behavior{"s" if behaviors != 1 else ""} set{"s" if behaviors == 1 else ""} ({RULE}). Keep the '
-                          'tests that matter most and delete the rest; a test is each one the runner lists. If a '
+                          'tests that matter most and delete the rest; a test is each test function the runner lists. If a '
                           'behavior agreed before the code is missing from `behaviors`, list it; a real bug fix\'s one '
                           'test goes under [[regressions]]. If the feature can\'t be checked within its budget, stop '
                           'and report.')

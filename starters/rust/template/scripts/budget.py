@@ -29,7 +29,7 @@ from verify import load_map  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 HELD = 'arch/test-budget.toml'
-JOURNEYS = 'tests/journeys.rs'  # in the app crate: journeys, counted by the map, not as tests
+APP, JOURNEYS = 'crates/app', 'tests/journeys.rs'  # the app's journeys: counted by the map, not as tests
 FEATURES, UNIT = 'crates/features', 'crate'  # where feature modules live, and what one is called
 MAKE = 'Name the feature\'s own crates, or make one with python3 scripts/new_feature.py.'
 NAME_SHAPE = ('as `cargo test -- --list` shows it (`adds_one`, or `tests::adds_one` inside a module); a name two crates '
@@ -73,7 +73,8 @@ def tests_by_crate(env: dict) -> tuple[dict[str, list[str]], list[str]]:
             for line in proc.stdout.splitlines():
                 if line.strip().startswith(('Running ', 'Doc-tests ')):
                     target = line.strip()
-                elif (m := re.match(r'^(.*\S): test$', line)) and not target.startswith(f'Running {JOURNEYS} '):
+                elif (m := re.match(r'^(.*\S): test$', line)) and not (
+                        folder == APP and target.startswith(f'Running {JOURNEYS} ')):
                     names.append(m.group(1))
     return found, []
 
@@ -101,8 +102,21 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
                           f'example: remove {HELD} with the example (skills/new-project).')
     all_tests = [(folder, name) for folder, names in tests.items() for name in names]
     regression_tests: dict[str, str] = {}
+    seen_ids: dict[str, str] = {}
+    fixed: dict[str, str] = {}
     for feature in features:
         where = feature['file']
+        fid = feature.get('id')
+        if isinstance(fid, str) and fid in seen_ids:
+            errors.append(f'[test-budget] {where}: id `{fid}` is also {seen_ids[fid]}\'s; each feature has one entry, '
+                          'and one budget.')
+        elif isinstance(fid, str):
+            seen_ids[fid] = where
+        listed = feature.get('behaviors')
+        repeated = sorted({b for b in listed if listed.count(b) > 1}) if isinstance(listed, list) else []
+        if repeated:
+            errors.append(f'[test-budget] {where}: `behaviors` lists {", ".join(map(repr, repeated))} more than once; '
+                          'list each agreed behavior once.')
         behaviors = feature.get('behaviors')
         if not behaviors or not isinstance(behaviors, list) or not all(isinstance(b, str) and b.strip() for b in behaviors):
             errors.append(f'[test-budget] {where}: list the behaviors agreed before the feature\'s code in `behaviors`, '
@@ -117,7 +131,8 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
                           + f' {MAKE}')
         for regression in feature.get('regressions', []):
             name = regression.get('test') if isinstance(regression, dict) else None
-            if not isinstance(name, str) or not str(regression.get('fixes', '')).strip():
+            fixes = regression.get('fixes') if isinstance(regression, dict) else None
+            if not isinstance(name, str) or not isinstance(fixes, str) or not fixes.strip():
                 errors.append(f'[test-budget] {where}: each [[regressions]] needs `test` (the name the test runner '
                               'shows) and `fixes` (the bug it caught).')
                 continue
@@ -128,8 +143,12 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             elif name in regression_tests:
                 errors.append(f'[test-budget] {where}: regression test `{name}` is already named in '
                               f'{regression_tests[name]}. One bug fix, one regression test.')
+            elif fixes.strip().lower() in fixed:
+                errors.append(f'[test-budget] {where}: the bug "{fixes.strip()}" already has its regression test, in '
+                              f'{fixed[fixes.strip().lower()]}. One bug fix, one regression test.')
             else:
                 regression_tests[name] = where
+                fixed[fixes.strip().lower()] = where
         journeys = len(feature.get('journeys', []))
         allowed = max(1, held.get(feature.get('id'), {}).get('journeys', 0))
         if journeys > allowed:
@@ -165,7 +184,7 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             behaviors = sum(count(f) for f in members)
             errors.append(f'[test-budget] {names}: {len(used)} tests in {", ".join(sorted(folders))}, over the budget of '
                           f'{allowed} that {behaviors} behavior{"s" if behaviors != 1 else ""} set{"s" if behaviors == 1 else ""} ({RULE}). Keep the '
-                          'tests that matter most and delete the rest; a test is each one the runner lists. If a '
+                          'tests that matter most and delete the rest; a test is each test function the runner lists. If a '
                           'behavior agreed before the code is missing from `behaviors`, list it; a real bug fix\'s one '
                           'test goes under [[regressions]]. If the feature can\'t be checked within its budget, stop '
                           'and report.')

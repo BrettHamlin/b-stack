@@ -1,8 +1,8 @@
-id = "ghost"
+id = "no-such-module"
 summary = "A map entry whose module isn't there, which would add budget with no tests in it."
-modules = ["ghost"]
+modules = ["no_such_module"]
 behaviors = ["Nothing: the module doesn't exist."]
 
 [[journeys]]
-name = "ghost_works"
+name = "no_such_module_works"
 proves = "Nothing."
