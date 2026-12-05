@@ -82,7 +82,7 @@ Every rule needs at least one `fail` case, unless `tests_pending` explains why.
 | [animations-from-state](animations-from-state/rule.toml) | 2 |  |  |  | Konsist | Animation lives in a feature's ui, derived from state; nothing times itself by hand |
 | [exhaustive-tests](exhaustive-tests/rule.toml) | 2 | Harmonize |  | oxlint | Konsist | TCA tests stay exhaustive (no exhaustivity off or skips; TypeScript: whole-value assertions) |
 | [tests-always-run](tests-always-run/rule.toml) | 2 | tests | tests, arch, settings | tests, oxlint, arch | tests, Konsist, arch | Every test target runs in the tests gate |
-| [test-budget](test-budget/rule.toml) | 2 |  | tests | tests |  | A feature's tests and journeys fit the budget its agreed behaviors set |
+| [test-budget](test-budget/rule.toml) | 2 | tests | tests | tests | tests | A feature's tests and journeys fit the budget its agreed behaviors set |
 | [no-fixtures-in-release](no-fixtures-in-release/rule.toml) | 2 | Harmonize, Tuist |  | arch, oxlint | compiler | Only the test-mode app (AppVerify) can use fixtures (TypeScript: only journeys and tests) |
 | [allowed-dependencies](allowed-dependencies/rule.toml) | 2 |  | arch, cargo-deny | arch, deps | compiler, deps | Third-party packages only from each role's list, the registry, allowed licenses |
 | [verified-features](verified-features/rule.toml) | 3 | verify | verify, release | verify (Playwright) | detekt, verify, release (UiAutomator) | Every feature is in the feature map and its journeys pass in the running app |

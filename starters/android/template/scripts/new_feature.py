@@ -141,6 +141,9 @@ fun {Name}Screen(state: {Name}State, send: ({Name}Action) -> Unit) {{
         Path(f'feature-map/{name}.toml'): f'''id = "{name}"
 summary = "Write what the {name} feature does for the user."
 modules = ["{name}"]
+# The behaviors agreed before any code, one line each: their count sets the test budget (AGENTS.md), and the
+# tests gate fails until they're listed.
+behaviors = []
 
 [[journeys]]
 name = "{name}Works"
@@ -173,6 +176,9 @@ def files_in_module(fid: str, module: str, package: str, ui: str, element: str) 
         Path(f'feature-map/{fid}.toml'): f'''id = "{fid}"
 summary = "Write what the {fid} feature does for the user."
 modules = ["{module}"]
+# The behaviors agreed before any code, one line each: their count sets the test budget (AGENTS.md), and the
+# tests gate fails until they're listed.
+behaviors = []
 
 [[journeys]]
 name = "{camel}Works"

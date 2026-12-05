@@ -11,3 +11,9 @@ tests = "check.py's tests gate, after every test passes, runs scripts/budget.py:
 
 [typescript]
 tests = "check.py's tests gate, after every unit test passes, runs scripts/budget.py on Vitest's JSON results: each feature's tests (every `it`, `it.effect` or `test` the runner reports, by full name) against the budget its `behaviors` set, features sharing a package pooled; at most one journey per entry; tests outside the feature packages (contracts, fixtures, platform) spend what the features' budgets leave; each [[regressions]] names exactly one reported test and what it fixes. arch/test-budget.toml (code-owned) holds the tally example at its shipped counts."
+
+[android]
+tests = "check.py's tests gate, after every module's tests pass, runs scripts/budget.py on the JUnit results: each feature's tests (one per class and name, however many test tasks ran it) in features/<name>/api, logic and ui against the budget its `behaviors` set, features sharing a module pooled; at most one journey per entry; tests outside the feature modules (core, platform, fixtures, the apps, including those kept from new_client.py) spend what the features' budgets leave; each [[regressions]] names exactly one reported test and what it fixes. arch/test-budget.toml (code-owned) holds the tally example at its shipped counts, its platform/files tests included."
+
+[ios]
+tests = "check.py's tests gate runs the UnitTests scheme into a result bundle of its own, then scripts/budget.py reads it (xcresulttool): each feature's test cases in Targets/<Feature>Tests (an XCTest method or a Swift Testing @Test) against the budget its `behaviors` set; at most one journey per entry; each [[regressions]] names exactly one reported test and what it fixes. Only features have unit-test targets (Project.swift), so no test is outside a feature's budget. scripts/test-budget.toml (code-owned) holds the notification-settings example at its shipped counts."

@@ -1,6 +1,14 @@
 id = "tally"
 summary = "Count named items; the tally is saved between runs, and a failed save keeps the old one."
 modules = ["tally"]
+behaviors = [
+    "Adding an item counts it up by one and saves the tally.",
+    "The tally survives stopping and starting the app, the device turning, and the process ending in the background.",
+    "When the tally can't be saved, adding shows an error and the saved tally is unchanged.",
+    "An invalid name is refused with the rule for names, and nothing is counted.",
+    "A tally saved before the app starts is listed, sorted by name, when it opens.",
+    "When the saved tally can't be read, the app says so and never overwrites it.",
+]
 
 [[journeys]]
 name = "tallyIsSavedAcrossRuns"

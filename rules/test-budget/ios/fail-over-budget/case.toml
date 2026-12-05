@@ -1,0 +1,6 @@
+# The case feature's two tests (MeterTests) against one behavior: a budget of one test.
+expect = "fail"
+enforced_by = "tests"
+uses_example = false
+case_feature = true
+diagnostic = "[test-budget] feature-map/meter.toml: 2 tests in Targets/Meter, over the budget of 1"

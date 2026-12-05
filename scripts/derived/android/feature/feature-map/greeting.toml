@@ -1,6 +1,7 @@
 id = "greeting"
 summary = "Show the greeting screen."
 modules = ["greeting"]
+behaviors = ["The greeting screen shows its title, after the device turns and after the process ends in the background."]
 
 [[journeys]]
 name = "greetingWorks"

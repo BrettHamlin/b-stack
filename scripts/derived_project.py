@@ -75,7 +75,9 @@ PLANS = {
                 'app/src/main/kotlin/app/StarterApp.kt', 'app/src/main/kotlin/app/MainActivity.kt',
                 'app-verify/src/main/kotlin/appverify/VerifyApp.kt',
                 'app-verify/src/main/kotlin/appverify/VerifyActivity.kt',
-                'verify/journeys/src/commonMain/kotlin/journeys/TallyJourneys.kt', 'feature-map/tally.toml'),
+                'verify/journeys/src/commonMain/kotlin/journeys/TallyJourneys.kt', 'feature-map/tally.toml',
+                'arch/test-budget.toml'),
+        named=('arch/test-budget.toml',),  # the test budget's gate names it: where the owner holds a feature
         fill={'gradle.properties': (('bstack.applicationId=dev.bstack.starter', 'bstack.applicationId=dev.bstack.derived'),)},
         settle=('scripts/verify.py', 'adapters')),
     'ios': Plan(
@@ -83,7 +85,8 @@ PLANS = {
         remove=('Targets/Settings', 'Targets/SettingsInterface', 'Targets/SettingsLogic', 'Targets/SettingsTests',
                 'Targets/Platform/Platform.swift', 'Targets/Fixtures/Fixtures.swift', 'Targets/App/App.swift',
                 'Targets/AppVerify/AppVerify.swift', 'Targets/AppVerifyJourneys/NotificationSettingsJourneys.swift',
-                'feature-map/notification-settings.toml'),
+                'feature-map/notification-settings.toml', 'scripts/test-budget.toml'),
+        named=('scripts/test-budget.toml',),  # the test budget's gate names it: where the owner holds a feature
         settle=('scripts/verify.py', 'adapters')),
 }
 
