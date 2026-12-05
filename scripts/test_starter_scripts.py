@@ -2557,6 +2557,51 @@ class CheckpointsTests(unittest.TestCase):
         self.assertEqual(values, [['parse', ['<max_depth:tuple>']], ['total', 1]])
         self.assertEqual(meta.get('perturb_mode'), 'live')
 
+    def test_verify_cmd_wrapping_capture_py_is_live_without_bootstrap_stamp(self) -> None:
+        # verify.py --cmd around capture_py.py, with no earlier stamp, localizes both stages live,
+        # catches a leak between inputs, and the resulting capture passes the audit.
+        parse_src, total_src = 'def parse(x):\n    return x + 1\n', 'def total(y):\n    return y * 2\n'
+        pkg, contract, inputs = self._cmd_pipe('e2e', parse_src, total_src)
+        run_dir = contract.parent
+        cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {pkg} -o {{out}}'
+        self.assertFalse(Path(f'{contract}.verified.json').exists())
+        v = self.run_tool('verify.py', str(contract), str(inputs), '--cmd', cmd, '--json')
+        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        rows = {c['name']: (c['status'], c['perturbation']) for c in json.loads(v.stdout)['checkpoints']}
+        self.assertEqual(rows, {'parse': ('OK', 'live'), 'total': ('OK', 'live')})
+
+        # Leaky: each input's parse adds the previous input's total.
+        leak_pkg, leak_contract, leak_inputs = self._cmd_pipe(
+            'e2e_leak', '_last = [0]\ndef parse(x):\n    return x + 1 + _last[0]\n', total_src,
+            run_src='def run(x):\n    t = total(parse(x))\n    _last[0] = t\n    return t\n')
+        leak_cmd = f'{sys.executable} {CHECKPOINTS / "capture_py.py"} {{contract}} {{inputs}} --path {leak_pkg} -o {{out}}'
+        v_leak = self.run_tool('verify.py', str(leak_contract), str(leak_inputs), '--cmd', leak_cmd, '--json')
+        self.assertEqual(v_leak.returncode, 1, v_leak.stdout + v_leak.stderr)
+        leak_rows = {c['name']: c for c in json.loads(v_leak.stdout)['checkpoints']}
+        self.assertEqual(leak_rows['total']['status'], 'NOT LOCALIZED')
+        self.assertEqual(leak_rows['total']['perturbation'], 'live')
+        self.assertEqual(leak_rows['total']['first_diff_stage'], 'parse')
+
+        # Capture old (the stamped command) and a new side with a bug at total, then audit.
+        new_pkg = self.write_pkg('e2e_new', {'pipe/__init__.py': parse_src + 'def total(y):\n    return y * 3\n'
+                                             + 'def run(x):\n    return total(parse(x))\n'})
+        old_out, new_out, sweep = run_dir / 'old.jsonl', run_dir / 'new.jsonl', run_dir / 'sweep.jsonl'
+        cap_old = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(pkg), '-o', str(old_out))
+        self.assertEqual(cap_old.returncode, 0, cap_old.stderr)
+        cap_new = self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_pkg), '-o', str(new_out))
+        self.assertEqual(cap_new.returncode, 0, cap_new.stderr)
+        self.assertEqual(self.run_tool('join.py', str(old_out), str(new_out), '--contract', str(contract),
+                                       '--inputs', str(inputs), '-o', str(sweep)).returncode, 0)
+        fp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+                            capture_output=True, text=True, check=True)
+        (run_dir / 'fingerprint.json').write_text(fp.stdout, encoding='utf-8')
+        fp_data = json.loads(fp.stdout)
+        self.assertEqual({g['key'].split(' | ', 1)[0] for g in fp_data['groups']}, {'total'})
+        self._write_groups_from_fp(fp_data, run_dir / 'groups.json')
+        aud = self.run_tool('audit.py', str(run_dir))
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        self.assertIn('AUDIT PASS', aud.stdout.splitlines()[-1])
+
     def test_isolated_from_skips_values_recorded_through_ignore(self) -> None:
         # s1's recorded value drops "dbg" (ignore), but s2 needs it: feeding the recorded value would crash s2.
         src = '''
