@@ -157,12 +157,15 @@ class Worker:
     work: Path
     simulator: str | None
     base: str | None = None  # the commit of the untouched project in this copy (platform.base_commit)
+    rule: str | None = None  # the rule of the case being run: rule cases are exempt from the test budget, except its own
 
     def env(self) -> dict:
         # One simulator per worker, and verify inside a case runs on that one only (no clones).
         env = {**base_env, **platform.env, 'BSTACK_VERIFY_WORKERS': '1'}
         if self.base:
             env['BSTACK_BASE_REF'] = self.base  # a case's changes are a pull request against the untouched project
+        if self.rule:
+            env['BSTACK_RULE_CASE'] = self.rule  # the starter's scripts/budget.py counts only test-budget's own cases
         if self.simulator:
             env['BSTACK_SIMULATOR_ID'] = self.simulator
             env.update(held_env)  # this run holds the simulator's lock: the case's check.py must not wait for it
@@ -308,6 +311,7 @@ def run_canary(worker: Worker, task: Task) -> tuple[str, str]:
 
 
 def run_case(worker: Worker, task: Task) -> tuple[str, str]:
+    worker.rule = task.case_dir.parents[1].name if task.case_dir else None
     if task.canary:
         return run_canary(worker, task)
     worker.reset_targets(task.case_dir, task.case)

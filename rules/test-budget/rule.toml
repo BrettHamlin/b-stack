@@ -8,3 +8,6 @@ origin = "Owner's ruling, 2026-12-05, after b-stack's test audit (DECISIONS.md).
 
 [rust]
 tests = "check.py's tests gate, after every test passes, runs scripts/budget.py: each feature's tests as cargo lists them (`cargo test -p <crate> -- --list`, plus doc tests) against the budget its `behaviors` set, features sharing a crate pooled; at most one journey per entry; tests outside the feature crates (core, platform, the app's own tests, not its journeys) spend what the features' budgets leave; each [[regressions]] names exactly one listed test and what it fixes. arch/test-budget.toml (code-owned) holds the tally example at its shipped counts."
+
+[typescript]
+tests = "check.py's tests gate, after every unit test passes, runs scripts/budget.py on Vitest's JSON results: each feature's tests (every `it`, `it.effect` or `test` the runner reports, by full name) against the budget its `behaviors` set, features sharing a package pooled; at most one journey per entry; tests outside the feature packages (contracts, fixtures, platform) spend what the features' budgets leave; each [[regressions]] names exactly one reported test and what it fixes. arch/test-budget.toml (code-owned) holds the tally example at its shipped counts."

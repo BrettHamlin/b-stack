@@ -17,6 +17,7 @@ Usage: python3 scripts/budget.py
 """
 from pathlib import Path
 import json
+import os
 import re
 import subprocess
 import sys
@@ -29,7 +30,18 @@ from verify import load_map  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 HELD = 'arch/test-budget.toml'
 JOURNEYS = 'tests/journeys.rs'  # in the app crate: journeys, counted by the map, not as tests
+FEATURES, UNIT = 'crates/features', 'crate'  # where feature modules live, and what one is called
 RULE = 'up to 3 behaviors: one test; 4 to 7: two; 8 or more: four'
+
+
+def exempt() -> bool:
+    """Rule cases are exempt from the budget: b-stack's test_rules.py sets $BSTACK_RULE_CASE to the rule a case
+    checks, and only the test-budget rule's own cases are counted. CI never sets it."""
+    rule = os.environ.get('BSTACK_RULE_CASE')
+    if rule and rule != 'test-budget':
+        print(f'test budget: not checked, a rule case of {rule} (rule cases are exempt)')
+        return True
+    return False
 
 
 def budget(behaviors: int) -> int:
@@ -37,7 +49,7 @@ def budget(behaviors: int) -> int:
 
 
 def tests_by_crate(env: dict) -> tuple[dict[str, list[str]], list[str]]:
-    """Every test the runner lists, by crate folder (crates/features/tally), and errors."""
+    """Every test the runner lists, by crate folder (crates/features/<name>), and errors."""
     meta = subprocess.run(['cargo', 'metadata', '--no-deps', '--format-version', '1', '--offline'], cwd=ROOT, env=env,
                           capture_output=True, text=True)
     if meta.returncode != 0:
@@ -76,8 +88,8 @@ def held_counts() -> tuple[dict[str, dict], list[str]]:
     return held, [f'[test-budget] {HELD}: `{i}` needs `journeys` and `tests`, each a whole number' for i in bad]
 
 
-def findings(features: list[dict], tests: dict[str, list[str]], module_folder, held: dict[str, dict]) -> list[str]:
-    """features: the map's entries; tests: each crate folder's tests; module_folder(module) -> its folder."""
+def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, dict]) -> list[str]:
+    """features: the map's entries; tests: the tests the runner lists, by module folder; held: arch/test-budget.toml."""
     errors: list[str] = []
     ids = {f.get('id'): f for f in features}
     for fid in held:
@@ -88,10 +100,17 @@ def findings(features: list[dict], tests: dict[str, list[str]], module_folder, h
     regression_tests: dict[str, str] = {}
     for feature in features:
         where = feature['file']
-        behaviors = feature.get('behaviors', [])
-        if not isinstance(behaviors, list) or not all(isinstance(b, str) and b.strip() for b in behaviors):
-            errors.append(f'[test-budget] {where}: `behaviors` is a list of one-line strings, one per behavior agreed '
-                          'before the feature\'s code. Put it at the top of the entry, before any [[journeys]].')
+        behaviors = feature.get('behaviors')
+        if not behaviors or not isinstance(behaviors, list) or not all(isinstance(b, str) and b.strip() for b in behaviors):
+            errors.append(f'[test-budget] {where}: list the behaviors agreed before the feature\'s code in `behaviors`, '
+                          'one-line strings at the top of the entry, before any [[journeys]]. Their count sets the '
+                          f'feature\'s test budget ({RULE}).')
+        modules = feature.get('modules')
+        missing = [m for m in modules if not isinstance(m, str) or not (ROOT / FEATURES / m).is_dir()] \
+            if isinstance(modules, list) else []
+        if not modules or not isinstance(modules, list) or missing:
+            errors.append(f'[test-budget] {where}: a budget comes with the feature {UNIT}s it names in `modules`, each '
+                          f'in {FEATURES}/; ' + (f'{", ".join(map(str, missing))} isn\'t one.' if missing else 'it names none.'))
         for regression in feature.get('regressions', []):
             name = regression.get('test') if isinstance(regression, dict) else None
             if not isinstance(name, str) or not str(regression.get('fixes', '')).strip():
@@ -117,46 +136,54 @@ def findings(features: list[dict], tests: dict[str, list[str]], module_folder, h
         behaviors = feature.get('behaviors', [])
         return len(behaviors) if isinstance(behaviors, list) else 0
 
-    # Features that share a crate pool their budgets.
+    def real(feature: dict) -> bool:
+        """Only an entry whose modules are all feature modules adds budget: one naming none, or one that isn't
+        there, would add spare budget with no tests in it."""
+        modules = feature.get('modules')
+        return bool(modules) and isinstance(modules, list) and \
+            all(isinstance(m, str) and (ROOT / FEATURES / m).is_dir() for m in modules)
+
+    # Features that share a module pool their budgets.
     groups: list[tuple[list[dict], set[str]]] = []
-    for feature in features:
-        modules = {module_folder(m) for m in feature.get('modules', []) if isinstance(m, str)}
+    for feature in filter(real, features):
+        modules = {f'{FEATURES}/{m}' for m in feature['modules']}
         joined = [g for g in groups if g[1] & modules]
         merged = ([feature] + [f for g in joined for f in g[0]], modules.union(*(g[1] for g in joined)))
         groups = [g for g in groups if g not in joined] + [merged]
     spare = 0
     mapped: set[str] = set()
     for members, folders in groups:
-        folders = {f for f in folders if f in tests}
         mapped |= folders
-        used = [(f, n) for f in sorted(folders) for n in tests[f] if n not in regression_tests]
+        used = [(f, n) for f in sorted(folders) for n in tests.get(f, []) if n not in regression_tests]
         allowed = sum(max(budget(count(f)), held.get(f.get('id'), {}).get('tests', 0)) for f in members)
         if len(used) > allowed:
             names = ', '.join(f['file'] for f in members)
             behaviors = sum(count(f) for f in members)
             errors.append(f'[test-budget] {names}: {len(used)} tests in {", ".join(sorted(folders))}, over the budget of '
-                          f'{allowed} that {behaviors} behavior{"" if behaviors == 1 else "s"} set ({RULE}). Keep the '
+                          f'{allowed} that {behaviors} behavior{"s" if behaviors != 1 else ""} set{"s" if behaviors == 1 else ""} ({RULE}). Keep the '
                           'tests that matter most and delete the rest; a test is each one the runner lists. If '
                           '`behaviors` is missing agreed ones, list them; a real bug fix\'s one test goes under '
                           '[[regressions]].')
         spare += max(0, allowed - len(used))
-    outside = [(f, n) for f, n in all_tests if f not in mapped and not f.startswith('crates/features/')
+    outside = [(f, n) for f, n in all_tests if f not in mapped and not f.startswith(f'{FEATURES}/')
                and n not in regression_tests]
     if len(outside) > spare:
         listed = '; '.join(f'{f}: {n}' for f, n in outside)
-        errors.append(f'[test-budget] {len(outside)} tests outside the feature crates ({listed}), but the features\' '
-                      f'budgets have {spare} left. Tests outside a feature\'s crates spend what the features\' budgets '
+        errors.append(f'[test-budget] {len(outside)} tests outside the feature {UNIT}s ({listed}), but the features\' '
+                      f'budgets have {spare} left. Tests outside a feature\'s {UNIT}s spend what the features\' budgets '
                       'leave: delete the ones that matter least.')
     return errors
 
 
 def check(env: dict) -> list[str]:
+    if exempt():
+        return []
     features, errors = load_map()
     if errors:
         return []  # the verify gate reports a map that doesn't parse
     held, errors = held_counts()
     tests, listing = tests_by_crate(env)
-    return errors + listing or findings(features, tests, lambda m: f'crates/features/{m}', held)
+    return errors + listing or findings(features, tests, held)
 
 
 if __name__ == '__main__':

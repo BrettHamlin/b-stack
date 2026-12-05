@@ -62,10 +62,12 @@ PLANS = {
         feature='greeting',
         remove=('packages/features/tally', 'packages/platform/files', 'packages/contracts/src/index.ts',
                 'packages/contracts/src/ipc.ts', 'packages/fixtures/src', 'apps/desktop/src', 'apps/web/src',
-                'apps/desktop/journeys/tally.journey.ts', 'apps/desktop/journeys/smoke.json', 'feature-map/tally.toml'),
+                'apps/desktop/journeys/tally.journey.ts', 'apps/desktop/journeys/smoke.json', 'feature-map/tally.toml',
+                'arch/test-budget.toml'),
         fill={'apps/web/index.html': (('<title>Tally</title>', f'<title>{APP_NAME}</title>'),)},
-        # smoke.json is what packaging checks (scripts/package.py), which a derived run doesn't do.
-        named=('packages/contracts/src/ipc.ts', 'apps/desktop/journeys/smoke.json'),
+        # smoke.json is what packaging checks (scripts/package.py), which a derived run doesn't do. The test budget's
+        # gate names arch/test-budget.toml: where the owner holds a feature.
+        named=('packages/contracts/src/ipc.ts', 'apps/desktop/journeys/smoke.json', 'arch/test-budget.toml'),
         settle=('scripts/tools.py', 'install')),
     'android': Plan(
         feature='greeting',
