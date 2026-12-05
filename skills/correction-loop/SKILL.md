@@ -20,7 +20,7 @@ Search `rules/*/rule.toml` in b-stack. If a rule already covers it, the project 
 Stop at the first that works:
 1. **Impossible to write:** change types, module boundaries or the API (layer 1, enforced by the compiler)
 2. **Blocked by a check:** a Harmonize rule in `Rules/` for architecture, or a SwiftLint rule for syntax (layer 2)
-3. **Caught by verification:** a journey, property or model test (layer 3); as a bug fix it's one test or journey outside the feature's budget (in an app, listed under `[[regressions]]` in the feature map), and it must fail on the code with the mistake and pass once it's fixed
+3. **Caught by verification:** a journey, property or model test (layer 3); as a bug fix it's the one regression test outside the feature's budget (in an app, recorded under `[[regressions]]` in the feature map), and it must fail on the code with the mistake and pass once it's fixed
 4. **Prose:** only if nothing above works; record why
 
 ## 4. Make sure a correct path exists
