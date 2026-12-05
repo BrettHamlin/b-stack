@@ -26,6 +26,8 @@ from verify import load_map  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 HELD = 'arch/test-budget.toml'
 FEATURES, UNIT = 'features', 'module'  # where feature modules live, and what one is called
+MAKE = 'Name the feature\'s own modules, or make one with python3 scripts/new_feature.py.'
+NAME_SHAPE = 'as `<package>.<Class>.<test>`, the JUnit result\'s class and name'
 RULE = 'up to 3 behaviors: one test; 4 to 7: two; 8 or more: four'
 
 
@@ -88,7 +90,8 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             if isinstance(modules, list) else []
         if not modules or not isinstance(modules, list) or missing:
             errors.append(f'[test-budget] {where}: a budget comes with the feature {UNIT}s it names in `modules`, each '
-                          f'in {FEATURES}/; ' + (f'{", ".join(map(str, missing))} isn\'t one.' if missing else 'it names none.'))
+                          f'in {FEATURES}/; ' + (f'{", ".join(map(str, missing))} isn\'t one.' if missing else 'it names none.')
+                          + f' {MAKE}')
         for regression in feature.get('regressions', []):
             name = regression.get('test') if isinstance(regression, dict) else None
             if not isinstance(name, str) or not str(regression.get('fixes', '')).strip():
@@ -98,7 +101,7 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             matches = [t for t in all_tests if t[1] == name]
             if len(matches) != 1:
                 errors.append(f'[test-budget] {where}: regression test `{name}` matches {len(matches)} tests the runner '
-                              'lists; name exactly one.')
+                              f'lists; name exactly one, {NAME_SHAPE}.')
             elif name in regression_tests:
                 errors.append(f'[test-budget] {where}: regression test `{name}` is already named in '
                               f'{regression_tests[name]}. One bug fix, one regression test.')
@@ -139,9 +142,10 @@ def findings(features: list[dict], tests: dict[str, list[str]], held: dict[str, 
             behaviors = sum(count(f) for f in members)
             errors.append(f'[test-budget] {names}: {len(used)} tests in {", ".join(sorted(folders))}, over the budget of '
                           f'{allowed} that {behaviors} behavior{"s" if behaviors != 1 else ""} set{"s" if behaviors == 1 else ""} ({RULE}). Keep the '
-                          'tests that matter most and delete the rest; a test is each one the runner lists. If '
-                          '`behaviors` is missing agreed ones, list them; a real bug fix\'s one test goes under '
-                          '[[regressions]].')
+                          'tests that matter most and delete the rest; a test is each one the runner lists. If a '
+                          'behavior agreed before the code is missing from `behaviors`, list it; a real bug fix\'s one '
+                          'test goes under [[regressions]]. If the feature can\'t be checked within its budget, stop '
+                          'and report.')
         spare += max(0, allowed - len(used))
     outside = [(f, n) for f, n in all_tests if f not in mapped and not f.startswith(f'{FEATURES}/')
                and n not in regression_tests]

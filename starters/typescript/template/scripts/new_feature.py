@@ -121,7 +121,8 @@ def write_planned(planned: dict[Path, str], journey: str, extra: Path | None = N
         (ROOT / path).parent.mkdir(parents=True, exist_ok=True)
         (ROOT / path).write_text(text)
     print('\n'.join(f'created {path}' for path in planned))
-    print('Next: write the logic, the test and the journey, then run python3 scripts/check.py.')
+    print('Next: list its agreed behaviors in its feature-map entry; write the logic, the test and the journey, then run '
+          'python3 scripts/check.py.')
     return 0
 
 

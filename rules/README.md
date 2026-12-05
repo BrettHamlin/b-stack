@@ -2,6 +2,8 @@
 
 Each rule turns a recurring agent mistake into enforcement, with test cases that prove it fires. A rule is enforced per platform (iOS, Rust, TypeScript, Android), each with its own cases. `python3 scripts/test_rules.py` runs every case through its platform's starter gate command (`scripts/check.py`), one platform after another; `--platform ios`, `--platform rust`, `--platform typescript` or `--platform android` runs one. `python3 scripts/check_repo.py` validates the format. What each platform's cases may change is in `scripts/platforms.py`.
 
+Rule cases are exempt from the test budget (`test-budget`): `test_rules.py` sets `$BSTACK_RULE_CASE` to the case's rule, and each starter's `scripts/budget.py` counts only `test-budget`'s own cases. CI never sets it.
+
 ## Layout
 
 ```
