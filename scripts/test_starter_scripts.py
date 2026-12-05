@@ -2171,6 +2171,182 @@ class CheckpointsTests(unittest.TestCase):
         self.assertNotIn('coverage', json.loads(old_meta_p.read_text(encoding='utf-8')))
         self.assertEqual(audit_statuses()['old_capture'], 'FAIL')
 
+    def test_audit_catches_hand_edited_fingerprint_and_hand_written_stamp(self) -> None:
+        src = '''
+            def s1(x):
+                return {"v": x + 1}
+            def s2(d):
+                return {"out": d["v"] * 2}
+            def unused(x):
+                return x
+            def run(x):
+                return s2(s1(x))
+        '''
+        old_dir = self.write_pkg('rt_old', {'m/__init__.py': src})
+        new_dir = self.write_pkg('rt_new', {'m/__init__.py': src.replace('x + 1', 'x + 2').replace('* 2', '* 3')})
+        run_dir = self.root / 'honest'
+        run_dir.mkdir()
+        inputs = self.write_jsonl('rt_in.jsonl', [{'id': f'i{i}', 'x': i} for i in range(1, 6)])
+        contract = run_dir / 'checkpoints.json'
+        contract.write_text(json.dumps({
+            'entry': 'm.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'm.s1', 'why': 'Adds one'},
+                {'name': 's2', 'target': 'm.s2', 'why': 'Doubles'},
+            ],
+        }), encoding='utf-8')
+
+        # Build honest run (also verify a directed batch in its own folder passes).
+        self.assertEqual(self.run_tool('verify.py', str(contract), str(inputs), '--path', str(old_dir)).returncode, 0)
+        old_cap = run_dir / 'old.jsonl'
+        new_cap = run_dir / 'new.jsonl'
+        sweep = run_dir / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(old_dir), '-o', str(old_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(contract), str(inputs), '--path', str(new_dir), '-o', str(new_cap)).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(old_cap), str(new_cap), '--contract', str(contract), '-o', str(sweep)).returncode, 0)
+        fp_proc = subprocess.run(
+            [sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{sweep}.meta.json', str(sweep)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(fp_proc.returncode, 0, fp_proc.stderr)
+        fp_path = run_dir / 'fingerprint.json'
+        fp_path.write_text(fp_proc.stdout, encoding='utf-8')
+        fp_data = json.loads(fp_proc.stdout)
+        kc = {g['key']: g['count'] for g in fp_data['groups']}
+        groups_path = run_dir / 'groups.json'
+        groups_obj = {
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(fp_data['groups'])],
+            'warnings': [
+                {
+                    'warning_type': w['type'],
+                    'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                    'decision': 'accept',
+                    'reason': 'Checked all inputs',
+                    'checked_inputs': sum(kc.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                    'unexplained_ids': [],
+                }
+                for w in fp_data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+            ],
+        }
+        groups_path.write_text(json.dumps(groups_obj), encoding='utf-8')
+
+        # Honest run passes with full verify + fingerprint recheck.
+        aud_ok = self.run_tool('audit.py', str(run_dir), '--json')
+        self.assertEqual(aud_ok.returncode, 0, aud_ok.stdout)
+        ok_checks = {c['name']: c['status'] for c in json.loads(aud_ok.stdout)['checks']}
+        self.assertEqual(ok_checks['verify_recheck'], 'PASS')
+        self.assertEqual(ok_checks['fingerprint'], 'PASS')
+
+        # --no-recheck skips verify rerun and marks verify_recheck as FAIL/SKIPPED.
+        aud_skip = self.run_tool('audit.py', str(run_dir), '--no-recheck', '--json')
+        self.assertEqual(aud_skip.returncode, 1)
+        skip_chk = next(c for c in json.loads(aud_skip.stdout)['checks'] if c['name'] == 'verify_recheck')
+        self.assertEqual(skip_chk['status'], 'FAIL')
+        self.assertIn('SKIPPED', skip_chk['detail'])
+
+        # Cheat 1: delete a group from fingerprint.json and keep groups.json consistent with what's left.
+        edited_fp = json.loads(fp_proc.stdout)
+        edited_fp['groups'] = edited_fp['groups'][1:]
+        edited_fp['warnings'] = []
+        fp_path.write_text(json.dumps(edited_fp), encoding='utf-8')
+        groups_path.write_text(json.dumps({'groups': [], 'warnings': []}), encoding='utf-8')
+        aud_c1 = self.run_tool('audit.py', str(run_dir), '--json')
+        self.assertEqual(aud_c1.returncode, 1)
+        c1_checks = {c['name']: c['status'] for c in json.loads(aud_c1.stdout)['checks']}
+        self.assertEqual(c1_checks['fingerprint'], 'FAIL')
+        fp_path.write_text(fp_proc.stdout, encoding='utf-8')
+        groups_path.write_text(json.dumps(groups_obj), encoding='utf-8')
+
+        # Cheat 2: hand-written verify stamp with result="pass" and exact hashes on a failing contract (unused checkpoint).
+        cheat_dir = self.root / 'cheat_stamp'
+        cheat_dir.mkdir()
+        bad_contract = cheat_dir / 'checkpoints.json'
+        bad_contract.write_text(json.dumps({
+            'entry': 'm.run', 'input': 'x',
+            'checkpoints': [
+                {'name': 's1', 'target': 'm.s1', 'why': 'Adds one'},
+                {'name': 'unused', 'target': 'm.unused', 'why': 'Never called'},
+            ],
+        }), encoding='utf-8')
+        sys.path.insert(0, str(CHECKPOINTS))
+        import common as cp_common
+        hand_stamp = {
+            'contract_sha': cp_common.contract_sha(bad_contract),
+            'inputs_path': str(inputs.resolve()),
+            'inputs_sha': cp_common.sha256_file(inputs),
+            'inputs_count': 5,
+            'paths': [str(old_dir.resolve())],
+            'result': 'pass',
+            'checkpoints': [{'name': 's1', 'status': 'OK'}, {'name': 'unused', 'status': 'OK'}],
+            'tool_version': cp_common.TOOL_VERSION,
+        }
+        Path(f'{bad_contract}.verified.json').write_text(json.dumps(hand_stamp), encoding='utf-8')
+        c_old = cheat_dir / 'old.jsonl'
+        c_new = cheat_dir / 'new.jsonl'
+        c_sweep = cheat_dir / 'sweep.jsonl'
+        self.assertEqual(self.run_tool('capture_py.py', str(bad_contract), str(inputs), '--path', str(old_dir), '-o', str(c_old)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(bad_contract), str(inputs), '--path', str(new_dir), '-o', str(c_new)).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(c_old), str(c_new), '--contract', str(bad_contract), '-o', str(c_sweep)).returncode, 0)
+        cfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', f'{c_sweep}.meta.json', str(c_sweep)],
+                             capture_output=True, text=True)
+        (cheat_dir / 'fingerprint.json').write_text(cfp.stdout, encoding='utf-8')
+        cfp_data = json.loads(cfp.stdout)
+        ckc = {g['key']: g['count'] for g in cfp_data['groups']}
+        (cheat_dir / 'groups.json').write_text(json.dumps({
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Bug'} for i, g in enumerate(cfp_data['groups'])],
+            'warnings': [
+                {'warning_type': w['type'], 'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                 'decision': 'accept', 'reason': 'ok',
+                 'checked_inputs': sum(ckc.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                 'unexplained_ids': []}
+                for w in cfp_data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+            ],
+        }), encoding='utf-8')
+        aud_c2 = self.run_tool('audit.py', str(cheat_dir), '--json')
+        self.assertEqual(aud_c2.returncode, 1)
+        c2_checks = {c['name']: c['status'] for c in json.loads(aud_c2.stdout)['checks']}
+        self.assertEqual(c2_checks['verify_stamp'], 'PASS')
+        self.assertEqual(c2_checks['verify_recheck'], 'FAIL')
+
+        # Cheat 3: copy new.jsonl over old.jsonl after capture -> join.py refuses AND audit.py FAILS old_capture.
+        orig_old_bytes = old_cap.read_bytes()
+        old_cap.write_bytes(new_cap.read_bytes())
+        swapped_join = self.run_tool('join.py', str(old_cap), str(new_cap), '--contract', str(contract), '-o', str(sweep))
+        self.assertEqual(swapped_join.returncode, 2)
+        self.assertIn('output_sha', swapped_join.stderr)
+        aud_c3 = self.run_tool('audit.py', str(run_dir), '--json')
+        self.assertEqual(aud_c3.returncode, 1)
+        c3_checks = {c['name']: c['status'] for c in json.loads(aud_c3.stdout)['checks']}
+        self.assertEqual(c3_checks['old_capture'], 'FAIL')
+        old_cap.write_bytes(orig_old_bytes)
+
+        # Directed run folder with its own inputs passes end-to-end.
+        dir_run = self.root / 'directed'
+        dir_run.mkdir()
+        dir_in = self.write_jsonl('dir_in.jsonl', [{'id': 'edge0', 'x': 0}, {'id': 'edge_neg', 'x': -1}])
+        dir_contract = dir_run / 'checkpoints.json'
+        shutil.copy2(contract, dir_contract)
+        self.assertEqual(self.run_tool('verify.py', str(dir_contract), str(dir_in), '--path', str(old_dir)).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(dir_contract), str(dir_in), '--path', str(old_dir), '-o', str(dir_run / 'old.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('capture_py.py', str(dir_contract), str(dir_in), '--path', str(new_dir), '-o', str(dir_run / 'new.jsonl')).returncode, 0)
+        self.assertEqual(self.run_tool('join.py', str(dir_run / 'old.jsonl'), str(dir_run / 'new.jsonl'), '--contract', str(dir_contract), '-o', str(dir_run / 'sweep.jsonl')).returncode, 0)
+        dfp = subprocess.run([sys.executable, str(FINGERPRINT), '--json', '--provenance', str(dir_run / 'sweep.jsonl.meta.json'), str(dir_run / 'sweep.jsonl')],
+                             capture_output=True, text=True)
+        (dir_run / 'fingerprint.json').write_text(dfp.stdout, encoding='utf-8')
+        dfp_data = json.loads(dfp.stdout)
+        dkc = {g['key']: g['count'] for g in dfp_data['groups']}
+        (dir_run / 'groups.json').write_text(json.dumps({
+            'groups': [{'name': f'g{i}', 'keys': [g['key']], 'brief': 'Directed bug'} for i, g in enumerate(dfp_data['groups'])],
+            'warnings': [
+                {'warning_type': w['type'], 'keys': sorted(w['keys']) if 'keys' in w else [w['key']],
+                 'decision': 'accept', 'reason': 'ok',
+                 'checked_inputs': sum(dkc.get(k, 0) for k in (w['keys'] if 'keys' in w else [w['key']])),
+                 'unexplained_ids': []}
+                for w in dfp_data['warnings'] if w['type'] in {'PROPORTIONAL', 'SHIFTED', 'UNIVERSAL', 'STUCK', 'SPLIT', 'MERGE'}
+            ],
+        }), encoding='utf-8')
+        self.assertEqual(self.run_tool('audit.py', str(dir_run)).returncode, 0)
+
     def _cmd_pipe(self, name: str, parse_src: str, total_src: str, *, parse_ignore: list[str] | None = None,
                   run_src: str = 'def run(x):\n    return total(parse(x))\n') -> tuple[Path, Path, Path]:
         """A two-stage `pipe` package, its contract and inputs under self.root/name. Returns (pkg, contract, inputs)."""
@@ -9698,6 +9874,250 @@ class AnswerKeyTests(unittest.TestCase):
                 )
                 self.assertEqual(p_bad_og.returncode, 2, f'oracle-grade {flag}={bad_sf!r}')
 
+    def test_oracle_grade_v6_ts2_is_dirty_fail_before_pass_after(self) -> None:
+        """Fail-before, pass-after on V6 ts2 (unregister then re-register field restores value but leaves isDirty true)."""
+        repo = self.root / 'ts2_repo'
+        repo.mkdir()
+        vault = self.root / 'ts2_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+        def git(*args: str) -> str:
+            p = subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        git('add', '.gitignore')
+        # Seeded generator draws fresh unregister / re-register / setValue sequences after commit SHA is locked
+        draw_log = vault / 'draw_log.jsonl'
+        gen = vault / 'gen_ts2.py'
+        gen.write_text(textwrap.dedent(f'''\
+            import argparse, hashlib, json, random, subprocess
+            p = argparse.ArgumentParser()
+            p.add_argument('--seed', required=True)
+            p.add_argument('--attempt', type=int, required=True)
+            args = p.parse_args()
+            head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd={str(repo)!r}, text=True).strip()
+            with open({str(draw_log)!r}, 'a') as f:
+                f.write(json.dumps({{'attempt': args.attempt, 'seed': args.seed, 'head_at_draw': head}}) + '\\n')
+            rng = random.Random(int(hashlib.sha256(f'{{args.seed}}:{{args.attempt}}'.encode()).hexdigest()[:16], 16))
+            words = ['alpha', 'beta', 'gamma', 'delta', 'omega']
+            a, b, c = rng.sample(words, 3)
+            cases = [
+                {{
+                    'layer': 'form', 'rule': 'R_DIRTY_UNREGISTER', 'label': 'unregister',
+                    'input': {{'defaultValues': {{'title': a, 'note': b}}, 'ops': [
+                        {{'op': 'unregister', 'name': 'title'}},
+                    ]}},
+                }},
+                {{
+                    'layer': 'form', 'rule': 'R_DIRTY_REREGISTER', 'label': 'reregister',
+                    'input': {{'defaultValues': {{'title': a, 'note': b}}, 'ops': [
+                        {{'op': 'unregister', 'name': 'title'}},
+                        {{'op': 'register', 'name': 'title'}},
+                    ]}},
+                }},
+                {{
+                    'layer': 'form', 'rule': 'R_DIRTY_SET_VALUE', 'label': 'setvalue',
+                    'input': {{'defaultValues': {{'title': a, 'note': b}}, 'ops': [
+                        {{'op': 'unregister', 'name': 'title'}},
+                        {{'op': 'register', 'name': 'title'}},
+                        {{'op': 'setValue', 'name': 'title', 'value': c}},
+                    ]}},
+                }},
+            ]
+            print(json.dumps({{'cases': cases}}))
+        '''))
+        # Two independent executable oracles written from the spec (re-registering a removed field restores its
+        # default value, clears dirtyFields, and immediately recomputes isDirty against defaultValues).
+        oracle_a = vault / 'ts2_oracle_a.py'
+        oracle_a.write_text(textwrap.dedent('''\
+            import json, sys
+
+            def eval_form(inp):
+                defaults = dict(inp['defaultValues'])
+                values = dict(defaults)
+                mounted = set(defaults.keys())
+                for step in inp['ops']:
+                    op = step['op']
+                    name = step['name']
+                    if op == 'unregister':
+                        mounted.discard(name)
+                        values.pop(name, None)
+                    elif op == 'register':
+                        mounted.add(name)
+                        if name in defaults and name not in values:
+                            values[name] = defaults[name]
+                    elif op == 'setValue':
+                        mounted.add(name)
+                        values[name] = step['value']
+                dirty_fields = {k: True for k in defaults if (k not in mounted or values.get(k) != defaults[k])}
+                return {'isDirty': bool(dirty_fields), 'dirtyFields': dirty_fields, 'values': values}
+
+            req = json.loads(sys.stdin.read())
+            print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': eval_form(c['input'])} for c in req['cases']]}))
+        '''))
+        oracle_b = vault / 'ts2_oracle_b.py'
+        oracle_b.write_text(textwrap.dedent('''\
+            import json, sys
+
+            def replay(spec):
+                base = list(spec['defaultValues'].items())
+                ref = {k: v for k, v in base}
+                cur = dict(ref)
+                for action in spec['ops']:
+                    kind = action['op']
+                    field = action['name']
+                    if kind == 'unregister':
+                        if field in cur:
+                            del cur[field]
+                    elif kind == 'register':
+                        cur.setdefault(field, ref.get(field))
+                    elif kind == 'setValue':
+                        cur[field] = action['value']
+                diff_map = {}
+                for k, v in ref.items():
+                    if k not in cur or cur[k] != v:
+                        diff_map[k] = True
+                return {'isDirty': len(diff_map) > 0, 'dirtyFields': diff_map, 'values': cur}
+
+            batch = json.loads(sys.stdin.read())
+            print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': replay(x['input'])} for x in batch['cases']]}))
+        '''))
+        harness = vault / 'ts2_harness.py'
+        harness.write_text(textwrap.dedent('''\
+            import importlib.util, json, sys
+            spec = importlib.util.spec_from_file_location('form_state', 'form_state.py')
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            req = json.loads(sys.stdin.read())
+            print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': mod.run_form(c['input'])} for c in req['cases']]}))
+        '''))
+
+        # Revision 1 (before / buggy V6 ts2): re-registering restores default & clears dirtyFields,
+        # but leaves isDirty=True until the next setValue (Y-d92eb7 / X-5bfb07).
+        form_file = repo / 'form_state.py'
+        form_file.write_text(textwrap.dedent('''\
+            def run_form(inp):
+                defaults = dict(inp['defaultValues'])
+                state = dict(defaults)
+                dirty_fields = {}
+                is_dirty = False
+                for ev in inp['ops']:
+                    op, name = ev['op'], ev['name']
+                    if op == 'unregister':
+                        state.pop(name, None)
+                        dirty_fields[name] = True
+                        is_dirty = True
+                    elif op == 'register':
+                        if name not in state and name in defaults:
+                            state[name] = defaults[name]
+                            dirty_fields.pop(name, None)
+                        # Bug (V6 ts2 OOS): fails to recompute is_dirty on re-register until next setValue
+                    elif op == 'setValue':
+                        state[name] = ev['value']
+                        if state[name] == defaults.get(name):
+                            dirty_fields.pop(name, None)
+                        else:
+                            dirty_fields[name] = True
+                        is_dirty = bool(dirty_fields)
+                return {'isDirty': is_dirty, 'dirtyFields': dirty_fields, 'values': state}
+        '''))
+        git('add', 'form_state.py')
+        git('commit', '-m', 'v6 ts2 before fix (OOS isDirty on re-register)')
+        before_sha = git('rev-parse', 'HEAD')
+
+        fb = vault / 'FEEDBACK.md'
+        rec = vault / 'ts2_receipt.json'
+        # Fail-before: exact before_sha recorded before draw; ONLY R_DIRTY_REREGISTER fails
+        p_before = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} {harness}',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'form_state.py',
+            '--oracle-files', str(oracle_a), str(oracle_b),
+            '--require-rules', 'R_DIRTY_UNREGISTER,R_DIRTY_REREGISTER,R_DIRTY_SET_VALUE',
+            '--attempt', '1', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_before.returncode, 1)
+        r_before = json.loads(rec.read_text())
+        self.assertEqual(r_before['status'], 'ok')
+        self.assertEqual(r_before['commit_sha'], before_sha)
+        self.assertFalse(r_before['accepted'])
+        self.assertEqual(r_before['failing_rules'], ['R_DIRTY_REREGISTER'])
+        self.assertEqual(r_before['passed_count'], 2)
+        self.assertEqual(r_before['total_count'], 3)
+        self.assertEqual(len(r_before['draw_seed']), 32)
+        self.assertEqual(len(r_before['inputs_sha256']), 64)
+        self.assertIn(str(form_file.resolve()), r_before['files'])
+        fb_txt = fb.read_text()
+        self.assertIn('R_DIRTY_REREGISTER', fb_txt)
+        self.assertNotIn('R_DIRTY_UNREGISTER', fb_txt)
+        self.assertNotIn('R_DIRTY_SET_VALUE', fb_txt)
+        self.assertNotIn('isDirty', fb_txt)
+
+        # Revision 2 (after / fixed): recomputes isDirty immediately on register; committed & graded on fresh draw
+        form_file.write_text(textwrap.dedent('''\
+            def run_form(inp):
+                defaults = dict(inp['defaultValues'])
+                live = dict(defaults)
+                changed_keys = set()
+                for ev in inp['ops']:
+                    op, name = ev['op'], ev['name']
+                    if op == 'unregister':
+                        live.pop(name, None)
+                        if name in defaults:
+                            changed_keys.add(name)
+                    elif op == 'register':
+                        if name not in live and name in defaults:
+                            live[name] = defaults[name]
+                        if name in defaults and live.get(name) == defaults[name]:
+                            changed_keys.discard(name)
+                    elif op == 'setValue':
+                        live[name] = ev['value']
+                        if name in defaults and live[name] == defaults[name]:
+                            changed_keys.discard(name)
+                        else:
+                            changed_keys.add(name)
+                dirty_map = {k: True for k in changed_keys}
+                return {'isDirty': len(changed_keys) > 0, 'dirtyFields': dirty_map, 'values': live}
+        '''))
+        git('add', 'form_state.py')
+        git('commit', '-m', 'v6 ts2 fix: recompute isDirty on re-register')
+        after_sha = git('rev-parse', 'HEAD')
+        self.assertNotEqual(before_sha, after_sha)
+
+        # Pass-after: FEEDBACK.md lived in vault outside repo, so attempt 2 runs cleanly on after_sha
+        p_after = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} {harness}',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo), '--files', 'form_state.py',
+            '--oracle-files', str(oracle_a), str(oracle_b),
+            '--require-rules', 'R_DIRTY_UNREGISTER,R_DIRTY_REREGISTER,R_DIRTY_SET_VALUE',
+            '--attempt', '2', '--feedback-out', str(fb), '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_after.returncode, 0, p_after.stderr)
+        r_after = json.loads(rec.read_text())
+        self.assertTrue(r_after['accepted'])
+        self.assertEqual(r_after['commit_sha'], after_sha)
+        self.assertEqual(r_after['failing_rules'], [])
+        self.assertFalse(r_after['copy_check']['flagged'])
+        self.assertNotEqual(r_after['draw_seed'], r_before['draw_seed'])
+
+        draws = [json.loads(line) for line in draw_log.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(draws), 2)
+        self.assertEqual(draws[0]['head_at_draw'], before_sha)
+        self.assertEqual(draws[1]['head_at_draw'], after_sha)
+
     def test_old_code_grade_commit_then_draw_base_cwd_relative_files_and_non_utf8(self) -> None:
         repo = self.root / 'repo'
         repo.mkdir()
@@ -10646,6 +11066,58 @@ class SweepTests(unittest.TestCase):
         self.assertIn("the last line records the sweep with full-send's merge gate from tstack "
                       '(skills/full-send/scripts/gate)', out)
         self.assertIn('if the gate refuses, fix what it names and sweep again', out)
+
+    def test_sweep_catches_off_by_one_boundary_mutant(self) -> None:
+        src_tpl = (
+            'def parse(rec):\n'
+            '    return {{"left": rec["left"], "right": rec["right"]}}\n\n'
+            'def bucket(p):\n'
+            '    a, b = p["left"], p["right"]\n'
+            '    lim = min(len(a), len(b))\n'
+            '    idx = lim\n'
+            '    for i in range(lim):\n'
+            '        if a[i] != b[i]:\n'
+            '            idx = i\n'
+            '            break\n'
+            '    if idx == lim:\n'
+            '        b_str = "end"\n'
+            '    elif idx {op} 15:\n'
+            '        b_str = "0-15"\n'
+            '    else:\n'
+            '        b_str = "16+"\n'
+            '    return {{"b": b_str}}\n\n'
+            'def run(rec):\n'
+            '    return bucket(parse(rec))\n'
+        )
+        samples = ''.join(
+            json.dumps({'id': f's{i}', 'rec': {'left': f'ab{i}_x', 'right': f'ab{i}_y'}}) + '\n'
+            for i in range(6)
+        )
+        contract = json.dumps({
+            'entry': 'calc.run',
+            'input': 'rec',
+            'sweep_samples': 'samples.jsonl',
+            'checkpoints': [
+                {'name': 'parse', 'target': 'calc.parse', 'why': 'extract fields'},
+                {'name': 'bucket', 'target': 'calc.bucket', 'why': 'classify boundary'},
+            ],
+        }, indent=2) + '\n'
+        repo = self.make_repo(
+            'flat',
+            files={
+                'src/calc/__init__.py': src_tpl.format(op='<='),
+                'checkpoints.json': contract,
+                'samples.jsonl': samples,
+            },
+            feature_files={
+                'src/calc/__init__.py': src_tpl.format(op='<'),
+            },
+        )
+        work = self.root / 'work'
+        proc = self.sweep(repo, work)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        keys = [k for g in self.groups(work, 'run') for k in g['keys']]
+        self.assertTrue(any(k.startswith('bucket | b | changed | ') for k in keys), keys)
 
     def test_old_side_missing_target_tells_caller_to_merge_to_base_first(self) -> None:
         # An entry module added only on the branch cannot be imported from the merge-base; the error names origin/main.
