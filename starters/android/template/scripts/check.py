@@ -14,7 +14,8 @@ Gates:
             with an allowed license (deps.py)
   settings  the enforcement settings in effect (Gradle, Kotlin, Android, Lint, detekt, test tasks) are the ones recorded
             in arch/settings.json, and CODEOWNERS covers every enforcement path (settings.py)
-  tests     every unit and property test in every module; a module whose tests didn't run, or a skipped test, fails
+  tests     every unit and property test in every module; a module whose tests didn't run, or a skipped test, fails;
+            then each feature's tests and journeys against the budget its behaviors set (budget.py)
   verify    the feature map is complete, and every journey passes in app-verify on the emulator (verify.py)
   release   every journey passes against app-verify's release build (R8, as the shipped app is built), and the
             shipped app's release build starts (verify.py release)
@@ -34,6 +35,7 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arch import findings as arch_findings, modules  # noqa: E402
+from budget import check as budget_findings  # noqa: E402
 from handback import record_check, snapshot  # noqa: E402
 from tools import android_env, gradle_command  # noqa: E402
 
@@ -141,6 +143,9 @@ def judge(name: str, ok: bool, output: str) -> tuple[bool, str]:
                          if status == 'failed']
         if problems:
             return False, '\n'.join([output, *problems])
+        if ok:  # each feature's tests and journeys against its budget
+            found = budget_findings({folder: [name for name, _, _ in test_results(folder)] for folder in tested_modules()})
+            return not found, '\n'.join([output, *found]) if found else output
     return ok, output
 
 

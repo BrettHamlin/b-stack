@@ -120,6 +120,8 @@ export default defineConfig({
           allowOnly: false,
           // Flaky tests are fixed, not retried (T3 Code's setting).
           retry: 0,
+          // Each test's file and line in the results: the test budget (scripts/budget.py) counts an .each as one test.
+          includeTaskLocation: true,
           fakeTimers: {
             toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "Date", "performance"],
           },

@@ -600,6 +600,7 @@
      "environment": "node",
      "allowOnly": false,
      "retry": 0,
+     "includeTaskLocation": true,
      "fakeTimers": {
       "toFake": [
        "setTimeout",

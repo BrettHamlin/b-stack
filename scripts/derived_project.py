@@ -55,16 +55,19 @@ PLANS = {
     'rust': Plan(
         feature='greeting',
         remove=('crates/features/tally', 'crates/platform/files', 'crates/app/src/main.rs',
-                'crates/app/tests/journeys.rs', 'feature-map/tally.toml'),
+                'crates/app/tests/journeys.rs', 'feature-map/tally.toml', 'arch/test-budget.toml'),
+        named=('arch/test-budget.toml',),  # the test budget's gate names it: where the owner holds a feature
         settle=('scripts/check.py', '--only', 'compiler')),
     'typescript': Plan(
         feature='greeting',
         remove=('packages/features/tally', 'packages/platform/files', 'packages/contracts/src/index.ts',
                 'packages/contracts/src/ipc.ts', 'packages/fixtures/src', 'apps/desktop/src', 'apps/web/src',
-                'apps/desktop/journeys/tally.journey.ts', 'apps/desktop/journeys/smoke.json', 'feature-map/tally.toml'),
+                'apps/desktop/journeys/tally.journey.ts', 'apps/desktop/journeys/smoke.json', 'feature-map/tally.toml',
+                'arch/test-budget.toml'),
         fill={'apps/web/index.html': (('<title>Tally</title>', f'<title>{APP_NAME}</title>'),)},
-        # smoke.json is what packaging checks (scripts/package.py), which a derived run doesn't do.
-        named=('packages/contracts/src/ipc.ts', 'apps/desktop/journeys/smoke.json'),
+        # smoke.json is what packaging checks (scripts/package.py), which a derived run doesn't do. The test budget's
+        # gate names arch/test-budget.toml: where the owner holds a feature.
+        named=('packages/contracts/src/ipc.ts', 'apps/desktop/journeys/smoke.json', 'arch/test-budget.toml'),
         settle=('scripts/tools.py', 'install')),
     'android': Plan(
         feature='greeting',
@@ -72,7 +75,9 @@ PLANS = {
                 'app/src/main/kotlin/app/StarterApp.kt', 'app/src/main/kotlin/app/MainActivity.kt',
                 'app-verify/src/main/kotlin/appverify/VerifyApp.kt',
                 'app-verify/src/main/kotlin/appverify/VerifyActivity.kt',
-                'verify/journeys/src/commonMain/kotlin/journeys/TallyJourneys.kt', 'feature-map/tally.toml'),
+                'verify/journeys/src/commonMain/kotlin/journeys/TallyJourneys.kt', 'feature-map/tally.toml',
+                'arch/test-budget.toml'),
+        named=('arch/test-budget.toml',),  # the test budget's gate names it: where the owner holds a feature
         fill={'gradle.properties': (('bstack.applicationId=dev.bstack.starter', 'bstack.applicationId=dev.bstack.derived'),)},
         settle=('scripts/verify.py', 'adapters')),
     'ios': Plan(
@@ -80,7 +85,8 @@ PLANS = {
         remove=('Targets/Settings', 'Targets/SettingsInterface', 'Targets/SettingsLogic', 'Targets/SettingsTests',
                 'Targets/Platform/Platform.swift', 'Targets/Fixtures/Fixtures.swift', 'Targets/App/App.swift',
                 'Targets/AppVerify/AppVerify.swift', 'Targets/AppVerifyJourneys/NotificationSettingsJourneys.swift',
-                'feature-map/notification-settings.toml'),
+                'feature-map/notification-settings.toml', 'scripts/test-budget.toml'),
+        named=('scripts/test-budget.toml',),  # the test budget's gate names it: where the owner holds a feature
         settle=('scripts/verify.py', 'adapters')),
 }
 

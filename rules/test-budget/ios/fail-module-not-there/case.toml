@@ -1,0 +1,4 @@
+expect = "fail"
+enforced_by = "tests"
+uses_example = false
+diagnostic = "[test-budget] feature-map/no-such-module.toml: a budget comes with the feature modules it names in `module`, each in Targets/; NoSuchModule isn't one."

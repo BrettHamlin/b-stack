@@ -1,0 +1,6 @@
+# Features the test budget (scripts/budget.py) holds at the journeys and tests they shipped with, above their budget.
+# Protected (CODEOWNERS): only the owner adds a line. The starter's notification-settings example has more tests than
+# its budget, to show each kind; skills/new-project removes this file with the example.
+[notification-settings]
+journeys = 2
+tests = 5

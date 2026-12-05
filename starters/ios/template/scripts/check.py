@@ -5,7 +5,7 @@ Gates:
   tuist      every import of a project module is a declared dependency, and every declared one is used
   swiftlint  no force unwraps, force try/cast, or suppression comments
   harmonize  architecture rules in Rules/ (module shape and allowed imports, no singletons, concurrency escapes, ...)
-  tests      unit tests on an iOS Simulator (TCA TestStore tests are exhaustive)
+  tests      unit tests on an iOS Simulator (TCA TestStore tests are exhaustive); then each feature's tests and journeys against the budget its behaviors set (scripts/budget.py)
   verify     the feature map is complete, and every journey passes in the running app (scripts/verify.py)
 
 Gates that don't depend on each other run at the same time: swiftlint, harmonize and tuist alongside the Xcode gates.
@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -28,6 +29,7 @@ import time
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from budget import check as budget_findings  # noqa: E402
 from handback import record_check, snapshot  # noqa: E402
 from paths import link_build_dirs  # noqa: E402
 from simulator import in_use, simulator  # noqa: E402
@@ -38,6 +40,7 @@ GATES = ['compiler', 'tuist', 'swiftlint', 'harmonize', 'tests', 'verify']
 XCODE = ('compiler', 'tests', 'verify')  # share .build/DerivedData and the simulator: one at a time
 ENV = {**os.environ, 'TUIST_STATS_OPT_OUT': '1', 'TUIST_DISABLE_ANALYTICS': '1'}
 DERIVED = ROOT / '.build/DerivedData'
+UNIT_RESULTS = ROOT / '.build/unit-tests.xcresult'
 PRINT = threading.Lock()
 STOP = threading.Event()  # set on Ctrl-C: gates not yet started are skipped
 
@@ -86,6 +89,19 @@ def unrun_tests() -> Step:
         return Step(False, f'[tests] no scheme runs the tests in {", ".join("Targets/" + n for n in unrun)}. Declare its feature '
                            'in Tuist/ProjectDescriptionHelpers/Features.swift; the UnitTests scheme runs every unit-test target.')
     return Step(True)
+
+
+def unit_tests(udid: str) -> Step:
+    """The UnitTests scheme on the simulator, its results in a bundle of their own; then each feature's tests and
+    journeys against the budget its behaviors set (scripts/budget.py)."""
+    shutil.rmtree(UNIT_RESULTS, ignore_errors=True)  # xcodebuild won't write over an earlier bundle
+    cmd = xcodebuild('UnitTests', f'platform=iOS Simulator,id={udid}', 'test')
+    cmd[cmd.index('test'):cmd.index('test')] = ['-resultBundlePath', str(UNIT_RESULTS)]
+    step = run(cmd)
+    if not step.ok:
+        return step
+    found = budget_findings(UNIT_RESULTS)
+    return Step(not found, '\n'.join(found))
 
 
 def on_simulator(work: Callable[[str, dict], Step]) -> Step:
@@ -179,8 +195,7 @@ def check(selected: list[str]) -> list[str]:
                 report('tests', chain(
                     generated.result(),
                     unrun_tests,
-                    lambda: on_simulator(lambda udid, _: run(
-                        xcodebuild('UnitTests', f'platform=iOS Simulator,id={udid}', 'test')))),
+                    lambda: on_simulator(lambda udid, _: unit_tests(udid))),
                     started)
                 started = time.monotonic()
             if 'verify' in selected and not STOP.is_set():

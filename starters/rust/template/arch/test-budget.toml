@@ -1,0 +1,6 @@
+# Features the test budget (scripts/budget.py) holds at the journeys and tests they shipped with, above their budget.
+# Protected (CODEOWNERS): only the owner adds a line. The starter's tally example has more of each than its budget,
+# to show each kind; skills/new-project removes this file with the example.
+[tally]
+journeys = 3
+tests = 6

@@ -47,6 +47,9 @@ def map_entry(fid: str, module: str, journey_name: str) -> str:
     return f'''id = "{fid}"
 summary = "Write what the {fid} feature does for the user."
 modules = ["{module}"]
+# The behaviors agreed before any code, one line each: their count sets the test budget (AGENTS.md), and the
+# tests gate fails until they're listed.
+behaviors = []
 
 [[journeys]]
 name = "{journey_name}"
@@ -196,8 +199,8 @@ def add_in_module(fid: str, module: str) -> int:
     (ROOT / JOURNEYS).write_text(journeys.rstrip('\n') + '\n' + journey(fid, f'{snake}_works'))
     print('\n'.join(f'created {path}' for path in planned))
     print(f'updated {JOURNEYS}')
-    print(f'Next: write the feature in crates/features/{module}/, its test '
-          f'(crates/features/{module}/tests/{snake}.rs) and its journey ({JOURNEYS}, `{snake}_works`), '
+    print(f'Next: list its agreed behaviors in feature-map/{fid}.toml; write the feature in crates/features/{module}/, '
+          f'its test (crates/features/{module}/tests/{snake}.rs) and its journey ({JOURNEYS}, `{snake}_works`), '
           'then run python3 scripts/check.py.')
     return 0
 
@@ -232,7 +235,8 @@ def main(argv: list[str]) -> int:
     (ROOT / APP).write_text(app)
     print('\n'.join(f'created {path}' for path in planned))
     print(f'updated {JOURNEYS}\nupdated {APP}')
-    print(f'Next: write the feature, its test (crates/features/{name}/tests/{name}.rs) and its journey '
+    print(f'Next: list its agreed behaviors in feature-map/{name}.toml; write the feature, its test '
+          f'(crates/features/{name}/tests/{name}.rs) and its journey '
           f'({JOURNEYS}, `{name}_works`), wire it into crates/app/src/main.rs (code-owned), and run '
           'python3 scripts/check.py.')
     return 0
