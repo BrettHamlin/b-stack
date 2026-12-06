@@ -11,9 +11,10 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <circle cx="410" cy="440" r="352" fill="none" stroke="#b03a7a" stroke-width="2.2" stroke-dasharray="7 5"/>
 <circle cx="410" cy="440" r="236" fill="none" stroke="#2f7fc2" stroke-width="2.2" stroke-dasharray="none"/>
 <circle cx="410" cy="440" r="108" fill="none" stroke="#c2742f" stroke-width="2.4" stroke-dasharray="none"/>
-<rect x="491.4" y="119.2" width="189.2" height="32" rx="9" fill="#f4f4f6" stroke="#7a7a7a" stroke-width="0.9"/>
-<text class="k" x="586.0" y="133.2" text-anchor="middle">1 repeated mistake</text>
-<text class="s3" x="586.0" y="146.2" text-anchor="middle">REVERT ruling · same finding ~3x</text>
+<rect x="507.4" y="113.2" width="157.1" height="44" rx="9" fill="#f4f4f6" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="586.0" y="127.2" text-anchor="middle">1 repeated mistake</text>
+<text class="s3" x="586.0" y="140.2" text-anchor="middle">REVERT · ~3 same findings;</text>
+<text class="s3" x="586.0" y="152.2" text-anchor="middle">separate workflow, by hand</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(750.0,348.9) rotate(75.0)" fill="none" stroke="#b03a7a" stroke-width="2.2"/>
 <rect x="641.6" y="594.0" width="146.4" height="44" rx="9" fill="#f0d3bf" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="714.8" y="608.0" text-anchor="middle">2 route it</text>
@@ -35,8 +36,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(490.7,218.2) rotate(20.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
 <rect x="480.5" y="237.2" width="162.4" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="561.7" y="251.2" text-anchor="middle">2 split</text>
-<text class="s3" x="561.7" y="264.2" text-anchor="middle">1–6 parts, arbiter settles;</text>
-<text class="s3" x="561.7" y="276.2" text-anchor="middle">each part is a child run</text>
+<text class="s3" x="561.7" y="264.2" text-anchor="middle">1–6 parts; if more than 1,</text>
+<text class="s3" x="561.7" y="276.2" text-anchor="middle">arbiter settles, child runs</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(614.4,322.0) rotate(60.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
 <rect x="579.9" y="377.0" width="125.0" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="642.4" y="391.0" text-anchor="middle">3 hidden key</text>
@@ -49,15 +50,15 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(561.7,620.8) rotate(140.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
 <rect x="406.8" y="639.8" width="167.8" height="44" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="490.7" y="653.8" text-anchor="middle">5 check by code</text>
-<text class="s3" x="490.7" y="666.8" text-anchor="middle">proof · grade · harness diff</text>
-<text class="s3" x="490.7" y="678.8" text-anchor="middle">· sweep → fix turns</text>
+<text class="s3" x="490.7" y="666.8" text-anchor="middle">harness diff (if applicable)</text>
+<text class="s3" x="490.7" y="678.8" text-anchor="middle">· proof · grade · sweep</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(410.0,676.0) rotate(180.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
 <rect x="272.1" y="639.8" width="114.3" height="44" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="329.3" y="653.8" text-anchor="middle">6 integrity</text>
 <text class="s3" x="329.3" y="666.8" text-anchor="middle">test scan + other-</text>
 <text class="s3" x="329.3" y="678.8" text-anchor="middle">family judge</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(258.3,620.8) rotate(220.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
-<rect x="129.7" y="536.0" width="151.8" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<rect x="129.7" y="536.0" width="151.8" height="44" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="205.6" y="550.0" text-anchor="middle">7 review</text>
 <text class="s3" x="205.6" y="563.0" text-anchor="middle">Sol ≤3 rounds, then while</text>
 <text class="s3" x="205.6" y="575.0" text-anchor="middle">blockers fall; arbiter</text>
@@ -66,9 +67,9 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <text class="k" x="177.6" y="397.0" text-anchor="middle">8 PR + CI</text>
 <text class="s3" x="177.6" y="410.0" text-anchor="middle">open PR, wait for checks</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(205.6,322.0) rotate(300.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
-<rect x="193.1" y="243.2" width="130.3" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<rect x="187.8" y="243.2" width="141.1" height="32" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="258.3" y="257.2" text-anchor="middle">9 merge gate</text>
-<text class="s3" x="258.3" y="270.2" text-anchor="middle">receipts → gate merge</text>
+<text class="s3" x="258.3" y="270.2" text-anchor="middle">checks receipts, merges</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(329.3,218.2) rotate(340.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
 <rect x="360.9" y="316.0" width="98.2" height="32" rx="9" fill="#f4f4f6" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="410.0" y="330.0" text-anchor="middle">1 edit</text>
@@ -96,7 +97,7 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(356.0,346.5) rotate(330.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
 <circle cx="410" cy="440" r="40" fill="#ffffff" stroke="#9a9a9a"/>
 <text class="t2" x="410" y="438" text-anchor="middle">the request</text>
-<text class="s3" x="410" y="452" text-anchor="middle">no human look</text>
+<text class="s3" x="410" y="452" text-anchor="middle">to merged PR</text>
 <rect x="10" y="10" width="236" height="62" rx="10" fill="#ffffff" stroke="#2e2e2e" stroke-width="1.4"/>
 <text class="k" x="128" y="27" text-anchor="middle">0 set up, once</text>
 <text class="s3" x="128" y="43" text-anchor="middle">new-project: starter + check.py gates</text>
@@ -113,5 +114,5 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="294.2" y="876" width="26" height="13" rx="6.5" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="1"/>
 <text x="328.2" y="886" class="lg">tstack driver</text>
 <rect x="438.0" y="876" width="26" height="13" rx="6.5" fill="#d9efe9" stroke="#7a7a7a" stroke-width="1"/>
-<text x="472.0" y="886" class="lg">code gate that must pass</text>
+<text x="472.0" y="886" class="lg">must pass (leaves a receipt)</text>
 </svg>

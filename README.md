@@ -14,7 +14,7 @@ The same loops as rings, read clockwise:
 
 ![The three loops as concentric rings: build loop inside, full-send driver in the middle, correction loop outside](.github/loops-circles.svg)
 
-The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop is the full-send driver (`fullsend start` in [tstack](https://github.com/BrettHamlin/tstack)). Code runs each stage from request to merged PR, models fill the roles in its `lock.json`, and the code gates (red outlines in the first drawing, green in the second) are the steps whose receipts the merge needs. The outer loop turns a repeated mistake into a rule with test cases on every platform. Colors show which repo owns a step.
+The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop is the full-send driver (`fullsend start` in [tstack](https://github.com/BrettHamlin/tstack)). Code runs each stage from request to merged PR and stops only for an owner decision or approval; models fill the roles in its `lock.json`. Steps that must pass are outlined in red in the first drawing and filled green in the second; in the full-send loop each leaves a receipt the merge gate checks. The outer loop is a separate workflow, run by hand for now: it turns a repeated mistake into a rule with test cases on every platform. Colors show which repo owns a step.
 
 ## Using it
 

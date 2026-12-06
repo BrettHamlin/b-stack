@@ -13,11 +13,11 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 </style>
 <rect width="720" height="722" rx="12" fill="#ffffff"/>
 <text x="24" y="34" class="lbo">OUTER · CORRECTION LOOP (escaped mistake → rule)</text>
-<text x="24" y="52" class="lg">Code-triggered: a REVERT ruling, or the same class of finding about 3 times, becomes one general rule.</text>
+<text x="24" y="52" class="lg">A separate workflow, run when a REVERT ruling or ~3 same-class findings show a repeated mistake (auto-PRs deferred).</text>
 <rect x="24.0" y="62" width="160.5" height="48" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="24.0" y="65" width="3.5" height="42" rx="1.5" fill="#2f6fdb"/>
-<text x="34.0" y="78" class="t2">1 trigger</text>
-<text x="34.0" y="92" class="s3">REVERT · repeated finding</text>
+<text x="34.0" y="78" class="t2">1 repeated mistake</text>
+<text x="34.0" y="92" class="s3">REVERT · ~3 same findings</text>
 <rect x="194.5" y="62" width="160.5" height="48" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="194.5" y="65" width="3.5" height="42" rx="1.5" fill="#0f9d8a"/>
 <text x="204.5" y="78" class="t2">2 correction-loop</text>
@@ -30,7 +30,7 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="535.5" y="65" width="3.5" height="42" rx="1.5" fill="#2f6fdb"/>
 <text x="545.5" y="78" class="t2">4 starter gates</text>
 <text x="545.5" y="92" class="s3">every later project</text>
-<text x="36" y="150" class="lbm">MIDDLE · FULL-SEND LOOP (fullsend start: request → merged PR, no human look)</text>
+<text x="36" y="150" class="lbm">MIDDLE · FULL-SEND LOOP (fullsend start: request → merged PR; stops only for owner decisions)</text>
 <text x="36" y="168" class="lg">Code runs every stage and keeps a journal. Every stop can be resumed. Models only fill in the roles.</text>
 <text x="36" y="194" class="ph">PLAN</text>
 <rect x="36.0" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
@@ -45,8 +45,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="297.6" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="297.6" y="203" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="307.6" y="216" class="t2">split</text>
-<text x="307.6" y="230" class="s3">2 writers propose 1–6</text>
-<text x="307.6" y="242" class="s3">parts; arbiter settles</text>
+<text x="307.6" y="230" class="s3">1–6 parts; if more than 1,</text>
+<text x="307.6" y="242" class="s3">arbiter settles, child runs</text>
 <rect x="428.4" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="428.4" y="203" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="438.4" y="216" class="t2">key</text>
@@ -62,32 +62,32 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="36.0" y="281" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="46.0" y="294" class="t2">build</text>
 <text x="46.0" y="308" class="s3">builder (Neon)</text>
-<rect x="166.8" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
+<rect x="166.8" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="166.8" y="281" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
-<text x="176.8" y="294" class="t2">proof</text>
-<text x="176.8" y="308" class="s3">project commands</text>
+<text x="176.8" y="294" class="t2">harness diff</text>
+<text x="176.8" y="308" class="s3">vs base, first on each</text>
+<text x="176.8" y="320" class="s3">build + fix; 3 tries</text>
 <rect x="297.6" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="297.6" y="281" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
-<text x="307.6" y="294" class="t2">grade</text>
-<text x="307.6" y="308" class="s3">hidden key, fresh</text>
-<text x="307.6" y="320" class="s3">inputs, rule-id feedback</text>
+<text x="307.6" y="294" class="t2">proof</text>
+<text x="307.6" y="308" class="s3">project commands</text>
 <rect x="428.4" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="428.4" y="281" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
-<text x="438.4" y="294" class="t2">harness diff</text>
-<text x="438.4" y="308" class="s3">vs base after every</text>
-<text x="438.4" y="320" class="s3">build + fix; 3 tries</text>
+<text x="438.4" y="294" class="t2">grade</text>
+<text x="438.4" y="308" class="s3">hidden key, fresh</text>
+<text x="438.4" y="320" class="s3">inputs, rule-id feedback</text>
 <rect x="559.2" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="559.2" y="281" width="3.5" height="48" rx="1.5" fill="#2f6fdb"/>
 <text x="569.2" y="294" class="t2">sweep</text>
-<text x="569.2" y="308" class="s3">checkpoints audit</text>
-<text x="569.2" y="320" class="s3">(if configured)</text>
+<text x="569.2" y="308" class="s3">when a checkpoint</text>
+<text x="569.2" y="320" class="s3">contract applies</text>
 <text x="36" y="350" class="ph">JUDGE</text>
 <rect x="36.0" y="356" width="157.5" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="36.0" y="359" width="3.5" height="48" rx="1.5" fill="#2f6fdb"/>
 <text x="46.0" y="372" class="t2">integrity</text>
 <text x="46.0" y="386" class="s3">scan + other-family</text>
 <text x="46.0" y="398" class="s3">judge</text>
-<rect x="199.5" y="356" width="157.5" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
+<rect x="199.5" y="356" width="157.5" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="199.5" y="359" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="209.5" y="372" class="t2">review</text>
 <text x="209.5" y="386" class="s3">Sol; ≤3 rounds, then only</text>
@@ -111,17 +111,17 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="199.5" y="437" width="3.5" height="36" rx="1.5" fill="#0f9d8a"/>
 <text x="209.5" y="450" class="t2">ci_wait</text>
 <text x="209.5" y="464" class="s3">checks</text>
-<rect x="363.0" y="434" width="157.5" height="42" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
+<rect x="363.0" y="434" width="157.5" height="42" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="363.0" y="437" width="3.5" height="36" rx="1.5" fill="#0f9d8a"/>
 <text x="373.0" y="450" class="t2">merge</text>
-<text x="373.0" y="464" class="s3">gate receipts → merge</text>
+<text x="373.0" y="464" class="s3">gate checks receipts</text>
 <rect x="526.5" y="434" width="157.5" height="42" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="526.5" y="437" width="3.5" height="36" rx="1.5" fill="#0f9d8a"/>
 <text x="536.5" y="450" class="t2">report</text>
 <text x="536.5" y="464" class="s3">journal + report</text>
 <rect x="36" y="486" width="648" height="46" rx="6" fill="#f1f2f4" stroke="none" stroke-width="0"/>
-<text x="46" y="503" class="s3b">↺ grade / harness failures → builder fix turn (no review round). Review blockers → fix turn → proof, grade, harness again.</text>
-<text x="46" y="519" class="s3b">Split parts run one after another, each on the previous part&#x27;s merge. A misbehaving checker → resumable stop.</text>
+<text x="46" y="503" class="s3b">↺ harness / grade failures → builder fix turn (no review round). Review blockers → fix turn → harness, proof, grade again.</text>
+<text x="46" y="519" class="s3b">Split parts run one after another, each on the previous part&#x27;s merge. Harness is on by default; skipped if ruled not applicable.</text>
 <text x="50" y="566" class="lbi">INNER · BUILD LOOP (every edit, the starter&#x27;s check.py)</text>
 <rect x="50.0" y="576" width="119.2" height="42" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="50.0" y="579" width="3.5" height="36" rx="1.5" fill="#2f6fdb"/>
@@ -153,5 +153,5 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="113" y="698" width="12" height="12" rx="3" fill="#0f9d8a"/>
 <text x="131" y="708" class="lg">tstack (driver + gate)</text>
 <rect x="307" y="698" width="12" height="12" rx="3" fill="none" stroke="#d23c3c" stroke-width="1.5"/>
-<text x="325" y="708" class="lg">code gate (must pass)</text>
+<text x="325" y="708" class="lg">must pass (full send: leaves a receipt)</text>
 </svg>
