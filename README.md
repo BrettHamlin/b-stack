@@ -8,9 +8,13 @@ It started from Lauren Tan's talk [*All Code Is Slop (Except Mine)*](https://www
 
 ## The loops
 
-![Three nested loops: the build loop runs on every edit, the full-send loop takes a change from evidence to merge, and the correction loop turns an escaped mistake into a tested rule](.github/loops.svg)
+![Three nested loops: the build loop runs on every edit, the full-send driver takes a request to a merged PR, and the correction loop turns an escaped mistake into a tested rule](.github/loops.svg)
 
-The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop, full send, takes one change from evidence to a merged PR. The outer loop turns a mistake found twice into a rule with test cases on every platform. Colors show which repo owns a step: b-stack, or [tstack](https://github.com/BrettHamlin/tstack). The differential sweep is highlighted in yellow.
+The same loops as rings, read clockwise:
+
+![The three loops as concentric rings: build loop inside, full-send driver in the middle, correction loop outside](.github/loops-circles.svg)
+
+The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop is the full-send driver (`fullsend start` in [tstack](https://github.com/BrettHamlin/tstack)). Code runs each stage from request to merged PR, journals every stop so it can be resumed, and fills the roles in its `lock.json` with models. Steps that must pass are outlined in red in the first drawing and filled green in the second; in the full-send loop each leaves a receipt the merge gate checks. The outer loop is a separate workflow, run by hand for now: it turns a repeated mistake into a rule with test cases on each platform the rule claims. Colors show which repo owns a step.
 
 ## Using it
 

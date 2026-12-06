@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 904" width="820" height="904" role="img" aria-label="b-stack loops: the build loop inside the full-send driver loop inside the correction loop">
+<style>
+text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif}
+.t2{font-size:12px;font-weight:700;fill:#1c1c1c}
+.k{font-size:11px;font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;fill:#1c1c1c;font-weight:700}
+.s3{font-size:9.5px;fill:#3a3c41}
+.lg{font-size:12px;fill:#6b6b6b}
+.lb{font-size:12.5px;font-weight:700}
+</style>
+<rect width="820" height="904" rx="12" fill="#ffffff"/>
+<circle cx="410" cy="440" r="352" fill="none" stroke="#b03a7a" stroke-width="2.2" stroke-dasharray="7 5"/>
+<circle cx="410" cy="440" r="236" fill="none" stroke="#2f7fc2" stroke-width="2.2" stroke-dasharray="none"/>
+<circle cx="410" cy="440" r="108" fill="none" stroke="#c2742f" stroke-width="2.4" stroke-dasharray="none"/>
+<rect x="507.4" y="113.2" width="157.1" height="44" rx="9" fill="#f4f4f6" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="586.0" y="127.2" text-anchor="middle">1 repeated mistake</text>
+<text class="s3" x="586.0" y="140.2" text-anchor="middle">REVERT · ~3 same findings;</text>
+<text class="s3" x="586.0" y="152.2" text-anchor="middle">separate workflow, by hand</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(750.0,348.9) rotate(75.0)" fill="none" stroke="#b03a7a" stroke-width="2.2"/>
+<rect x="641.6" y="594.0" width="146.4" height="44" rx="9" fill="#f0d3bf" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="714.8" y="608.0" text-anchor="middle">2 route it</text>
+<text class="s3" x="714.8" y="621.0" text-anchor="middle">correction-loop: project</text>
+<text class="s3" x="714.8" y="633.0" text-anchor="middle">rule or universal</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(501.1,780.0) rotate(165.0)" fill="none" stroke="#b03a7a" stroke-width="2.2"/>
+<rect x="162.0" y="728.8" width="144.0" height="32" rx="9" fill="#f0d3bf" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="234.0" y="742.8" text-anchor="middle">3 new rule + cases</text>
+<text class="s3" x="234.0" y="755.8" text-anchor="middle">each platform it claims</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(70.0,531.1) rotate(255.0)" fill="none" stroke="#b03a7a" stroke-width="2.2"/>
+<rect x="43.7" y="248.0" width="123.0" height="32" rx="9" fill="#f0d3bf" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="105.2" y="262.0" text-anchor="middle">4 starter gates</text>
+<text class="s3" x="105.2" y="275.0" text-anchor="middle">every later project</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(318.9,100.0) rotate(345.0)" fill="none" stroke="#b03a7a" stroke-width="2.2"/>
+<rect x="336.8" y="182.0" width="146.4" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="410.0" y="196.0" text-anchor="middle">1 intake · issue</text>
+<text class="s3" x="410.0" y="209.0" text-anchor="middle">request → GitHub issue</text>
+<text class="s3" x="410.0" y="221.0" text-anchor="middle">preflight pins lock.json</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(482.9,215.6) rotate(18.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="467.5" y="227.1" width="162.4" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="548.7" y="241.1" text-anchor="middle">2 split</text>
+<text class="s3" x="548.7" y="254.1" text-anchor="middle">1–6 parts; if more than 1,</text>
+<text class="s3" x="548.7" y="266.1" text-anchor="middle">arbiter settles, child runs</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(600.9,301.3) rotate(54.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="571.9" y="345.1" width="125.0" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="634.4" y="359.1" text-anchor="middle">3 hidden key</text>
+<text class="s3" x="634.4" y="372.1" text-anchor="middle">2 families write it;</text>
+<text class="s3" x="634.4" y="384.1" text-anchor="middle">+ seeded harness</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(646.0,440.0) rotate(90.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="566.6" y="496.9" width="135.7" height="32" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="634.4" y="510.9" text-anchor="middle">4 build</text>
+<text class="s3" x="634.4" y="523.9" text-anchor="middle">builder: gemini-4-neon</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(600.9,578.7) rotate(126.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="478.2" y="608.9" width="141.1" height="44" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="548.7" y="622.9" text-anchor="middle">5 harness diff</text>
+<text class="s3" x="548.7" y="635.9" text-anchor="middle">vs base, if applicable;</text>
+<text class="s3" x="548.7" y="647.9" text-anchor="middle">failures → fix turn</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(482.9,664.4) rotate(162.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="339.5" y="654.0" width="141.1" height="44" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="410.0" y="668.0" text-anchor="middle">6 proof · grade</text>
+<text class="s3" x="410.0" y="681.0" text-anchor="middle">+ sweep if a checkpoint</text>
+<text class="s3" x="410.0" y="693.0" text-anchor="middle">contract applies</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(337.1,664.4) rotate(198.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="219.5" y="608.9" width="103.6" height="44" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="271.3" y="622.9" text-anchor="middle">7 integrity</text>
+<text class="s3" x="271.3" y="635.9" text-anchor="middle">test scan; judge</text>
+<text class="s3" x="271.3" y="647.9" text-anchor="middle">only if flagged</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(219.1,578.7) rotate(234.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="109.7" y="490.9" width="151.8" height="44" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="185.6" y="504.9" text-anchor="middle">8 review</text>
+<text class="s3" x="185.6" y="517.9" text-anchor="middle">Sol ≤3 rounds, then while</text>
+<text class="s3" x="185.6" y="529.9" text-anchor="middle">blockers fall; arbiter</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(174.0,440.0) rotate(270.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="112.4" y="351.1" width="146.4" height="32" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="185.6" y="365.1" text-anchor="middle">9 PR + CI</text>
+<text class="s3" x="185.6" y="378.1" text-anchor="middle">open PR, wait for checks</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(219.1,301.3) rotate(306.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="200.8" y="233.1" width="141.1" height="32" rx="9" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="271.3" y="247.1" text-anchor="middle">10 merge gate</text>
+<text class="s3" x="271.3" y="260.1" text-anchor="middle">checks receipts, merges</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(337.1,215.6) rotate(342.0)" fill="none" stroke="#2f7fc2" stroke-width="2.2"/>
+<rect x="360.9" y="316.0" width="98.2" height="32" rx="9" fill="#f4f4f6" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="410.0" y="330.0" text-anchor="middle">1 edit</text>
+<text class="s3" x="410.0" y="343.0" text-anchor="middle">AGENTS.md shape</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(464.0,346.5) rotate(30.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
+<rect x="459.5" y="370.0" width="88.0" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="503.5" y="384.0" text-anchor="middle">2 compiler</text>
+<text class="s3" x="503.5" y="397.0" text-anchor="middle">check.py · L1</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(518.0,440.0) rotate(90.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
+<rect x="445.5" y="478.0" width="116.0" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="503.5" y="492.0" text-anchor="middle">3 static gates</text>
+<text class="s3" x="503.5" y="505.0" text-anchor="middle">check.py · L2</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(464.0,533.5) rotate(150.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
+<rect x="366.2" y="532.0" width="87.5" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="410.0" y="546.0" text-anchor="middle">4 tests</text>
+<text class="s3" x="410.0" y="559.0" text-anchor="middle">check.py · L2</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(356.0,533.5) rotate(210.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
+<rect x="272.5" y="478.0" width="88.0" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="316.5" y="492.0" text-anchor="middle">5 journeys</text>
+<text class="s3" x="316.5" y="505.0" text-anchor="middle">verify · L3</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(302.0,440.0) rotate(270.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
+<rect x="258.5" y="370.0" width="116.0" height="32" rx="9" fill="#f0d3bf" stroke="#7a7a7a" stroke-width="0.9"/>
+<text class="k" x="316.5" y="384.0" text-anchor="middle">6 1-input diff</text>
+<text class="s3" x="316.5" y="397.0" text-anchor="middle">checkpoints · L3</text>
+<path d="M-5 -5 L5 0 L-5 5" transform="translate(356.0,346.5) rotate(330.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
+<circle cx="410" cy="440" r="40" fill="#ffffff" stroke="#9a9a9a"/>
+<text class="t2" x="410" y="438" text-anchor="middle">the request</text>
+<text class="s3" x="410" y="452" text-anchor="middle">to merged PR</text>
+<rect x="10" y="10" width="236" height="62" rx="10" fill="#ffffff" stroke="#2e2e2e" stroke-width="1.4"/>
+<text class="k" x="128" y="27" text-anchor="middle">0 set up, once</text>
+<text class="s3" x="128" y="43" text-anchor="middle">new-project: starter + check.py gates</text>
+<text class="s3" x="128" y="57" text-anchor="middle">checkpoints + generator (sweep inputs)</text>
+<rect x="584" y="10" width="226" height="62" rx="10" fill="#ffffff" stroke="#2e2e2e" stroke-width="1.4"/>
+<text class="k" x="697" y="25" text-anchor="middle">roles (tstack lock.json)</text>
+<text class="s3" x="697" y="38" text-anchor="middle">key writers: gpt-6.2-sol + gemini-4-neon</text>
+<text class="s3" x="697" y="51" text-anchor="middle">judge + reviewer: gpt-6.2-sol</text>
+<text class="s3" x="697" y="64" text-anchor="middle">fix_builder: opus · arbiter: fable</text>
+<text x="410" y="834" class="lb" fill="#c2742f" text-anchor="middle">● inner: BUILD LOOP (every edit) <tspan fill="#2f7fc2">● middle: FULL-SEND DRIVER (request → merge)</tspan></text>
+<text x="410" y="856" class="lb" fill="#b03a7a" text-anchor="middle">● outer: CORRECTION LOOP (escape → rule)</text>
+<rect x="190" y="876" width="26" height="13" rx="6.5" fill="#f0d3bf" stroke="#7a7a7a" stroke-width="1"/>
+<text x="224" y="886" class="lg">b-stack</text>
+<rect x="294.2" y="876" width="26" height="13" rx="6.5" fill="#e3d5ff" stroke="#7a7a7a" stroke-width="1"/>
+<text x="328.2" y="886" class="lg">tstack driver</text>
+<rect x="438.0" y="876" width="26" height="13" rx="6.5" fill="#d9efe9" stroke="#7a7a7a" stroke-width="1"/>
+<text x="472.0" y="886" class="lg">must pass (leaves a receipt)</text>
+</svg>
