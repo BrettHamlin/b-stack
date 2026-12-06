@@ -88,9 +88,9 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <text class="k" x="503.5" y="492.0" text-anchor="middle">3 static gates</text>
 <text class="s3" x="503.5" y="505.0" text-anchor="middle">check.py · L2</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(464.0,533.5) rotate(150.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
-<rect x="358.2" y="532.0" width="103.6" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
+<rect x="366.2" y="532.0" width="87.5" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="410.0" y="546.0" text-anchor="middle">4 tests</text>
-<text class="s3" x="410.0" y="559.0" text-anchor="middle">fail-before only</text>
+<text class="s3" x="410.0" y="559.0" text-anchor="middle">check.py · L2</text>
 <path d="M-5 -5 L5 0 L-5 5" transform="translate(356.0,533.5) rotate(210.0)" fill="none" stroke="#c2742f" stroke-width="2.2"/>
 <rect x="272.5" y="478.0" width="88.0" height="32" rx="9" fill="#d9efe9" stroke="#7a7a7a" stroke-width="0.9"/>
 <text class="k" x="316.5" y="492.0" text-anchor="middle">5 journeys</text>
