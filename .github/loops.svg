@@ -42,9 +42,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <text x="176.8" y="216" class="t2">preflight</text>
 <text x="176.8" y="230" class="s3">pin lock.json,</text>
 <text x="176.8" y="242" class="s3">check role families</text>
-<rect x="297.6" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1" stroke-dasharray="4 3"/>
-<rect x="297.6" y="200" width="124.8" height="54" rx="6" fill="none" stroke="#e08a00" stroke-width="1.6" stroke-dasharray="5 3"/>
-<rect x="297.6" y="203" width="3.5" height="48" rx="1.5" fill="#e08a00"/>
+<rect x="297.6" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
+<rect x="297.6" y="203" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="307.6" y="216" class="t2">split</text>
 <text x="307.6" y="230" class="s3">2 writers propose 1–6</text>
 <text x="307.6" y="242" class="s3">parts; arbiter settles</text>
@@ -53,9 +52,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <text x="438.4" y="216" class="t2">key</text>
 <text x="438.4" y="230" class="s3">2-family hidden</text>
 <text x="438.4" y="242" class="s3">answer key / oracles</text>
-<rect x="559.2" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1" stroke-dasharray="4 3"/>
-<rect x="559.2" y="200" width="124.8" height="54" rx="6" fill="none" stroke="#e08a00" stroke-width="1.6" stroke-dasharray="5 3"/>
-<rect x="559.2" y="203" width="3.5" height="48" rx="1.5" fill="#e08a00"/>
+<rect x="559.2" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
+<rect x="559.2" y="203" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="569.2" y="216" class="t2">+ harness</text>
 <text x="569.2" y="230" class="s3">seeded, hidden;</text>
 <text x="569.2" y="242" class="s3">allowed list agreed</text>
@@ -73,9 +71,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <text x="307.6" y="294" class="t2">grade</text>
 <text x="307.6" y="308" class="s3">hidden key, fresh</text>
 <text x="307.6" y="320" class="s3">inputs, rule-id feedback</text>
-<rect x="428.4" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4" stroke-dasharray="4 3"/>
-<rect x="428.4" y="278" width="124.8" height="54" rx="6" fill="none" stroke="#e08a00" stroke-width="1.6" stroke-dasharray="5 3"/>
-<rect x="428.4" y="281" width="3.5" height="48" rx="1.5" fill="#e08a00"/>
+<rect x="428.4" y="278" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
+<rect x="428.4" y="281" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="438.4" y="294" class="t2">harness diff</text>
 <text x="438.4" y="308" class="s3">vs base after every</text>
 <text x="438.4" y="320" class="s3">build + fix; 3 tries</text>
@@ -155,8 +152,6 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <text x="42" y="708" class="lg">b-stack</text>
 <rect x="113" y="698" width="12" height="12" rx="3" fill="#0f9d8a"/>
 <text x="131" y="708" class="lg">tstack (driver + gate)</text>
-<rect x="307" y="698" width="12" height="12" rx="3" fill="none" stroke="#e08a00" stroke-width="1.5" stroke-dasharray="3 2"/>
-<text x="325" y="708" class="lg">new in tstack PR #87</text>
-<rect x="487" y="698" width="12" height="12" rx="3" fill="none" stroke="#d23c3c" stroke-width="1.5"/>
-<text x="505" y="708" class="lg">code gate (must pass)</text>
+<rect x="307" y="698" width="12" height="12" rx="3" fill="none" stroke="#d23c3c" stroke-width="1.5"/>
+<text x="325" y="708" class="lg">code gate (must pass)</text>
 </svg>
