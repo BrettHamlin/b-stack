@@ -10,7 +10,11 @@ It started from Lauren Tan's talk [*All Code Is Slop (Except Mine)*](https://www
 
 ![Three nested loops: the build loop runs on every edit, the full-send driver takes a request to a merged PR, and the correction loop turns an escaped mistake into a tested rule](.github/loops.svg)
 
-The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop is the full-send driver (`fullsend start` in [tstack](https://github.com/BrettHamlin/tstack)). Code runs each stage from request to merged PR, models fill the roles in its `lock.json`, and the red-outlined steps are code gates whose receipts the merge needs. The outer loop turns a repeated mistake into a rule with test cases on every platform. Colors show which repo owns a step.
+The same loops as rings, read clockwise:
+
+![The three loops as concentric rings: build loop inside, full-send driver in the middle, correction loop outside](.github/loops-circles.svg)
+
+The inner loop runs on every edit, through each starter's `check.py` gates. The middle loop is the full-send driver (`fullsend start` in [tstack](https://github.com/BrettHamlin/tstack)). Code runs each stage from request to merged PR, models fill the roles in its `lock.json`, and the code gates (red outlines in the first drawing, green in the second) are the steps whose receipts the merge needs. The outer loop turns a repeated mistake into a rule with test cases on every platform. Colors show which repo owns a step.
 
 ## Using it
 
