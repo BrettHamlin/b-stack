@@ -9,7 +9,9 @@
   app, app-verify          the client in each Application class (app: the real one; app-verify: the fixture's, made
                            once per process), and the module links (`uses`) this needs
 
-Everything passes every gate as created. Then pass the client to the feature's model (the apps build it with
+Everything passes every gate as created, except perhaps the test budget: the four tests in platform/<name> are outside
+the feature modules, so they spend what the features' budgets leave (AGENTS.md); keep the ones that matter most. Then
+pass the client to the feature's model (the apps build it with
 rememberModel), write the model's tests with the fake, and add a Fixture for each setup a journey needs (the compiler
 makes <feature><Name>Setup say which setup it runs on). For a client that does something other than keep data (a sound,
 a clock), change the interface and the fakes to match, keeping the same places.
@@ -440,7 +442,8 @@ def main(argv: list[str]) -> int:
     print(f'Next: pass the client to the {f} model where each app\'s Activity builds it, e.g. in app\n'
           f'  rememberModel("{f}") {{ scope, saved -> {Feature}Model(services.{lower}, scope, saved) }}\n'
           f'and in app-verify with `app.{lower}(fixture, reset)`; write the model\'s tests with Memory{client}; add a '
-          f'Fixture ({enum_path}) for each {client}Setup a journey needs, mapped in {lower}Setup; then run '
+          f'Fixture ({enum_path}) for each {client}Setup a journey needs, mapped in {lower}Setup; keep the tests in '
+          f'platform/{name} that matter most (they spend what the features\' test budgets leave); then run '
           'python3 scripts/check.py.')
     return 0
 

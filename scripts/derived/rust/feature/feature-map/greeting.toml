@@ -1,6 +1,7 @@
 id = "greeting"
 summary = "Greet someone by name."
 modules = ["greeting"]
+behaviors = ["The greeting names the person it's given."]
 
 [[journeys]]
 name = "greeting_works"

@@ -1,0 +1,10 @@
+id = "no-such-module"
+module = "NoSuchModule"
+summary = "A map entry whose module isn't there, which would add budget with no tests in it."
+behaviors = ["Nothing: the module doesn't exist."]
+entry_points = ["None."]
+
+[[journeys]]
+test = "NoSuchModuleJourneys/testNothing"
+fixture = "standard"
+proves = "Nothing."

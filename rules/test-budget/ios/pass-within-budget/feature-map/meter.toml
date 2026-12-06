@@ -1,0 +1,15 @@
+id = "meter"
+module = "Meter"
+summary = "User taps Add and the count goes up by one, up to 99, and can reset it."
+behaviors = [
+    "Add counts up by one.",
+    "The count stops at 99.",
+    "Reset sets the count back to zero.",
+    "The count starts at zero.",
+]
+entry_points = ["The meter screen."]
+
+[[journeys]]
+test = "MeterJourneys/testAddsOne"
+fixture = "standard"
+proves = "The count goes up by one and stops at 99."

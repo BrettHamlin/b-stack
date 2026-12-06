@@ -9,7 +9,8 @@ Gates:
   arch      the package graph against the module shape (arch/shape.json), config files, suppression comments
   settings  the enforcement settings in effect (compiler, Effect diagnostics, lint, tests, workspace, CODEOWNERS)
             match arch/settings.json (scripts/settings.py)
-  tests     every unit and property test (vp test, the `unit` project); a skipped or todo test fails
+  tests     every unit and property test (vp test, the `unit` project); a skipped or todo test fails; then each
+            feature's tests and journeys against the budget its behaviors set (scripts/budget.py)
   verify    the feature map is complete, and every journey passes against the built app (scripts/verify.py)
 
 Before the gates, the locked packages are installed (pnpm install --frozen-lockfile) if anything changed. Each gate's
@@ -31,6 +32,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arch import findings as arch_findings  # noqa: E402
+from budget import check as budget_findings  # noqa: E402
 from handback import record_check, snapshot  # noqa: E402
 from settings import findings as settings_findings  # noqa: E402
 from tools import abort_active, defer_signals, handle_termination, install, node_env, reset_abort, run_group  # noqa: E402
@@ -104,7 +106,10 @@ def tests(env: dict) -> tuple[bool, str]:
     if skipped:
         return False, '\n'.join([output, '[tests-always-run] every test runs; these didn\'t:', *skipped,
                                  'If a test can\'t pass, fix the code or the test, or stop and report.'])
-    return ok, output
+    if not ok:
+        return ok, output
+    found = budget_findings(results)  # each feature's tests and journeys against its budget
+    return not found, '\n'.join(found)
 
 
 def gate(name: str, env: dict) -> tuple[bool, str]:

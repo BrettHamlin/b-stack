@@ -1,0 +1,8 @@
+id = "probe"
+summary = "Double a number."
+modules = ["probe"]
+behaviors = ["Doubling gives twice the number, and stops at the largest safe integer."]
+
+[[journeys]]
+name = "probe_works"
+proves = "The app doubles the number it's given."

@@ -6,6 +6,10 @@
 id = "notification-settings"
 module = "Settings"
 summary = "User turns notifications on or off. The choice is saved and survives a relaunch."
+behaviors = [
+    "Turning notifications on or off saves the choice, and it survives a relaunch.",
+    "When the save fails, the toggle goes back to its saved value and an error is shown.",
+]
 entry_points = ["Launch the app: notification settings is the first screen."]
 gotchas = [
     "A SwiftUI Toggle in a Form is a cell wrapping the switch. Tap the inner switch; tapping the cell's centre lands on the label and does nothing.",

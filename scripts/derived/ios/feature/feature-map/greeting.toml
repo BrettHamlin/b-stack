@@ -1,6 +1,7 @@
 id = "greeting"
 module = "Greeting"
 summary = "User types a name and is greeted by it."
+behaviors = ["Typing a name and tapping Greet shows the greeting for it."]
 entry_points = ["Launch the app: the greeting is the first screen."]
 
 [[journeys]]

@@ -141,6 +141,9 @@ fun {Name}Screen(state: {Name}State, send: ({Name}Action) -> Unit) {{
         Path(f'feature-map/{name}.toml'): f'''id = "{name}"
 summary = "Write what the {name} feature does for the user."
 modules = ["{name}"]
+# The behaviors agreed before any code, one line each: their count sets the test budget (AGENTS.md), and the
+# tests gate fails until they're listed.
+behaviors = []
 
 [[journeys]]
 name = "{name}Works"
@@ -173,6 +176,9 @@ def files_in_module(fid: str, module: str, package: str, ui: str, element: str) 
         Path(f'feature-map/{fid}.toml'): f'''id = "{fid}"
 summary = "Write what the {fid} feature does for the user."
 modules = ["{module}"]
+# The behaviors agreed before any code, one line each: their count sets the test budget (AGENTS.md), and the
+# tests gate fails until they're listed.
+behaviors = []
 
 [[journeys]]
 name = "{camel}Works"
@@ -234,8 +240,9 @@ def add_in_module(fid: str, module: str) -> int:
     ADAPTERS.write_text(adapters_text(journeys_in_code()))
     print('\n'.join(f'created {path}' for path in planned))
     print(f'updated {ADAPTERS.relative_to(ROOT)}')
-    print(f'Next: write the feature in features/{module} (its state and actions in {Module}Model), the test and the '
-          'journey, and what the map entry says it does; then run python3 scripts/check.py.')
+    print(f'Next: list its agreed behaviors in feature-map/{fid}.toml; write the feature in features/{module} (its '
+          f'state and actions in {Module}Model), the test and the journey, and what the map entry says it does; then run '
+          'python3 scripts/check.py.')
     return 0
 
 
@@ -288,7 +295,8 @@ def main(argv: list[str]) -> int:
     Name = name[0].upper() + name[1:]
     print(f'Next: show the feature in both apps (app/ and app-verify/), e.g.\n'
           f'  {Name}Route(rememberModel("{name}") {{ scope, saved -> {Name}Model(scope, saved) }})\n'
-          'then write the logic, the test and the journey, and run python3 scripts/check.py.')
+          f'then list its agreed behaviors in feature-map/{name}.toml, write the logic, the test and the journey, and run '
+          'python3 scripts/check.py.')
     return 0
 
 
