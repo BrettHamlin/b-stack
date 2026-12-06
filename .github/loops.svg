@@ -25,12 +25,12 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="365.0" y="62" width="160.5" height="48" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="365.0" y="65" width="3.5" height="42" rx="1.5" fill="#2f6fdb"/>
 <text x="375.0" y="78" class="t2">3 rule + cases</text>
-<text x="375.0" y="92" class="s3">rules/ catalog, every platform</text>
+<text x="375.0" y="92" class="s3">each platform it claims</text>
 <rect x="535.5" y="62" width="160.5" height="48" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
 <rect x="535.5" y="65" width="3.5" height="42" rx="1.5" fill="#2f6fdb"/>
 <text x="545.5" y="78" class="t2">4 starter gates</text>
 <text x="545.5" y="92" class="s3">every later project</text>
-<text x="36" y="150" class="lbm">MIDDLE · FULL-SEND LOOP (fullsend start: request → merged PR; stops only for owner decisions)</text>
+<text x="36" y="150" class="lbm">MIDDLE · FULL-SEND LOOP (fullsend start: request → merged PR; every stop is journaled and resumable)</text>
 <text x="36" y="168" class="lg">Code runs every stage and keeps a journal. Every stop can be resumed. Models only fill in the roles.</text>
 <text x="36" y="194" class="ph">PLAN</text>
 <rect x="36.0" y="200" width="124.8" height="54" rx="6" fill="#fafafa" stroke="#c9ccd1" stroke-width="1"/>
@@ -85,8 +85,8 @@ text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial
 <rect x="36.0" y="356" width="157.5" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="36.0" y="359" width="3.5" height="48" rx="1.5" fill="#2f6fdb"/>
 <text x="46.0" y="372" class="t2">integrity</text>
-<text x="46.0" y="386" class="s3">scan + other-family</text>
-<text x="46.0" y="398" class="s3">judge</text>
+<text x="46.0" y="386" class="s3">test scan; other-family</text>
+<text x="46.0" y="398" class="s3">judge only if flagged</text>
 <rect x="199.5" y="356" width="157.5" height="54" rx="6" fill="#fafafa" stroke="#d23c3c" stroke-width="1.4"/>
 <rect x="199.5" y="359" width="3.5" height="48" rx="1.5" fill="#0f9d8a"/>
 <text x="209.5" y="372" class="t2">review</text>
