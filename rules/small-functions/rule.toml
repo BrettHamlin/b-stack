@@ -11,7 +11,7 @@ swiftlint = "function_body_length (over 60 lines, comments and blank lines not c
 
 [rust]
 clippy = "too_many_lines (too-many-lines-threshold = 60 in clippy.toml; comments and blank lines not counted) and cognitive_complexity (cognitive-complexity-threshold = 10, clippy's cognitive complexity), deny, on every crate including tests; nothing is excluded."
-arch = "arch/checker: no #[clippy::cognitive_complexity = ...], which raises the cap for one function (clippy 1.99.0 honors it)."
+arch = "arch/checker: no #[clippy::cognitive_complexity = ...] (or the deprecated #[clippy::cyclomatic_complexity = ...]), which raises the cap for the item it is on, a function or every function in a module (clippy 1.99.0 honors it)."
 
 [typescript]
 lint = "eslint/max-lines-per-function (max 60, the whole function including its signature, blank lines and comments skipped) and eslint/complexity (max 10, oxlint's port of ESLint's count), errors, on everything the lint gate covers, tests included; excluded are only the lint gate's existing ignorePatterns (node_modules, dist, .build, .tools, arch/lint, scripts, apps/*/dist)."
