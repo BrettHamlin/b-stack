@@ -208,6 +208,15 @@ style:
       - value: 'kotlinx.coroutines.GlobalScope'
         reason: '[no-concurrency-escapes] GlobalScope work outlives everything. Launch in the scope you were given.'
 
+# small-functions: a function over 60 lines, or a cyclomatic complexity over 10, is an error.
+complexity:
+  LongMethod:
+    active: true
+    allowedLines: 60
+  CyclomaticComplexMethod:
+    active: true
+    allowedComplexity: 10
+
 bstack:
   NoForceCast:
     active: true

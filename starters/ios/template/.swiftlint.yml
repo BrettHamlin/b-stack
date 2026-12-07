@@ -5,7 +5,16 @@ only_rules:
   - force_try
   - force_cast
   - implicitly_unwrapped_optional
+  - function_body_length
+  - cyclomatic_complexity
   - custom_rules
+# small-functions: a body over 60 lines, or a cyclomatic complexity over 10, is an error.
+function_body_length:
+  warning: 60
+  error: 60
+cyclomatic_complexity:
+  warning: 10
+  error: 10
 custom_rules:
   no_suppressions:
     name: "no-suppressions"

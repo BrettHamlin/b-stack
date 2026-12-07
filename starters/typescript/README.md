@@ -55,7 +55,7 @@ This table is `template/arch/shape.json` (protected). `pnpm-workspace.yaml` list
 | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noPropertyAccessFromIndexSignature`, `noImplicitReturns`, `verbatimModuleSyntax`, `erasableSyntaxOnly` | `tsconfig.base.json` | T3 Code's settings plus a few more |
 | `lib: ["ES2024"]`, `types: []`, `rootDir: ${configDir}` | `tsconfig.base.json`, `arch/tsconfig/` | Logic has no I/O to call; no package can import another's files by path |
 | About 90 Effect diagnostics as errors | `tsconfig.effect.json` | Services must be provided; no global Date, timers, fetch or console in Effect code; Node built-ins through Effect's services |
-| Type-aware oxlint: `no-explicit-any`, `no-non-null-assertion`, `consistent-type-assertions` (never), `no-unsafe-*`, `switch-exhaustiveness-check`, `no-floating-promises`, `no-misused-promises`, `no-deprecated`, raw timers banned | `vite.config.ts` | Errors, with `--deny-warnings` |
+| Type-aware oxlint: `no-explicit-any`, `no-non-null-assertion`, `consistent-type-assertions` (never), `no-unsafe-*`, `switch-exhaustiveness-check`, `no-floating-promises`, `no-misused-promises`, `no-deprecated`, raw timers banned, `max-lines-per-function` (60) and `complexity` (10) | `vite.config.ts` | Errors, with `--deny-warnings` |
 | `hoist: false`, `publicHoistPattern: []` | `pnpm-workspace.yaml` | An undeclared package can't be imported |
 | `retry: 0`, `allowOnly: false`, fake timers | `vite.config.ts` | Flaky tests are fixed, not retried (T3 Code's settings) |
 | Sandboxed renderer: `contextIsolation`, `sandbox`, no `nodeIntegration` | `apps/desktop/src/main.ts` | The page can't reach Node.js |

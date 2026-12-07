@@ -1,0 +1,4 @@
+expect = "fail"
+enforced_by = "arch"
+uses_example = false
+diagnostic = "[small-functions] crates/features/probe/src/lib.rs:2:1: `#[clippy::cognitive_complexity = ...]` raises clippy's complexity cap for the item it is on"

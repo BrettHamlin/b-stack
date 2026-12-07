@@ -1,0 +1,4 @@
+expect = "fail"
+enforced_by = "lint"
+uses_example = false
+diagnostic = "eslint(complexity): function has a complexity of 13. Maximum allowed is 10."
