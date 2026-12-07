@@ -63,38 +63,54 @@ export interface Screen {
 
 const find = (page: Page, id: UiId): Locator => page.getByTestId(id.value);
 
+const killPid = (pid: number): void => {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already exited.
+  }
+};
+
+/** The pid on a `ps -o pid=,command=` line whose environment carries `tagged`, or undefined. */
+const taggedPsPid = (line: string, tagged: RegExp): number | undefined => {
+  const trimmed = line.trim();
+  const space = trimmed.indexOf(" ");
+  if (space <= 0) return undefined;
+  const pid = Number.parseInt(trimmed.slice(0, space), 10);
+  const rest = trimmed.slice(space + 1);
+  return pid > 1 && pid !== process.pid && tagged.test(rest) ? pid : undefined;
+};
+
+const killTaggedDarwin = (marker: string, uid: number): void => {
+  const res = NodeChild.spawnSync("/bin/ps", ["-E", "-u", String(uid), "-ww", "-o", "pid=,command="], {
+    encoding: "utf8",
+  });
+  for (const line of (res.stdout ?? "").split("\n")) {
+    const pid = taggedPsPid(line, new RegExp(`(?:^|\\s)${marker}(?:\\s|$)`));
+    if (pid !== undefined) killPid(pid);
+  }
+};
+
+const killTaggedLinux = (marker: string): void => {
+  for (const name of NodeFsSync.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number.parseInt(name, 10);
+    if (pid <= 1 || pid === process.pid) continue;
+    try {
+      const entries = NodeFsSync.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+      if (entries.includes(marker)) process.kill(pid, "SIGKILL");
+    } catch {
+      // Unreadable or already exited.
+    }
+  }
+};
+
 const killTaggedDescendants = (launchId: string): void => {
   const marker = `BSTACK_LAUNCH_ID=${launchId}`;
   if (process.platform === "darwin" && process.getuid !== undefined) {
-    const res = NodeChild.spawnSync("/bin/ps", ["-E", "-u", String(process.getuid()), "-ww", "-o", "pid=,command="], {
-      encoding: "utf8",
-    });
-    for (const line of (res.stdout ?? "").split("\n")) {
-      const trimmed = line.trim();
-      const space = trimmed.indexOf(" ");
-      if (space <= 0) continue;
-      const pid = Number.parseInt(trimmed.slice(0, space), 10);
-      const rest = trimmed.slice(space + 1);
-      if (pid > 1 && pid !== process.pid && new RegExp(`(?:^|\\s)${marker}(?:\\s|$)`).test(rest)) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // Already exited.
-        }
-      }
-    }
+    killTaggedDarwin(marker, process.getuid());
   } else if (process.platform === "linux") {
-    for (const name of NodeFsSync.readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
-      const pid = Number.parseInt(name, 10);
-      if (pid <= 1 || pid === process.pid) continue;
-      try {
-        const entries = NodeFsSync.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
-        if (entries.includes(marker)) process.kill(pid, "SIGKILL");
-      } catch {
-        // Unreadable or already exited.
-      }
-    }
+    killTaggedLinux(marker);
   }
 };
 

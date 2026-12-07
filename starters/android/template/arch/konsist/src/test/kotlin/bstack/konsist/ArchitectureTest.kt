@@ -52,27 +52,47 @@ class ArchitectureTest {
         val out = StringBuilder(text)
         var i = 0
         while (i < text.length) {
-            when {
-                text.startsWith("//", i) -> while (i < text.length && text[i] != '\n') out[i++] = ' '
-                text.startsWith("/*", i) -> {
-                    val end = text.indexOf("*/", i + 2).let { if (it < 0) text.length else it + 2 }
-                    while (i < end) { if (text[i] != '\n') out[i] = ' '; i++ }
-                }
-                text[i] == '"' -> {
-                    val triple = text.startsWith("\"\"\"", i)
-                    val close = if (triple) "\"\"\"" else "\""
-                    i += close.length
-                    while (i < text.length && !text.startsWith(close, i)) {
-                        if (!triple && text[i] == '\\') { out[i] = ' '; i++ }
-                        if (i < text.length && text[i] != '\n') out[i] = ' '
-                        i++
-                    }
-                    i += close.length
-                }
-                else -> i++
+            i = when {
+                text.startsWith("//", i) -> blankLineComment(text, out, i)
+                text.startsWith("/*", i) -> blankBlockComment(text, out, i)
+                text[i] == '"' -> blankString(text, out, i)
+                else -> i + 1
             }
         }
         return out.toString()
+    }
+
+    /** Blanks the `//` comment at [start] in [out], up to the end of its line; returns the offset after it. */
+    private fun blankLineComment(text: String, out: StringBuilder, start: Int): Int {
+        var i = start
+        while (i < text.length && text[i] != '\n') out[i++] = ' '
+        return i
+    }
+
+    /** Blanks the block comment at [start] in [out], keeping its line breaks; returns the offset after it. */
+    private fun blankBlockComment(text: String, out: StringBuilder, start: Int): Int {
+        val end = blockCommentEnd(text, start)
+        var i = start
+        while (i < end) { if (text[i] != '\n') out[i] = ' '; i++ }
+        return i
+    }
+
+    /** The offset after the block comment at [start] (or the end). */
+    private fun blockCommentEnd(text: String, start: Int): Int =
+        text.indexOf("*/", start + 2).let { if (it < 0) text.length else it + 2 }
+
+    /** Blanks the contents of the string or raw string at [start] in [out], keeping its quotes and line breaks;
+     * returns the offset after it. */
+    private fun blankString(text: String, out: StringBuilder, start: Int): Int {
+        val triple = text.startsWith("\"\"\"", start)
+        val close = if (triple) "\"\"\"" else "\""
+        var i = start + close.length
+        while (i < text.length && !text.startsWith(close, i)) {
+            if (!triple && text[i] == '\\') { out[i] = ' '; i++ }
+            if (i < text.length && text[i] != '\n') out[i] = ' '
+            i++
+        }
+        return i + close.length
     }
 
     private fun line(text: String, offset: Int) = text.substring(0, offset).count { it == '\n' } + 1
@@ -318,30 +338,71 @@ class ArchitectureTest {
             file.properties(includeNested = false).filter { it.isTopLevel && it.isVar }.forEach {
                 found += "${source.relative}: top-level `var ${it.name}`"
             }
-            file.objects(includeNested = true).forEach { obj ->
-                obj.properties(includeNested = false).filter { it.isVar }.forEach {
-                    found += "${source.relative}: `var ${it.name}` in object ${obj.name}"
-                }
-                val parents = obj.parents().map { it.name.substringBefore('<').trim().substringAfterLast('.') }
-                // A sealed type's case: a data object whose parents are sealed types declared in the same module.
-                val sealedCase = obj.hasDataModifier && parents.isNotEmpty() && parents.all { parent ->
-                    val declared = Regex("""\bsealed\s+(?:interface|class)\s+${Regex.escape(parent)}\b""")
-                    main.any { it.module == source.module && declared.containsMatchIn(it.text) }
-                }
-                val uiIds = obj.name.endsWith("Ui") && source.role == "api" && parents.isEmpty()
-                val name = if (obj.hasCompanionModifier) "companion object of ${outerName(obj)}" else "object ${obj.name}"
-                if (!sealedCase && !uiIds && parents.isNotEmpty()) {
-                    found += "${source.relative}: $name implements ${parents.joinToString()}, so it is a singleton " +
-                        "service (a sealed type's case is a `data object`, its sealed type in the same module)"
-                }
-                obj.properties(includeNested = false)
-                    .filterNot { it.hasConstModifier }
-                    .filterNot { uiIds && (Regex("""=\s*UiId\s*\(""").containsMatchIn(it.text) || computed(it.text)) }
-                    .filterNot { sealedCase && it.hasOverrideModifier && (literal(it.text) || computed(it.text)) }
-                    .filterNot { obj.hasCompanionModifier && (it.hasPrivateModifier || ownValue(obj, it.text) || computed(it.text)) }
-                    .forEach { found += "${source.relative}: $name holds `val ${it.name}`, a global" }
-            }
+            file.objects(includeNested = true).forEach { obj -> found += objectGlobals(source, obj, main) }
         }
+        found += mutableHolders(main)
+        found += matches(main.filter { it.role != "core-ui" }, Regex("""\b(staticCompositionLocalOf|compositionLocalOf)\b""")) {
+            "`${it.value}` is a service locator"
+        }
+        check(found.map {
+            "[explicit-dependencies] $it. Pass dependencies in through constructors and function parameters; " +
+                "app and app-verify compose them. If shared state seems necessary, stop and report."
+        })
+    }
+
+    /** What makes [obj] in [source] global state: its `var`s, a service it implements, the values it holds. */
+    private fun objectGlobals(
+        source: Source,
+        obj: com.lemonappdev.konsist.api.declaration.KoObjectDeclaration,
+        main: List<Source>,
+    ): List<String> {
+        val found = mutableListOf<String>()
+        obj.properties(includeNested = false).filter { it.isVar }.forEach {
+            found += "${source.relative}: `var ${it.name}` in object ${obj.name}"
+        }
+        val parents = obj.parents().map { it.name.substringBefore('<').trim().substringAfterLast('.') }
+        val sealedCase = sealedCase(source, obj, parents, main)
+        val uiIds = obj.name.endsWith("Ui") && source.role == "api" && parents.isEmpty()
+        val name = if (obj.hasCompanionModifier) "companion object of ${outerName(obj)}" else "object ${obj.name}"
+        if (!sealedCase && !uiIds && parents.isNotEmpty()) {
+            found += "${source.relative}: $name implements ${parents.joinToString()}, so it is a singleton " +
+                "service (a sealed type's case is a `data object`, its sealed type in the same module)"
+        }
+        globalValues(obj, uiIds, sealedCase).forEach { found += "${source.relative}: $name holds `val ${it.name}`, a global" }
+        return found
+    }
+
+    /** A sealed type's case: a data object whose parents are sealed types declared in the same module. */
+    private fun sealedCase(
+        source: Source,
+        obj: com.lemonappdev.konsist.api.declaration.KoObjectDeclaration,
+        parents: List<String>,
+        main: List<Source>,
+    ): Boolean = obj.hasDataModifier && parents.isNotEmpty() && parents.all { parent ->
+        val declared = Regex("""\bsealed\s+(?:interface|class)\s+${Regex.escape(parent)}\b""")
+        main.any { it.module == source.module && declared.containsMatchIn(it.text) }
+    }
+
+    /** The properties of [obj] that hold a global, not a constant, a UI id, a case's data or a companion's own value. */
+    private fun globalValues(
+        obj: com.lemonappdev.konsist.api.declaration.KoObjectDeclaration,
+        uiIds: Boolean,
+        sealedCase: Boolean,
+    ) = obj.properties(includeNested = false)
+        .filterNot { it.hasConstModifier }
+        .filterNot { uiIds && (Regex("""=\s*UiId\s*\(""").containsMatchIn(it.text) || computed(it.text)) }
+        .filterNot { sealedCase && it.hasOverrideModifier && (literal(it.text) || computed(it.text)) }
+        .filterNot { obj.hasCompanionModifier && companionConstant(obj, it) }
+
+    /** A companion's property that isn't shared state: private, its class's own value, or computed. */
+    private fun companionConstant(
+        obj: com.lemonappdev.konsist.api.declaration.KoObjectDeclaration,
+        property: com.lemonappdev.konsist.api.declaration.KoPropertyDeclaration,
+    ): Boolean = property.hasPrivateModifier || ownValue(obj, property.text) || computed(property.text)
+
+    /** Top-level properties and object properties in [main] that hold mutable state or a lazy service. */
+    private fun mutableHolders(main: List<Source>): List<String> {
+        val found = mutableListOf<String>()
         val holders = Regex("""\b(mutableListOf|mutableMapOf|mutableSetOf|mutableStateOf|MutableStateFlow|MutableSharedFlow|ArrayList|HashMap|HashSet|AtomicInteger|AtomicLong|AtomicReference)\s*[(<]|\bby\s+lazy\b""")
         main.forEach { source ->
             source.file.properties(includeNested = false).filter { it.isTopLevel }.forEach { property ->
@@ -355,13 +416,7 @@ class ArchitectureTest {
                 }
             }
         }
-        found += matches(main.filter { it.role != "core-ui" }, Regex("""\b(staticCompositionLocalOf|compositionLocalOf)\b""")) {
-            "`${it.value}` is a service locator"
-        }
-        check(found.map {
-            "[explicit-dependencies] $it. Pass dependencies in through constructors and function parameters; " +
-                "app and app-verify compose them. If shared state seems necessary, stop and report."
-        })
+        return found
     }
 
     private fun outerName(obj: com.lemonappdev.konsist.api.declaration.KoObjectDeclaration): String =
@@ -388,27 +443,35 @@ class ArchitectureTest {
         val start = Regex("""\b(val|var)\b""").find(code)?.range?.first ?: 0 // the property itself, not its KDoc
         var i = start
         while (i < text.length) {
-            when {
-                text.startsWith("//", i) -> i = text.indexOf('\n', i).let { if (it < 0) text.length else it }
-                text.startsWith("/*", i) -> i = text.indexOf("*/", i + 2).let { if (it < 0) text.length else it + 2 }
-                text.startsWith("\"\"\"", i) -> { // a raw string: every ${ is a template
-                    val end = text.indexOf("\"\"\"", i + 3).let { if (it < 0) text.length else it }
-                    if ("\${" in text.substring(i + 3, end)) return true
-                    i = end + 3
-                }
-                text[i] == '"' -> { // a string: ${ is a template unless the $ itself is escaped
-                    i++
-                    while (i < text.length && text[i] != '"') {
-                        if (text[i] == '\\') { i += 2; continue }
-                        if (text.startsWith("\${", i)) return true
-                        i++
-                    }
-                    i++
-                }
-                else -> i++
+            i = when {
+                text.startsWith("//", i) -> lineEnd(text, i)
+                text.startsWith("/*", i) -> blockCommentEnd(text, i)
+                text.startsWith("\"\"\"", i) -> rawStringEnd(text, i) ?: return true
+                text[i] == '"' -> stringEnd(text, i) ?: return true
+                else -> i + 1
             }
         }
         return false
+    }
+
+    /** The offset of the line break after [start] (or the end). */
+    private fun lineEnd(text: String, start: Int): Int = text.indexOf('\n', start).let { if (it < 0) text.length else it }
+
+    /** The offset after the raw string at [start], or null if it has a template (in a raw string every ${ is one). */
+    private fun rawStringEnd(text: String, start: Int): Int? {
+        val end = text.indexOf("\"\"\"", start + 3).let { if (it < 0) text.length else it }
+        return if ("\${" in text.substring(start + 3, end)) null else end + 3
+    }
+
+    /** The offset after the string at [start], or null if it has a template (${ unless the $ itself is escaped). */
+    private fun stringEnd(text: String, start: Int): Int? {
+        var i = start + 1
+        while (i < text.length && text[i] != '"') {
+            if (text[i] == '\\') { i += 2; continue }
+            if (text.startsWith("\${", i)) return null
+            i++
+        }
+        return i + 1
     }
 
     /** A property's text from `val`/`var` on: annotations, KDoc and comments before it dropped. */
@@ -536,42 +599,9 @@ class ArchitectureTest {
                 "assertEquals(expected, actual), and consume every state with assertEquals(<state>, awaitItem()) " +
                 "inside test { }. If the whole value can't be pinned down, stop and report."
         }
-        tests.forEach { source ->
-            val code = code(source.text)
-            Regex("""(?:\bthis\.)?\bawaitItem\s*\(\s*\)""").findAll(code).forEach { call ->
-                val before = code.substring(0, call.range.first).trimEnd().removeSuffix("this.").trimEnd()
-                val after = code.substring(call.range.last + 1).trimStart()
-                val asActual = before.endsWith(",") || Regex("""\bactual\s*=$""").containsMatchIn(before)
-                val wholeArgument = asActual && (after.startsWith(",") || after.startsWith(")"))
-                if (enclosingCall(code, call.range.first) != "assertEquals" || !wholeArgument) {
-                    found += "${source.relative}:${line(code, call.range.first)}: [exhaustive-tests] every awaitItem() " +
-                        "is the whole actual value of an assertEquals (`assertEquals(<whole state>, awaitItem())`), so " +
-                        "each state the flow emits is checked whole."
-                }
-            }
-        }
-        val projections = Regex("""\.\s*(size|length|count|isEmpty|isNotEmpty|isNullOrEmpty|contains\w*|any|all|none|filter\w*|map\w*|flatMap\w*|groupBy|groupingBy|eachCount|associate\w*|sumOf|partition)\b""")
-        tests.forEach { source ->
-            val code = code(source.text)
-            Regex("""\bassertEquals\s*(?:<[^()]*>)?\s*\(""").findAll(code).forEach { call ->
-                val actual = actualArgument(code, call.range.last + 1) ?: return@forEach
-                val projection = projections.find(topLevel(actual)) ?: return@forEach
-                found += "${source.relative}:${line(code, call.range.first)}: [exhaustive-tests] the actual value is " +
-                    "`.${projection.groupValues[1]}` of something, a projection: a change in what it counts, drops or " +
-                    "maps away passes. Assert the whole value (`assertEquals(<whole expected value>, value)`), or a " +
-                    "property test of the whole value against a model of the spec."
-            }
-        }
-        files.filter { it.role == "logic" && !it.test }.forEach { source ->
-            source.file.classes(includeNested = true).forEach { cls ->
-                cls.properties(includeNested = false)
-                    .filter { !it.hasPrivateModifier && !it.hasInternalModifier && it.name != "state" && exposesStateFlow(it.text) }
-                    .forEach {
-                        found += "${source.relative}: [exhaustive-tests] ${cls.name}.${it.name}: a model exposes its " +
-                            "state as `val state: StateFlow<...>`, the one name tests read it by (state.test { })."
-                    }
-            }
-        }
+        found += awaitItemsNotWhole(tests)
+        found += projectedActuals(tests)
+        found += stateFlowsNotNamedState()
         found += matches(
             tests.filter { it.role == "logic" },
             Regex("""\bstate\s*\.\s*(let|run|apply|also|takeIf|takeUnless|onEach|replayCache)\b|\bwith\s*\([^()]*\bstate\s*\)"""),
@@ -587,6 +617,60 @@ class ArchitectureTest {
                 "state.${it.groupValues[1]}, so every state it emits is asserted."
         }
         check(found)
+    }
+
+    /** Each awaitItem() in [tests] that isn't the whole actual value of an assertEquals. */
+    private fun awaitItemsNotWhole(tests: List<Source>): List<String> {
+        val found = mutableListOf<String>()
+        tests.forEach { source ->
+            val code = code(source.text)
+            Regex("""(?:\bthis\.)?\bawaitItem\s*\(\s*\)""").findAll(code).forEach { call ->
+                val before = code.substring(0, call.range.first).trimEnd().removeSuffix("this.").trimEnd()
+                val after = code.substring(call.range.last + 1).trimStart()
+                val asActual = before.endsWith(",") || Regex("""\bactual\s*=$""").containsMatchIn(before)
+                val wholeArgument = asActual && (after.startsWith(",") || after.startsWith(")"))
+                if (enclosingCall(code, call.range.first) != "assertEquals" || !wholeArgument) {
+                    found += "${source.relative}:${line(code, call.range.first)}: [exhaustive-tests] every awaitItem() " +
+                        "is the whole actual value of an assertEquals (`assertEquals(<whole state>, awaitItem())`), so " +
+                        "each state the flow emits is checked whole."
+                }
+            }
+        }
+        return found
+    }
+
+    /** Each assertEquals in [tests] whose actual value is a projection (`.size`, `.map { }`, ...) of something. */
+    private fun projectedActuals(tests: List<Source>): List<String> {
+        val found = mutableListOf<String>()
+        val projections = Regex("""\.\s*(size|length|count|isEmpty|isNotEmpty|isNullOrEmpty|contains\w*|any|all|none|filter\w*|map\w*|flatMap\w*|groupBy|groupingBy|eachCount|associate\w*|sumOf|partition)\b""")
+        tests.forEach { source ->
+            val code = code(source.text)
+            Regex("""\bassertEquals\s*(?:<[^()]*>)?\s*\(""").findAll(code).forEach { call ->
+                val actual = actualArgument(code, call.range.last + 1) ?: return@forEach
+                val projection = projections.find(topLevel(actual)) ?: return@forEach
+                found += "${source.relative}:${line(code, call.range.first)}: [exhaustive-tests] the actual value is " +
+                    "`.${projection.groupValues[1]}` of something, a projection: a change in what it counts, drops or " +
+                    "maps away passes. Assert the whole value (`assertEquals(<whole expected value>, value)`), or a " +
+                    "property test of the whole value against a model of the spec."
+            }
+        }
+        return found
+    }
+
+    /** Each public StateFlow a model exposes under a name other than `state`. */
+    private fun stateFlowsNotNamedState(): List<String> {
+        val found = mutableListOf<String>()
+        files.filter { it.role == "logic" && !it.test }.forEach { source ->
+            source.file.classes(includeNested = true).forEach { cls ->
+                cls.properties(includeNested = false)
+                    .filter { !it.hasPrivateModifier && !it.hasInternalModifier && it.name != "state" && exposesStateFlow(it.text) }
+                    .forEach {
+                        found += "${source.relative}: [exhaustive-tests] ${cls.name}.${it.name}: a model exposes its " +
+                            "state as `val state: StateFlow<...>`, the one name tests read it by (state.test { })."
+                    }
+            }
+        }
+        return found
     }
 
     @Test
@@ -644,19 +728,28 @@ class ArchitectureTest {
 
     /** The offset of the lambda's `{` after `test` at [from]: past optional arguments (`test(timeout = ...)`), or null. */
     private fun lambdaAfter(code: String, from: Int): Int? {
+        var i = skipWhitespace(code, from)
+        if (i < code.length && code[i] == '(') i = skipWhitespace(code, closingParenthesis(code, i) + 1)
+        return if (i < code.length && code[i] == '{') i else null
+    }
+
+    /** The offset of the first non-whitespace character at or after [from] (or the end). */
+    private fun skipWhitespace(code: String, from: Int): Int {
         var i = from
         while (i < code.length && code[i].isWhitespace()) i++
-        if (i < code.length && code[i] == '(') {
-            var depth = 0
-            while (i < code.length) {
-                if (code[i] == '(') depth++
-                if (code[i] == ')' && --depth == 0) break
-                i++
-            }
+        return i
+    }
+
+    /** The offset of the `)` closing the `(` at [open] in [code] (or the end). */
+    private fun closingParenthesis(code: String, open: Int): Int {
+        var depth = 0
+        var i = open
+        while (i < code.length) {
+            if (code[i] == '(') depth++
+            if (code[i] == ')' && --depth == 0) break
             i++
-            while (i < code.length && code[i].isWhitespace()) i++
         }
-        return if (i < code.length && code[i] == '{') i else null
+        return i
     }
 
     /** The offset of the `}` closing the `{` at [open] in [code] (or the end). */
@@ -724,27 +817,42 @@ class ArchitectureTest {
     /** The actual argument of the call whose arguments start at [start] (just after its `(`): the one named
      * `actual =`, else the second positional one. Null if there is none. */
     private fun actualArgument(code: String, start: Int): String? {
+        val arguments = arguments(code, start)
+        val named = arguments.firstOrNull { Regex("""^\s*actual\s*=""").containsMatchIn(it) }
+        return named?.substringAfter('=') ?: arguments.filterNot { Regex("""^\s*\w+\s*=[^=]""").containsMatchIn(it) }.getOrNull(1)
+    }
+
+    /** The arguments of the call whose arguments start at [start] (just after its `(`), split at its top-level commas. */
+    private fun arguments(code: String, start: Int): List<String> {
         val arguments = mutableListOf<String>()
         var depth = 0
         var angles = 0 // type arguments (`mapOf<String, Int>()`), whose commas don't split arguments
         var from = start
         var i = start
-        val typeArguments = Regex("""^<[\w\s,.<>?*]*>""")
         while (i < code.length) {
             val c = code[i]
-            when {
-                c == '(' || c == '[' || c == '{' -> depth++
-                c == '<' && i > 0 && code[i - 1].isLetterOrDigit() && typeArguments.containsMatchIn(code.substring(i)) -> angles++
-                c == '>' && angles > 0 && code[i - 1] != '-' -> angles--
-                (c == ')' || c == ']' || c == '}') && depth == 0 -> { arguments += code.substring(from, i); break }
-                c == ')' || c == ']' || c == '}' -> depth--
-                c == ',' && depth == 0 && angles == 0 -> { arguments += code.substring(from, i); from = i + 1 }
+            when (c) {
+                '(', '[', '{' -> depth++
+                '<', '>' -> angles += angleChange(code, i, angles)
+                ')', ']', '}' -> if (depth-- == 0) { arguments += code.substring(from, i); break }
+                ',' -> if (depth == 0 && angles == 0) { arguments += code.substring(from, i); from = i + 1 }
             }
             i++
         }
-        val named = arguments.firstOrNull { Regex("""^\s*actual\s*=""").containsMatchIn(it) }
-        return named?.substringAfter('=') ?: arguments.filterNot { Regex("""^\s*\w+\s*=[^=]""").containsMatchIn(it) }.getOrNull(1)
+        return arguments
     }
+
+    /** +1 if the `<` at [i] opens type arguments, -1 if the `>` at [i] closes them ([angles] open), else 0. */
+    private fun angleChange(code: String, i: Int, angles: Int): Int {
+        val c = code[i]
+        return when {
+            c == '<' && i > 0 && code[i - 1].isLetterOrDigit() && TYPE_ARGUMENTS.containsMatchIn(code.substring(i)) -> 1
+            c == '>' && angles > 0 && code[i - 1] != '-' -> -1
+            else -> 0
+        }
+    }
+
+    private val TYPE_ARGUMENTS = Regex("""^<[\w\s,.<>?*]*>""")
 
     /** [text] with what's inside its brackets, parentheses and lambdas blanked: the call chain at the top level only. */
     private fun topLevel(text: String): String {
