@@ -257,9 +257,10 @@ fn has_final_else(expr_if: &syn::ExprIf) -> bool {
 }
 
 const LINT_LEVELS: [&str; 3] = ["allow", "expect", "warn"];
-/// Clippy's tool attributes that raise a lint's threshold for one item (`cyclomatic_complexity` is the old name).
+/// Clippy's tool attributes that raise a lint's threshold for the item they are on, a function or a whole module
+/// (`cyclomatic_complexity` is the deprecated spelling, refused too).
 const THRESHOLD_ATTRS: [&str; 2] = ["cognitive_complexity", "cyclomatic_complexity"];
-const THRESHOLD: &str = "raises clippy's complexity cap for one function. Split the function instead; if it can't be split, stop and report. Only the owner changes thresholds (clippy.toml).";
+const THRESHOLD: &str = "raises clippy's complexity cap for the item it is on (a function, or every function in a module). Split the function instead; if it can't be split, stop and report. Only the owner changes thresholds (clippy.toml).";
 
 fn is_threshold_attr(path: &syn::Path) -> bool {
     path.segments.len() == 2
