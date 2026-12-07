@@ -1,0 +1,5 @@
+expect = "fail"
+enforced_by = "detekt"
+uses_example = false
+diagnostic = "The function accumulate is too long (68). The maximum length is 60. [LongMethod]"
+adds_targets = ["probe"]

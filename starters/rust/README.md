@@ -49,8 +49,9 @@ to remove `crates/platform/*` from the root `Cargo.toml`. No third-party crates 
 |---|---|---|
 | `unsafe_code = "forbid"` | `Cargo.toml` workspace lints | No unsafe code, and no attribute can lower it; thread safety can't be bypassed |
 | `deprecated = "deny"`, `RUSTFLAGS=-D warnings` | `Cargo.toml`, `scripts/tools.py` | Retired APIs and every other warning fail the build |
-| Clippy: `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `as_conversions`, `wildcard_enum_match_arm`, `allow_attributes`, `disallowed_methods`, `dbg_macro`, `exit`, `mem_forget` | `Cargo.toml` workspace lints | Denied outside tests (`clippy.toml` allows unwrap, expect, panic and indexing in tests) |
+| Clippy: `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `as_conversions`, `wildcard_enum_match_arm`, `allow_attributes`, `disallowed_methods`, `dbg_macro`, `exit`, `mem_forget`, `too_many_lines`, `cognitive_complexity` | `Cargo.toml` workspace lints | Denied (`clippy.toml` allows unwrap, expect, panic and indexing in tests; the rest apply there too) |
 | `disallowed-methods` | `clippy.toml` | `std::thread::sleep` banned, with the reason |
+| `too-many-lines-threshold = 60`, `cognitive-complexity-threshold = 10` | `clippy.toml` | Caps for `too_many_lines` and `cognitive_complexity`, tests included |
 | `CLIPPY_CONF_DIR` = the project root | `scripts/tools.py` | Every crate gets the root `clippy.toml`; a crate's own can't drop the bans |
 | `[sources]`, `[licenses]` | `deny.toml` | crates.io only; permissive licenses only |
 | `#![no_std]` | core and feature crates | std can't be named there |

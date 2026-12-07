@@ -1,0 +1,4 @@
+expect = "fail"
+enforced_by = "swiftlint"
+uses_example = false
+diagnostic = "Function body should span 60 lines or less excluding comments and whitespace: currently spans 66 lines (function_body_length)"

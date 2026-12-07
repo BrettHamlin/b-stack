@@ -99,6 +99,9 @@ export default defineConfig({
         ERROR,
         { assertFunctionNames: ["expect"], additionalTestBlockFunctions: ["it.effect", "it.live", "it.scoped"] },
       ],
+      // small-functions
+      "eslint/max-lines-per-function": [ERROR, { max: 60, skipBlankLines: true, skipComments: true }],
+      "eslint/complexity": [ERROR, { max: 10 }],
       // tests-always-run
       "bstack/no-skipped-tests": ERROR,
       "vitest/no-standalone-expect": [ERROR, { additionalTestBlockFunctions: ["it.effect", "it.live", "it.scoped"] }],

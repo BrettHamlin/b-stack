@@ -1,0 +1,5 @@
+expect = "fail"
+enforced_by = "detekt"
+uses_example = false
+diagnostic = "too complex based on Cyclomatic Complexity (complexity: 13). The maximum allowed complexity for methods is set to '10' [CyclomaticComplexMethod]"
+adds_targets = ["probe"]

@@ -1,0 +1,4 @@
+expect = "fail"
+enforced_by = "swiftlint"
+uses_example = false
+diagnostic = "Function should have complexity 10 or less; currently complexity is 12 (cyclomatic_complexity)"
