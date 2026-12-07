@@ -257,6 +257,15 @@ fn has_final_else(expr_if: &syn::ExprIf) -> bool {
 }
 
 const LINT_LEVELS: [&str; 3] = ["allow", "expect", "warn"];
+/// Clippy's tool attributes that raise a lint's threshold for one item (`cyclomatic_complexity` is the old name).
+const THRESHOLD_ATTRS: [&str; 2] = ["cognitive_complexity", "cyclomatic_complexity"];
+const THRESHOLD: &str = "raises clippy's complexity cap for one function. Split the function instead; if it can't be split, stop and report. Only the owner changes thresholds (clippy.toml).";
+
+fn is_threshold_attr(path: &syn::Path) -> bool {
+    path.segments.len() == 2
+        && path.segments.first().is_some_and(|s| s.ident == "clippy")
+        && path.segments.last().is_some_and(|s| THRESHOLD_ATTRS.iter().any(|n| s.ident == n))
+}
 
 impl<'ast> Visit<'ast> for Checker<'_> {
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
@@ -264,10 +273,14 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         let name = path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
         if path.segments.len() == 1 && LINT_LEVELS.contains(&name.as_str()) {
             self.report(attr.span(), "no-suppressions", format!("`#[{name}(...)]` is {SUPPRESSION}"));
+        } else if is_threshold_attr(path) {
+            self.report(attr.span(), "small-functions", format!("`#[clippy::{name} = ...]` {THRESHOLD}"));
         } else if path.is_ident("cfg_attr") {
             if let syn::Meta::List(list) = &attr.meta {
                 if let Some(level) = mentions(&list.tokens, &LINT_LEVELS) {
                     self.report(attr.span(), "no-suppressions", format!("`#[cfg_attr(..., {level}(...))]` is {SUPPRESSION}"));
+                } else if let Some(threshold) = mentions(&list.tokens, &THRESHOLD_ATTRS) {
+                    self.report(attr.span(), "small-functions", format!("`#[cfg_attr(..., clippy::{threshold} = ...)]` {THRESHOLD}"));
                 }
                 if mentions(&list.tokens, &["ignore"]).is_some() {
                     self.report(attr.span(), "tests-always-run", "`#[cfg_attr(..., ignore)]` skips a test. Every test runs in the tests gate; fix the test or the code, or stop and report.".into());

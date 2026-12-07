@@ -72,7 +72,7 @@ Every rule needs at least one `fail` case, unless `tests_pending` explains why.
 | [explicit-dependencies](explicit-dependencies/rule.toml) | 1+2 | Harmonize | arch | compiler, oxlint | Konsist | Dependencies are passed in; no singletons or global state |
 | [no-concurrency-escapes](no-concurrency-escapes/rule.toml) | 1+2 | compiler, Harmonize | compiler | oxlint | compiler, detekt, Konsist | Strict concurrency on; its escape hatches banned (Rust: unsafe forbidden; TypeScript: every promise awaited, no raw timers) |
 | [no-force-operations](no-force-operations/rule.toml) | 2 | SwiftLint | Clippy | oxlint | compiler, detekt | No force unwrap, force try or force cast (Rust: unwrap, expect, panic, indexing, `as`; TypeScript: `!`, `as`, `any`) |
-| [small-functions](small-functions/rule.toml) | 2 | SwiftLint | Clippy | oxlint | detekt | A function body stays within 60 lines and a complexity of 10 |
+| [small-functions](small-functions/rule.toml) | 2 | SwiftLint | Clippy, arch | oxlint | detekt | A function body stays within 60 lines and a complexity of 10 |
 | [no-suppressions](no-suppressions/rule.toml) | 2 | SwiftLint | arch | arch | arch | No lint suppressions (Rust: also no lint-level changes, build scripts, or macros that hide code) |
 | [typed-ui-identifiers](typed-ui-identifiers/rule.toml) | 1+2 | compiler, Harmonize, verify |  | compiler, oxlint | compiler, Konsist, verify | Typed journey bodies cannot import XCUITest; only generated adapters use XCTestCase (TypeScript: journeys use a typed Screen) |
 | [no-io-in-logic](no-io-in-logic/rule.toml) | 2 | Harmonize | compiler, arch | compiler, oxlint, arch | compiler, Konsist, arch | Feature logic does no I/O; effects call injected clients (Rust: `no_std`; TypeScript: no Node.js or DOM types) |
