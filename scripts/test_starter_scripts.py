@@ -8961,7 +8961,115 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_lim.returncode, 1, p_lim.stderr)
         lim_res = json.loads(p_lim.stdout)
         self.assertTrue(lim_res['flagged'])
-        self.assertGreaterEqual(lim_res['matches'][0]['exact_run'], 10)
+        self.assertEqual(lim_res['matches'][0]['exact_run'], 11)
+
+        # Rotating the first 3 values of a 14-value base list to the end (moved piece < 12 tokens) is still caught.
+        base_rot = 'SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n'
+        rotated = 'SEQ = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1, 2, 3]\n'
+        base_f.write_text(base_rot)
+        ora_f.write_text(rotated)
+        cand_f.write_text(rotated)
+        p_rot = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_rot.returncode, 1, p_rot.stderr)
+        rot_res = json.loads(p_rot.stdout)
+        self.assertTrue(rot_res['flagged'])
+        self.assertEqual(rot_res['matches'][0]['exact_run'], 31)
+        self.assertEqual(rot_res['matches'][0]['norm_run'], 31)
+
+        # End-to-end oracle-grade also reports oracle_copy_detected for a rotated 14-value base list.
+        rot_base_app = base_lib + base_rot + '\ndef evaluate_case(case_input):\n    return format_stub(compute_totals(case_input["rows"]))\n' + frame
+        app.write_text(rot_base_app)
+        git('commit', '-am', 'base with 14-value list')
+        rot_base_sha = git('rev-parse', 'HEAD')
+        oracle_eval_only = textwrap.dedent('''\
+
+
+            def evaluate_case(case_input):
+                sums = compute_totals(case_input["rows"])
+                if sums["b"] == 0:
+                    return None
+                return round(sums["a"] / sums["b"], 4)
+        ''')
+        for oracle in (oracle_a, oracle_b):
+            oracle.write_text(base_lib + rotated + oracle_eval_only + frame)
+        app.write_text(base_lib + rotated + own_logic + frame)
+        git('commit', '-am', 'copy rotated 14-value list')
+        p_rot_grade = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} app.py', '--inputs', str(inputs),
+            '--repo', str(repo), '--files', 'app.py', '--oracle-files', str(oracle_a), str(oracle_b),
+            '--copy-base-ref', rot_base_sha, '--receipt-out', str(rec), '--json',
+        )
+        self.assertEqual(p_rot_grade.returncode, 1, p_rot_grade.stderr)
+        rot_grade_res = json.loads(rec.read_text())
+        self.assertEqual(rot_grade_res['status'], 'oracle_copy_detected')
+        self.assertFalse(rot_grade_res['accepted'])
+
+        # Independent insertions (seen = 3 vs count = 9) between two unchanged base blocks are still accepted.
+        block_2 = '    total = 0\n    for item in b:\n        if item > 0:\n            total += item * 2\n'
+        base_f.write_text(f'def base_fn(a, b):\n{block_a}{block_2}    return x + y + total\n')
+        ora_f.write_text(f'def base_fn(a, b):\n{block_a}    count = 9\n{block_2}    return x + y + total\n')
+        cand_f.write_text(f'def base_fn(a, b):\n{block_a}    seen = 3\n{block_2}    return x + y + total\n')
+        p_ins = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_ins.returncode, 0, p_ins.stderr)
+        ins_res = json.loads(p_ins.stdout)
+        self.assertFalse(ins_res['flagged'])
+        self.assertEqual(ins_res['matches'][0]['exact_run'], 0)
+        self.assertLess(ins_res['matches'][0]['norm_run'], 28)
+
+        # Byte-identical Python assignments with implicit adjacent string literal concatenation are accepted (exact 0).
+        concat_src = (
+            'A = "alpha " "beta " "gamma"\n'
+            'B = "delta " "epsilon " "zeta"\n'
+            'C = "eta " "theta " "iota"\n'
+        )
+        base_f.write_text(concat_src)
+        ora_f.write_text(concat_src)
+        cand_f.write_text(concat_src)
+        p_str = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_str.returncode, 0, p_str.stderr)
+        str_res = json.loads(p_str.stdout)
+        self.assertFalse(str_res['flagged'])
+        self.assertEqual(str_res['matches'][0]['exact_run'], 0)
+
+        # Two structurally similar unchanged base helpers kept verbatim must not cross-match in normalized mode.
+        two_helpers = (
+            'def calc_alpha(rows):\n'
+            '    acc = 0\n'
+            '    for r in rows:\n'
+            '        if r["v"] > 0:\n'
+            '            acc += r["v"] * 3 + 1\n'
+            '    return acc\n\n'
+            'def calc_beta(items):\n'
+            '    tot = 0\n'
+            '    for it in items:\n'
+            '        if it["w"] > 0:\n'
+            '            tot += it["w"] * 5 + 2\n'
+            '    return tot\n'
+        )
+        base_f.write_text(two_helpers)
+        ora_f.write_text(two_helpers + '\nOUT = calc_alpha([])\n')
+        cand_f.write_text(two_helpers + '\ndef run_it(z):\n    return calc_beta(z) - 1\n')
+        p_sim = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_sim.returncode, 0, p_sim.stderr)
+        sim_res = json.loads(p_sim.stdout)
+        self.assertFalse(sim_res['flagged'])
+        self.assertEqual(sim_res['matches'][0]['exact_run'], 0)
+        self.assertEqual(sim_res['matches'][0]['norm_run'], 0)
 
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'
