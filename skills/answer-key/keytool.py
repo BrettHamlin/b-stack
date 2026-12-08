@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import hashlib
 import io
 import json
@@ -831,12 +832,477 @@ def _tokenize(text: str, masks: list[str]) -> tuple[list[str], list[tuple[str, b
     return raw, norm
 
 
+MIN_BASE_SPAN = 12
+MIN_ROTATED_FRAGMENT = 5
+
+
+def _base_elem_at(seq: list[tuple[str, str]], pos: int, end: int) -> tuple[tuple[str, str], int] | None:
+    """Parse one simple container element (literal, signed number, or simple/qualified identifier) at pos."""
+    ck, cv = seq[pos]
+    if ck in ('STR', 'NUM'):
+        return (ck, cv), pos + 1
+    if ck == 'ID':
+        parts = [cv]
+        nxt = pos + 1
+        while nxt + 1 < end and seq[nxt][0] == 'OP' and seq[nxt][1] in ('.', '::') and seq[nxt + 1][0] == 'ID':
+            parts.append(seq[nxt][1])
+            parts.append(seq[nxt + 1][1])
+            nxt += 2
+        if len(parts) == 1:
+            return ('ID', cv), nxt
+        return ('QUAL', ''.join(parts)), nxt
+    if ck == 'OP' and cv == '-' and pos + 1 < end and seq[pos + 1][0] == 'NUM':
+        return ('NUM', '-' + seq[pos + 1][1]), pos + 2
+    return None
+
+
+def _is_in_order_subseq(sub: list[tuple[str, str]], seq: list[tuple[str, str]]) -> bool:
+    """Return True if all elements of sub appear in seq in strictly increasing index order."""
+    it = iter(seq)
+    for item in sub:
+        for cand in it:
+            if cand == item:
+                break
+        else:
+            return False
+    return True
+
+
+def _is_base_lit_sep(tok: tuple[str, str]) -> bool:
+    return tok[0] == 'OP' and tok[1] in LITERAL_CONTAINER_SEP_OPS
+
+
+def _extract_base_elems(seq: list[tuple[str, str]], lo: int, hi: int) -> list[tuple[str, str]]:
+    elems: list[tuple[str, str]] = []
+    pos = lo
+    while pos < hi:
+        el = _base_elem_at(seq, pos, hi)
+        if el is not None:
+            elems.append(el[0])
+            pos = el[1]
+        else:
+            pos += 1
+    return elems
+
+
+def _subseq_contains(haystack: list[tuple[str, str]], lo: int, hi: int, needle: list[tuple[str, str]]) -> bool:
+    nlen = len(needle)
+    if nlen == 0 or hi - lo < nlen:
+        return False
+    first = needle[0]
+    for pos in range(lo, hi - nlen + 1):
+        if haystack[pos] == first and haystack[pos:pos + nlen] == needle:
+            return True
+    return False
+
+
+def _base_discounted_positions(
+    base_a: list[tuple[str, str]],
+    base_b: list[tuple[str, str]],
+    i: int,
+    j: int,
+    n: int,
+    base_index: tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]],
+    k_base: int,
+    shared_a: list[bool] | None = None,
+    shared_b: list[bool] | None = None,
+    shared_run: list[bool] | None = None,
+) -> set[int]:
+    """Return run offsets m in [0, n) discounted as base-commit code.
+
+    Only contiguous sub-spans (>= k_base, mixing operators and non-operators, matching both candidate and oracle
+    verbatim) that appear in a single base file in strictly increasing base order are discounted. Independent
+    insertions or appends between/after in-order base blocks are allowed; reordered/rotated base blocks or
+    container element lists (including single-element moves in arrays containing identifiers) are not discounted.
+    """
+    seqs, span_idx = base_index
+    if not span_idx or n < k_base:
+        return set()
+
+    def is_shared(pos: int) -> bool:
+        if shared_run is not None:
+            return shared_run[pos]
+        return shared_a is not None and shared_b is not None and shared_a[i + pos] and shared_b[j + pos]
+
+    file_spans: dict[int, list[tuple[int, int, int]]] = {}
+    for m in range(n - k_base + 1):
+        if base_a[i + m][0] == 'BREAK' or base_a[i + m] != base_b[j + m]:
+            continue
+        window = base_a[i + m:i + m + k_base]
+        if any(ck == 'BREAK' for ck, _ in window):
+            continue
+        if window != base_b[j + m:j + m + k_base]:
+            continue
+        hits = span_idx.get(tuple(window))
+        if not hits:
+            continue
+        for s_idx, b_pos in hits:
+            sseq = seqs[s_idx]
+            if (
+                m > 0
+                and b_pos > 0
+                and base_a[i + m - 1][0] != 'BREAK'
+                and base_a[i + m - 1] == base_b[j + m - 1] == sseq[b_pos - 1]
+            ):
+                continue
+            ln = k_base
+            while (
+                m + ln < n
+                and b_pos + ln < len(sseq)
+                and base_a[i + m + ln][0] != 'BREAK'
+                and base_a[i + m + ln] == base_b[j + m + ln] == sseq[b_pos + ln]
+            ):
+                ln += 1
+            span = base_a[i + m:i + m + ln]
+            if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
+                file_spans.setdefault(s_idx, []).append((m, m + ln, b_pos - m))
+    if not file_spans:
+        return set()
+
+    covered_all: set[int] = set()
+    for spans in file_spans.values():
+        for lo, hi, _ in spans:
+            for pos in range(lo, hi):
+                if is_shared(pos):
+                    continue
+                covered_all.add(pos)
+    if not covered_all:
+        return set()
+
+    pts = sorted(covered_all)
+    num_pts = len(pts)
+
+    # Precompute verbatim-matched comma-separated container element runs ([...], (...), {...}) in [0, n).
+    container_runs: list[tuple[int, int, list[tuple[str, str]]]] = []
+    pos_c = 0
+    while pos_c < n:
+        if base_a[i + pos_c][0] == 'BREAK' or base_a[i + pos_c] != base_b[j + pos_c]:
+            pos_c += 1
+            continue
+        el0 = _base_elem_at(base_a, i + pos_c, i + n)
+        if el0 is None:
+            pos_c += 1
+            continue
+        el_end0 = el0[1] - i
+        if any(base_a[i + t][0] == 'BREAK' or base_a[i + t] != base_b[j + t] for t in range(pos_c, el_end0)):
+            pos_c += 1
+            continue
+        run_elems: list[tuple[str, str]] = [el0[0]]
+        cur = el_end0
+        last_end = el_end0
+        saw_comma = False
+        while cur < n:
+            if base_a[i + cur][0] == 'BREAK' or base_a[i + cur] != base_b[j + cur]:
+                break
+            if base_a[i + cur] == ('OP', ','):
+                saw_comma = True
+                cur += 1
+                continue
+            if _is_base_lit_sep(base_a[i + cur]):
+                cur += 1
+                continue
+            el_c = _base_elem_at(base_a, i + cur, i + n)
+            if el_c is not None and saw_comma:
+                c_end = el_c[1] - i
+                if any(base_a[i + t][0] == 'BREAK' or base_a[i + t] != base_b[j + t] for t in range(cur, c_end)):
+                    break
+                run_elems.append(el_c[0])
+                cur = c_end
+                last_end = c_end
+            else:
+                break
+        if saw_comma and len(run_elems) >= 2:
+            c_lo = pos_c
+            if c_lo > 0 and base_a[i + c_lo - 1] in (('OP', '['), ('OP', '('), ('OP', '{')) and base_a[i + c_lo - 1] == base_b[j + c_lo - 1]:
+                c_lo -= 1
+            c_hi = last_end
+            if c_hi < n and base_a[i + c_hi] == ('OP', ',') and base_a[i + c_hi] == base_b[j + c_hi]:
+                c_hi += 1
+            if c_hi < n and base_a[i + c_hi] in (('OP', ']'), ('OP', ')'), ('OP', '}')) and base_a[i + c_hi] == base_b[j + c_hi]:
+                c_hi += 1
+            container_runs.append((c_lo, c_hi, run_elems))
+            pos_c = c_hi
+        else:
+            pos_c = last_end
+
+    # Precompute uncovered non-shared verbatim gaps in [0, n) for adjacent short-fragment rotation checks.
+    uncovered_gaps: list[tuple[int, int]] = []
+    g_pos = 0
+    while g_pos < n:
+        if (
+            g_pos in covered_all
+            or base_a[i + g_pos][0] == 'BREAK'
+            or base_a[i + g_pos] != base_b[j + g_pos]
+            or is_shared(g_pos)
+        ):
+            g_pos += 1
+            continue
+        g_start = g_pos
+        while (
+            g_pos < n
+            and g_pos not in covered_all
+            and base_a[i + g_pos][0] != 'BREAK'
+            and base_a[i + g_pos] == base_b[j + g_pos]
+            and not is_shared(g_pos)
+        ):
+            g_pos += 1
+        if g_pos - g_start >= MIN_ROTATED_FRAGMENT:
+            uncovered_gaps.append((g_start, g_pos))
+
+    inf = 10**18
+    best_discounted: set[int] = set()
+    for s_idx, spans in file_spans.items():
+        # Allow trimming a small (< k_base) boundary overlap when an insertion shares leading tokens
+        # with the immediately following unchanged base span (e.g. `print(x)` before `print(a)`).
+        expanded: list[tuple[int, int, int, int, int]] = []
+        base_starts = sorted({m_lo + diag for m_lo, _, diag in spans})
+        base_ends = sorted({m_hi + diag for _, m_hi, diag in spans})
+        for m_lo, m_hi, diag in spans:
+            u = bisect.bisect_left(pts, m_lo)
+            v = bisect.bisect_left(pts, m_hi)
+            if u < v:
+                expanded.append((u, v, m_lo, m_hi, diag))
+                b_lo = m_lo + diag
+                b_hi = m_hi + diag
+                # Right-trim when another span starts in base within < k_base of this span's base end.
+                for bs in base_starts:
+                    if b_lo + k_base <= bs < b_hi and b_hi - bs < k_base:
+                        trim_m_hi = bs - diag
+                        v_trim = bisect.bisect_left(pts, trim_m_hi)
+                        if u < v_trim < v:
+                            expanded.append((u, v_trim, m_lo, trim_m_hi, diag))
+                # Left-trim when another span ends in base within < k_base of this span's base start.
+                for be in base_ends:
+                    if b_lo < be <= b_hi - k_base and be - b_lo < k_base:
+                        trim_m_lo = be - diag
+                        u_trim = bisect.bisect_left(pts, trim_m_lo)
+                        if u < u_trim < v:
+                            expanded.append((u_trim, v, trim_m_lo, m_hi, diag))
+        if not expanded:
+            continue
+        # Check if an ordered chain covers all of pts, or covers all of pts except tiny (< k_base)
+        # trimmed boundary tails between two in-order spans.
+        expanded.sort(key=lambda item: (item[1], item[0]))
+        # State at v: best (covered_count, -end_b) achievable ending at pts[v - 1].
+        # Allow skipping < k_base leading boundary tokens (w == 0, u < k_base), < k_base interior trimmed tokens,
+        # and < k_base trailing boundary tokens, while preferring maximum covered_count (then earliest end_b).
+        best_score: list[tuple[int, int]] = [(-1, -inf)] * (num_pts + 1)
+        best_score[0] = (0, 1)  # end_b = -1 -> -end_b = 1
+        parent: list[tuple[int, int, int, int, bool] | None] = [None] * (num_pts + 1)
+        for u, v, m_lo, m_hi, diag in expanded:
+            end_b = pts[v - 1] + diag
+            for w in range(u, v):
+                cov_w, neg_eb_w = best_score[w]
+                if cov_w >= 0 and (-neg_eb_w) < pts[w] + diag:
+                    cand = (cov_w + (v - w), -end_b)
+                    if cand > best_score[v]:
+                        best_score[v] = cand
+                        parent[v] = (w, m_lo, m_hi, diag, True)
+            for w in range(max(0, u - (k_base - 1)), u):
+                cov_w, neg_eb_w = best_score[w]
+                if cov_w >= 0 and (-neg_eb_w) < pts[u] + diag and u - w < k_base:
+                    cand = (cov_w + (v - u), -end_b)
+                    if cand > best_score[v]:
+                        best_score[v] = cand
+                        parent[v] = (w, m_lo, m_hi, diag, False)
+        cur_v = -1
+        best_final = (-1, -inf)
+        for end_v in range(num_pts, max(0, num_pts - k_base), -1):
+            if best_score[end_v] > best_final:
+                best_final = best_score[end_v]
+                cur_v = end_v
+        if cur_v <= 0 or best_final[0] <= 0:
+            continue
+
+        # Reconstruct monotonic chain of (seg_lo, seg_hi, diag) and the exact discounted offsets.
+        chain: list[tuple[int, int, int]] = []
+        discounted: set[int] = set()
+        while cur_v > 0:
+            step = parent[cur_v]
+            assert step is not None
+            w, m_lo, m_hi, diag, full_from_w = step
+            seg_start_idx = w if full_from_w else bisect.bisect_left(pts, m_lo)
+            seg_lo = pts[seg_start_idx]
+            seg_hi = pts[cur_v - 1] + 1
+            chain.append((seg_lo, seg_hi, diag))
+            for k_idx in range(seg_start_idx, cur_v):
+                discounted.add(pts[k_idx])
+            cur_v = w
+        chain.reverse()
+
+        sseq = seqs[s_idx]
+
+        # Reject partial discounting of rotated/reordered container element runs (including 1-element moves
+        # in arrays containing identifiers), while allowing independent appends that don't move base elements.
+        for c_lo, c_hi, _ in container_runs:
+            if any(seg_lo <= c_lo and c_hi <= seg_hi for seg_lo, seg_hi, _ in chain):
+                continue
+            raw_ov_segs = [
+                (max(c_lo, seg_lo), min(c_hi, seg_hi), diag)
+                for seg_lo, seg_hi, diag in chain
+                if min(c_hi, seg_hi) > max(c_lo, seg_lo)
+            ]
+            if not raw_ov_segs:
+                continue
+            # Snap segment endpoints so they never split a multi-token element (e.g. `Codes.V13` or `-5`).
+            elem_spans: list[tuple[int, int]] = []
+            ep = c_lo
+            while ep < c_hi:
+                el_hit = _base_elem_at(base_a, i + ep, i + c_hi)
+                if el_hit is not None:
+                    e_end = el_hit[1] - i
+                    elem_spans.append((ep, e_end))
+                    ep = e_end
+                else:
+                    ep += 1
+            ov_segs: list[tuple[int, int, int]] = []
+            for s_lo, s_hi, diag in raw_ov_segs:
+                for e_lo, e_hi in elem_spans:
+                    if e_lo < s_lo < e_hi:
+                        s_lo = e_hi
+                    if e_lo < s_hi < e_hi:
+                        s_hi = e_lo
+                if s_lo < s_hi:
+                    ov_segs.append((s_lo, s_hi, diag))
+            if not ov_segs:
+                continue
+            ov_lo, _, first_diag = ov_segs[0]
+            _, ov_hi, last_diag = ov_segs[-1]
+            b_ov_lo = ov_lo + first_diag
+            b_ov_hi = ov_hi + last_diag
+            # Walk backward/forward in sseq to find the enclosing base container bounds.
+            base_c_lo = b_ov_lo
+            while base_c_lo > 0:
+                prev_tok = sseq[base_c_lo - 1]
+                if prev_tok in (('OP', '['), ('OP', '('), ('OP', '{')):
+                    base_c_lo -= 1
+                    break
+                if prev_tok[0] in ('STR', 'NUM', 'ID') or prev_tok in (('OP', ','), ('OP', '.'), ('OP', '::')) or (
+                    prev_tok == ('OP', '-') and sseq[base_c_lo][0] == 'NUM'
+                ):
+                    base_c_lo -= 1
+                else:
+                    break
+            base_c_hi = b_ov_hi
+            while base_c_hi < len(sseq):
+                cur_tok = sseq[base_c_hi]
+                if cur_tok in (('OP', ']'), ('OP', ')'), ('OP', '}')):
+                    base_c_hi += 1
+                    break
+                if cur_tok[0] in ('STR', 'NUM', 'ID') or cur_tok in (('OP', ','), ('OP', '.'), ('OP', '::')):
+                    base_c_hi += 1
+                elif cur_tok == ('OP', '-') and base_c_hi + 1 < len(sseq) and sseq[base_c_hi + 1][0] == 'NUM':
+                    base_c_hi += 2
+                else:
+                    break
+            base_anchored: list[tuple[str, str]] = []
+            run_anchored: list[tuple[str, str]] = []
+            unmatched_base_set: set[tuple[str, str]] = set()
+            base_pref = _extract_base_elems(sseq, base_c_lo, b_ov_lo)
+            unmatched_base_set.update(base_pref)
+            base_anchored.extend(base_pref)
+            run_anchored.extend(_extract_base_elems(base_a, i + c_lo, i + ov_lo))
+            for g_i in range(len(ov_segs)):
+                anchor = ('ANCHOR', str(g_i))
+                base_anchored.append(anchor)
+                run_anchored.append(anchor)
+                if g_i + 1 < len(ov_segs):
+                    _, prev_hi, prev_diag = ov_segs[g_i]
+                    next_lo, _, next_diag = ov_segs[g_i + 1]
+                    b_gap_lo = prev_hi + prev_diag
+                    b_gap_hi = next_lo + next_diag
+                    if b_gap_lo < b_gap_hi:
+                        bg = _extract_base_elems(sseq, b_gap_lo, b_gap_hi)
+                        unmatched_base_set.update(bg)
+                        base_anchored.extend(bg)
+                    if prev_hi < next_lo:
+                        run_anchored.extend(_extract_base_elems(base_a, i + prev_hi, i + next_lo))
+            base_suff = _extract_base_elems(sseq, b_ov_hi, base_c_hi)
+            unmatched_base_set.update(base_suff)
+            base_anchored.extend(base_suff)
+            run_anchored.extend(_extract_base_elems(base_a, i + ov_hi, i + c_hi))
+            filtered_run = [el for el in run_anchored if el[0] == 'ANCHOR' or el in unmatched_base_set]
+            rotated_container = bool(unmatched_base_set) and not _is_in_order_subseq(filtered_run, base_anchored)
+            if rotated_container:
+                for pos in range(c_lo, c_hi):
+                    discounted.discard(pos)
+
+        # Reject discounting of a segment when an adjacent base fragment (< k_base) was rotated across it.
+        if uncovered_gaps and discounted:
+            for idx_s, (seg_lo, seg_hi, diag) in enumerate(chain):
+                b_lo = seg_lo + diag
+                b_hi = seg_hi + diag
+                prev_b_hi = (chain[idx_s - 1][1] + chain[idx_s - 1][2]) if idx_s > 0 else 0
+                next_b_lo = (chain[idx_s + 1][0] + chain[idx_s + 1][2]) if idx_s + 1 < len(chain) else len(sseq)
+                rotated = False
+                for g_lo, g_hi in uncovered_gaps:
+                    if g_lo >= seg_hi:
+                        for end_b in (b_lo, b_lo - 1):
+                            if end_b - MIN_ROTATED_FRAGMENT < prev_b_hi:
+                                continue
+                            for g_end in range(g_lo + MIN_ROTATED_FRAGMENT, g_hi + 1):
+                                ln = 0
+                                while (
+                                    g_end - ln > g_lo
+                                    and end_b - ln > prev_b_hi
+                                    and base_a[i + g_end - 1 - ln] == sseq[end_b - 1 - ln]
+                                ):
+                                    ln += 1
+                                if ln >= MIN_ROTATED_FRAGMENT:
+                                    frag = base_a[i + g_end - ln:i + g_end]
+                                    if (
+                                        any(ck == 'OP' for ck, _ in frag)
+                                        and any(ck != 'OP' for ck, _ in frag)
+                                        and not _subseq_contains(sseq, b_hi, next_b_lo, frag)
+                                    ):
+                                        rotated = True
+                                        break
+                            if rotated:
+                                break
+                    elif g_hi <= seg_lo:
+                        for start_b in (b_hi, b_hi + 1):
+                            if start_b + MIN_ROTATED_FRAGMENT > next_b_lo:
+                                continue
+                            for g_start in range(g_lo, g_hi - MIN_ROTATED_FRAGMENT + 1):
+                                ln = 0
+                                while (
+                                    g_start + ln < g_hi
+                                    and start_b + ln < next_b_lo
+                                    and base_a[i + g_start + ln] == sseq[start_b + ln]
+                                ):
+                                    ln += 1
+                                if ln >= MIN_ROTATED_FRAGMENT:
+                                    frag = base_a[i + g_start:i + g_start + ln]
+                                    if (
+                                        any(ck == 'OP' for ck, _ in frag)
+                                        and any(ck != 'OP' for ck, _ in frag)
+                                        and not _subseq_contains(sseq, prev_b_hi, b_lo, frag)
+                                    ):
+                                        rotated = True
+                                        break
+                            if rotated:
+                                break
+                    if rotated:
+                        break
+                if rotated:
+                    for pos in range(seg_lo, seg_hi):
+                        discounted.discard(pos)
+
+        if len(discounted) > len(best_discounted):
+            best_discounted = discounted
+    return best_discounted
+
 def _max_exact_run(
     a: list[str],
     b: list[str],
     seed_k: int,
     shared_a: list[bool] | None = None,
     shared_b: list[bool] | None = None,
+    *,
+    base_a: list[tuple[str, str]] | None = None,
+    base_b: list[tuple[str, str]] | None = None,
+    base_index: tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]] | None = None,
+    min_base_span: int = MIN_BASE_SPAN,
 ) -> int:
     k = max(1, min(6, seed_k))
     if len(a) < k or len(b) < k:
@@ -852,8 +1318,18 @@ def _max_exact_run(
             n = k
             while i + n < len(a) and j + n < len(b) and a[i + n] == b[j + n]:
                 n += 1
-            if shared_a is not None and shared_b is not None:
-                eff = sum(1 for m in range(n) if not (shared_a[i + m] and shared_b[j + m]))
+            base_disc = (
+                _base_discounted_positions(base_a, base_b, i, j, n, base_index, min_base_span, shared_a, shared_b)
+                if base_index is not None and base_a is not None and base_b is not None
+                else set()
+            )
+            if (shared_a is not None and shared_b is not None) or base_disc:
+                eff = sum(
+                    1 for m in range(n)
+                    if m not in base_disc and not (
+                        shared_a is not None and shared_b is not None and shared_a[i + m] and shared_b[j + m]
+                    )
+                )
             else:
                 eff = n
             if eff > best:
@@ -867,6 +1343,11 @@ def _max_norm_run(
     seed_k: int,
     shared_a: list[bool] | None = None,
     shared_b: list[bool] | None = None,
+    *,
+    base_a: list[tuple[str, str]] | None = None,
+    base_b: list[tuple[str, str]] | None = None,
+    base_index: tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]] | None = None,
+    min_base_span: int = MIN_BASE_SPAN,
 ) -> tuple[int, int]:
     k = max(1, min(8, seed_k))
     min_punct = min(6, max(1, seed_k // 3))
@@ -885,10 +1366,30 @@ def _max_norm_run(
             n = k
             while i + n < len(a_tok) and j + n < len(b_tok) and a_tok[i + n] == b_tok[j + n]:
                 n += 1
-            if shared_a is not None and shared_b is not None:
-                eff_n = sum(1 for m in range(n) if not (shared_a[i + m] and shared_b[j + m]))
+            if base_index is not None and base_a is not None and base_b is not None:
+                joint_shared = (
+                    [shared_a[i + m] and shared_b[j + m] for m in range(n)]
+                    if shared_a is not None and shared_b is not None
+                    else None
+                )
+                base_disc = (
+                    _base_discounted_positions(base_a, base_a, i, i, n, base_index, min_base_span, shared_run=joint_shared)
+                    & _base_discounted_positions(base_b, base_b, j, j, n, base_index, min_base_span, shared_run=joint_shared)
+                )
+            else:
+                base_disc = set()
+            if (shared_a is not None and shared_b is not None) or base_disc:
+                eff_n = sum(
+                    1 for m in range(n)
+                    if m not in base_disc and not (
+                        shared_a is not None and shared_b is not None and shared_a[i + m] and shared_b[j + m]
+                    )
+                )
                 eff_punct = sum(
-                    1 for m in range(n) if a[i + m][1] and not (shared_a[i + m] and shared_b[j + m])
+                    1 for m in range(n)
+                    if a[i + m][1] and m not in base_disc and not (
+                        shared_a is not None and shared_b is not None and shared_a[i + m] and shared_b[j + m]
+                    )
                 )
             else:
                 eff_n = n
@@ -1210,6 +1711,28 @@ def _build_shared_span_index(
     return seqs, idx
 
 
+def _tokenize_base_entry(text: str, suffix: str = '') -> list[tuple[str, str]]:
+    """Tokenize one base-commit source file verbatim (stripping comments only; no bool/null or quote canonicalization)."""
+    cleaned = _strip_comments(text, suffix)
+    return [(m.lastgroup or '', m.group()) for m in CODE_TOKEN_RE.finditer(cleaned)]
+
+
+def _build_base_span_index(
+    base_entries: list[tuple[str, str]],
+    min_span: int = MIN_BASE_SPAN,
+) -> tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]]:
+    """Index verbatim k-grams of each base file separately so spans never bridge across distinct base files."""
+    k = max(3, min_span)
+    seqs: list[list[tuple[str, str]]] = []
+    idx: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]] = {}
+    for s_idx, (text, suffix) in enumerate(base_entries):
+        seq = _tokenize_base_entry(text, suffix)
+        seqs.append(seq)
+        for j in range(len(seq) - k + 1):
+            idx.setdefault(tuple(seq[j:j + k]), []).append((s_idx, j))
+    return seqs, idx
+
+
 def _load_shared_texts(args: argparse.Namespace) -> list[tuple[str, str]]:
     """Load non-blank UTF-8 (text, suffix) pairs from --request-file (alias) and repeatable --shared-file inputs."""
     sources: list[tuple[str, str]] = []
@@ -1259,6 +1782,41 @@ def _normalize_shared_entries(
     return entries
 
 
+def _mark_verbatim_spans(
+    ctoks: list[tuple[str, str]],
+    seqs: list[list[tuple[str, str]]],
+    span_idx: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]],
+    k_span: int,
+    flags: list[bool],
+) -> None:
+    """Set flags for every maximal run of ctoks (>= k_span, mixing operators and non-operators) found in order in one
+    indexed sequence. BREAK tokens end a run."""
+    n = len(ctoks)
+    for pos in range(n - k_span + 1):
+        window = ctoks[pos:pos + k_span]
+        if any(ck == 'BREAK' for ck, _ in window):
+            continue
+        hits = span_idx.get(tuple(window))
+        if not hits:
+            continue
+        for s_idx, j in hits:
+            sseq = seqs[s_idx]
+            if pos > 0 and j > 0 and ctoks[pos - 1] == sseq[j - 1]:
+                continue
+            ln = k_span
+            while (
+                pos + ln < n
+                and j + ln < len(sseq)
+                and ctoks[pos + ln][0] != 'BREAK'
+                and ctoks[pos + ln] == sseq[j + ln]
+            ):
+                ln += 1
+            span = ctoks[pos:pos + ln]
+            if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
+                for r in range(pos, pos + ln):
+                    flags[r] = True
+
+
 def _tokenize_code_with_shared_flags(
     text: str,
     masks: list[str],
@@ -1273,7 +1831,7 @@ def _tokenize_code_with_shared_flags(
     ] | None = None,
     min_request_literal_run: int = 8,
     min_shared_span: int = 12,
-) -> tuple[list[str], list[tuple[str, bool]], list[bool]]:
+) -> tuple[list[str], list[tuple[str, bool]], list[bool], list[tuple[str, str]]]:
     cleaned = _strip_comments(text, suffix)
     effective_tag = break_tag or 'B'
     break_sentinel = f'__KEYTOOL_BREAK_{break_tag}__' if break_tag else ''
@@ -1297,9 +1855,15 @@ def _tokenize_code_with_shared_flags(
         else:
             toks.append((kind, val, (val, True)))
 
+    # Verbatim tokens for base-commit matching (no bool/null or quote canonicalization; keep adjacent STR intact).
+    base_toks_raw: list[tuple[str, str]] = [
+        ('BREAK', f'B:{idx_t}') if k0 == 'BREAK' else (k0, v0)
+        for idx_t, (k0, v0, _) in enumerate(toks)
+    ]
+
     all_shared_entries = _normalize_shared_entries(request_text, shared_texts)
     if not all_shared_entries:
-        return [val for _, val, _ in toks], [nt for _, _, nt in toks], [False] * len(toks)
+        return [val for _, val, _ in toks], [nt for _, _, nt in toks], [False] * len(toks), base_toks_raw
 
     combined_shared_text = '\n'.join(t for t, _ in all_shared_entries)
     min_run = max(3, min_request_literal_run)
@@ -1431,34 +1995,12 @@ def _tokenize_code_with_shared_flags(
                 ctoks.append(('BREAK', f'IMPLICIT_STR:{idx_t}'))
             else:
                 ctoks.append(_canon_shared_tok(k0, v0, suffix))
-
-        for pos in range(n - k_span + 1):
-            window = ctoks[pos:pos + k_span]
-            if any(ck == 'BREAK' for ck, _ in window):
-                continue
-            hits = span_idx.get(tuple(window))
-            if not hits:
-                continue
-            for s_idx, j in hits:
-                sseq = seqs[s_idx]
-                if pos > 0 and j > 0 and ctoks[pos - 1] == sseq[j - 1]:
-                    continue
-                ln = k_span
-                while (
-                    pos + ln < n
-                    and j + ln < len(sseq)
-                    and ctoks[pos + ln][0] != 'BREAK'
-                    and ctoks[pos + ln] == sseq[j + ln]
-                ):
-                    ln += 1
-                span = ctoks[pos:pos + ln]
-                if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
-                    for r in range(pos, pos + ln):
-                        span_shared[r] = True
+        _mark_verbatim_spans(ctoks, seqs, span_idx, k_span, span_shared)
 
     raw: list[str] = []
     norm: list[tuple[str, bool]] = []
     shared_flags: list[bool] = []
+    base_toks: list[tuple[str, str]] = []
     p = 0
     while p < n:
         if lit_masked[p]:
@@ -1469,12 +2011,14 @@ def _tokenize_code_with_shared_flags(
             raw.append(bt)
             norm.append((bt, False))
             shared_flags.append(False)
+            base_toks.append(('BREAK', bt))
         else:
             raw.append(toks[p][1])
             norm.append(toks[p][2])
             shared_flags.append(span_shared[p])
+            base_toks.append(base_toks_raw[p])
             p += 1
-    return raw, norm, shared_flags
+    return raw, norm, shared_flags, base_toks
 
 
 def _tokenize_code(
@@ -1492,7 +2036,7 @@ def _tokenize_code(
     min_request_literal_run: int = 8,
     min_shared_span: int = 12,
 ) -> tuple[list[str], list[tuple[str, bool]]]:
-    raw, norm, _ = _tokenize_code_with_shared_flags(
+    raw, norm, _, _ = _tokenize_code_with_shared_flags(
         text, masks, suffix,
         break_tag=break_tag, request_text=request_text, shared_texts=shared_texts,
         shared_span_index=shared_span_index,
@@ -1511,8 +2055,13 @@ def check_oracle_copy(
     forbidden: list[str] | None = None,
     exact_limit: int = 16,
     norm_limit: int = 28,
+    base_texts: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Compare every candidate file against every oracle file for verbatim or renamed copies."""
+    """Compare every candidate file against every oracle file for verbatim or renamed copies.
+
+    base_texts are (text, suffix) versions of the graded files at the base commit. Oracles are written on top of
+    the base, so runs both sides share in order with a base file are not counted.
+    """
     if exact_limit < 1 or norm_limit < 1:
         raise ValueError('exact_limit and norm_limit must be >= 1')
     mask_list = masks or []
@@ -1521,20 +2070,22 @@ def check_oracle_copy(
     min_shared_span = max(3, min(12, exact_limit, norm_limit))
     all_shared_entries = _normalize_shared_entries(request_text, shared_texts)
     span_index = _build_shared_span_index(all_shared_entries, min_shared_span) if all_shared_entries else None
-    oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]], list[bool]]] = []
+    base_entries = [e for e in (base_texts or []) if e[0].strip()]
+    base_index = _build_base_span_index(base_entries, MIN_BASE_SPAN) if base_entries else None
+    oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]], list[bool], list[tuple[str, str]]]] = []
     for idx, op in enumerate(oracle_files):
-        raw_o, norm_o, sh_o = _tokenize_code_with_shared_flags(
+        raw_o, norm_o, sh_o, base_o = _tokenize_code_with_shared_flags(
             op.read_text(), mask_list, op.suffix,
             break_tag=f'O{idx}', shared_texts=all_shared_entries, shared_span_index=span_index,
             min_request_literal_run=min_req_lit_run, min_shared_span=min_shared_span,
         )
-        oracle_tokens.append((op, raw_o, norm_o, sh_o))
+        oracle_tokens.append((op, raw_o, norm_o, sh_o, base_o))
 
     matches: list[dict[str, Any]] = []
     any_flagged = False
     for idx, cp in enumerate(candidate_files):
         cand_text = cp.read_text()
-        raw_c, norm_c, sh_c = _tokenize_code_with_shared_flags(
+        raw_c, norm_c, sh_c, base_c = _tokenize_code_with_shared_flags(
             cand_text, mask_list, cp.suffix,
             break_tag=f'C{idx}', shared_texts=all_shared_entries, shared_span_index=span_index,
             min_request_literal_run=min_req_lit_run, min_shared_span=min_shared_span,
@@ -1543,9 +2094,15 @@ def check_oracle_copy(
             n for n in forbidden_list
             if re.search(rf'(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])', cand_text)
         ]
-        for op, raw_o, norm_o, sh_o in oracle_tokens:
-            exact_run = _max_exact_run(raw_c, raw_o, exact_limit, sh_c, sh_o)
-            norm_run, norm_punct = _max_norm_run(norm_c, norm_o, norm_limit, sh_c, sh_o)
+        for op, raw_o, norm_o, sh_o, base_o in oracle_tokens:
+            exact_run = _max_exact_run(
+                raw_c, raw_o, exact_limit, sh_c, sh_o,
+                base_a=base_c, base_b=base_o, base_index=base_index, min_base_span=MIN_BASE_SPAN,
+            )
+            norm_run, norm_punct = _max_norm_run(
+                norm_c, norm_o, norm_limit, sh_c, sh_o,
+                base_a=base_c, base_b=base_o, base_index=base_index, min_base_span=MIN_BASE_SPAN,
+            )
             flagged = bool(hits) or exact_run >= exact_limit or norm_run >= norm_limit
             if flagged:
                 any_flagged = True
@@ -1783,6 +2340,27 @@ def _resolve_candidate_path(fp: str, repo_path: Path | None) -> Path:
     return p.resolve()
 
 
+def _read_base_versions(repo_path: Path, base_sha: str, cand_paths: list[Path]) -> list[tuple[str, str]]:
+    """(text, suffix) of each candidate file at base_sha. Files new since the base, and blank or non-UTF-8 base
+    versions, are skipped."""
+    out: list[tuple[str, str]] = []
+    for cp in cand_paths:
+        try:
+            rel = cp.resolve().relative_to(repo_path.resolve())
+        except ValueError:
+            continue
+        proc = subprocess.run(['git', '-C', str(repo_path), 'show', f'{base_sha}:{rel.as_posix()}'], capture_output=True)
+        if proc.returncode != 0 or b'\x00' in proc.stdout:
+            continue
+        try:
+            text = proc.stdout.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        if text.strip():
+            out.append((text, cp.suffix))
+    return out
+
+
 def _lock_commit_and_files(
     backend: GradeBackend,
     repo_arg: str,
@@ -1908,10 +2486,15 @@ def cmd_copy_check(args: argparse.Namespace) -> int:
         masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
         shared_texts = _load_shared_texts(args)
         forbidden = [n.strip() for n in args.forbidden_names.split(',') if n.strip()] if args.forbidden_names else []
+        base_paths = [Path(p) for p in (args.base_file or [])]
+        for p in base_paths:
+            if not p.is_file():
+                raise ValueError(f'base file not found: {p}')
         res = check_oracle_copy(
             cand_paths, oracle_paths,
             masks=masks, shared_texts=shared_texts, forbidden=forbidden,
             exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+            base_texts=[(p.read_text(encoding='utf-8'), p.suffix) for p in base_paths],
         )
     except Exception as exc:
         print(f'keytool: {exc}', file=sys.stderr)
@@ -1988,6 +2571,18 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             return 2
         if args.exact_limit < 1 or args.norm_limit < 1:
             print('keytool: --exact-limit and --norm-limit must be >= 1', file=sys.stderr)
+            return 2
+    copy_base_sha: str | None = None
+    copy_base_texts: list[tuple[str, str]] = []
+    if args.copy_base_ref:
+        if repo_path is None or not oracle_file_paths:
+            print('keytool: --copy-base-ref requires --repo and --oracle-files', file=sys.stderr)
+            return 2
+        try:
+            copy_base_sha = be.resolve_commit_sha(repo_path, args.copy_base_ref)
+            copy_base_texts = _read_base_versions(repo_path, copy_base_sha, copy_cand_paths)
+        except (ValueError, RuntimeError) as exc:
+            print(f'keytool: {exc}', file=sys.stderr)
             return 2
     oracle_hashes: dict[str, str] = {}
     for op in oracle_file_paths:
@@ -2134,6 +2729,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             copy_result = check_oracle_copy(
                 copy_cand_paths, oracle_file_paths,
                 masks=masks, shared_texts=shared_texts, exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+                base_texts=copy_base_texts,
             )
         except Exception as exc:
             print(f'keytool: copy check failed: {exc}', file=sys.stderr)
@@ -2186,6 +2782,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
         'total_count': len(cases),
         'failing_rules': failing_rules,
         'copy_check': copy_result,
+        'copy_base_sha': copy_base_sha,
         'oracle_files': oracle_hashes,
         'files': graded_files,
     }
@@ -2424,6 +3021,7 @@ def build_parser() -> argparse.ArgumentParser:
     pog.add_argument('--mask-file', default='')
     pog.add_argument('--request-file', default=None, help='Request text file excluded from copy-check (alias for one --shared-file)')
     pog.add_argument('--shared-file', action='append', default=[], help='Repeatable shared input file given to both candidate and oracle; excluded from copy-check')
+    pog.add_argument('--copy-base-ref', default='', help='Commit the oracles were built on; copy-check ignores runs both sides share in order with the graded files at this commit')
     pog.add_argument('--exact-limit', type=int, default=16)
     pog.add_argument('--norm-limit', type=int, default=28)
     pog.add_argument('--timeout', type=int, default=60)
@@ -2459,6 +3057,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcc.add_argument('--mask-file', default='')
     pcc.add_argument('--request-file', default=None, help='Request text file excluded from copy-check (alias for one --shared-file)')
     pcc.add_argument('--shared-file', action='append', default=[], help='Repeatable shared input file given to both candidate and oracle; excluded from copy-check')
+    pcc.add_argument('--base-file', action='append', default=[], help='Repeatable base-commit version of a graded file; runs both sides share in order with it are not counted')
     pcc.add_argument('--forbidden-names', default='')
     pcc.add_argument('--exact-limit', type=int, default=16)
     pcc.add_argument('--norm-limit', type=int, default=28)
