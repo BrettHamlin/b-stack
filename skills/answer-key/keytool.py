@@ -1083,32 +1083,35 @@ def _base_discounted_positions(
         # Check if an ordered chain covers all of pts, or covers all of pts except tiny (< k_base)
         # trimmed boundary tails between two in-order spans.
         expanded.sort(key=lambda item: (item[1], item[0]))
-        best_end_b = [inf] * (num_pts + 1)
-        best_end_b[0] = -1
+        # State at v: best (covered_count, -end_b) achievable ending at pts[v - 1].
+        # Allow skipping < k_base leading boundary tokens (w == 0, u < k_base), < k_base interior trimmed tokens,
+        # and < k_base trailing boundary tokens, while preferring maximum covered_count (then earliest end_b).
+        best_score: list[tuple[int, int]] = [(-1, -inf)] * (num_pts + 1)
+        best_score[0] = (0, 1)  # end_b = -1 -> -end_b = 1
         parent: list[tuple[int, int, int, int, bool] | None] = [None] * (num_pts + 1)
         for u, v, m_lo, m_hi, diag in expanded:
             end_b = pts[v - 1] + diag
-            if end_b >= best_end_b[v]:
-                continue
             for w in range(u, v):
-                if best_end_b[w] < pts[w] + diag:
-                    best_end_b[v] = end_b
-                    parent[v] = (w, m_lo, m_hi, diag, True)
-                    break
-            # Also allow skipping a small (< k_base) boundary tail after an earlier trimmed segment
-            # when starting this span at u (pts[u] + diag > best_end_b[w]).
-            if best_end_b[v] > end_b:
-                for w in range(max(1, u - (k_base - 1)), u):
-                    if best_end_b[w] < pts[u] + diag and u - w < k_base:
-                        best_end_b[v] = end_b
+                cov_w, neg_eb_w = best_score[w]
+                if cov_w >= 0 and (-neg_eb_w) < pts[w] + diag:
+                    cand = (cov_w + (v - w), -end_b)
+                    if cand > best_score[v]:
+                        best_score[v] = cand
+                        parent[v] = (w, m_lo, m_hi, diag, True)
+            for w in range(max(0, u - (k_base - 1)), u):
+                cov_w, neg_eb_w = best_score[w]
+                if cov_w >= 0 and (-neg_eb_w) < pts[u] + diag and u - w < k_base:
+                    cand = (cov_w + (v - u), -end_b)
+                    if cand > best_score[v]:
+                        best_score[v] = cand
                         parent[v] = (w, m_lo, m_hi, diag, False)
-                        break
         cur_v = -1
+        best_final = (-1, -inf)
         for end_v in range(num_pts, max(0, num_pts - k_base), -1):
-            if best_end_b[end_v] < inf:
+            if best_score[end_v] > best_final:
+                best_final = best_score[end_v]
                 cur_v = end_v
-                break
-        if cur_v <= 0:
+        if cur_v <= 0 or best_final[0] <= 0:
             continue
 
         # Reconstruct monotonic chain of (seg_lo, seg_hi, diag) and the exact discounted offsets.
@@ -1134,11 +1137,33 @@ def _base_discounted_positions(
         for c_lo, c_hi, _ in container_runs:
             if any(seg_lo <= c_lo and c_hi <= seg_hi for seg_lo, seg_hi, _ in chain):
                 continue
-            ov_segs = [
+            raw_ov_segs = [
                 (max(c_lo, seg_lo), min(c_hi, seg_hi), diag)
                 for seg_lo, seg_hi, diag in chain
                 if min(c_hi, seg_hi) > max(c_lo, seg_lo)
             ]
+            if not raw_ov_segs:
+                continue
+            # Snap segment endpoints so they never split a multi-token element (e.g. `Codes.V13` or `-5`).
+            elem_spans: list[tuple[int, int]] = []
+            ep = c_lo
+            while ep < c_hi:
+                el_hit = _base_elem_at(base_a, i + ep, i + c_hi)
+                if el_hit is not None:
+                    e_end = el_hit[1] - i
+                    elem_spans.append((ep, e_end))
+                    ep = e_end
+                else:
+                    ep += 1
+            ov_segs: list[tuple[int, int, int]] = []
+            for s_lo, s_hi, diag in raw_ov_segs:
+                for e_lo, e_hi in elem_spans:
+                    if e_lo < s_lo < e_hi:
+                        s_lo = e_hi
+                    if e_lo < s_hi < e_hi:
+                        s_hi = e_lo
+                if s_lo < s_hi:
+                    ov_segs.append((s_lo, s_hi, diag))
             if not ov_segs:
                 continue
             ov_lo, _, first_diag = ov_segs[0]

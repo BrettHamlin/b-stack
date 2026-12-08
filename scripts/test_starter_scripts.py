@@ -9243,6 +9243,33 @@ class AnswerKeyTests(unittest.TestCase):
         rep9_res = json.loads(p_rep9.stdout)
         self.assertFalse(rep9_res['flagged'])
 
+        # Swapping two qualified identifiers (Codes.V13 and Codes.V14) is still caught (no mid-element split).
+        base_q2 = 'ITEMS = [Codes.V1, Codes.V2, Codes.V3, Codes.V4, Codes.V5, Codes.V6, Codes.V7, Codes.V8, Codes.V9, Codes.V10, Codes.V11, Codes.V12, Codes.V13, Codes.V14]\n'
+        swap_q2 = 'ITEMS = [Codes.V1, Codes.V2, Codes.V3, Codes.V4, Codes.V5, Codes.V6, Codes.V7, Codes.V8, Codes.V9, Codes.V10, Codes.V11, Codes.V12, Codes.V14, Codes.V13]\n'
+        base_f.write_text(base_q2)
+        cand_f.write_text(swap_q2)
+        ora_f.write_text(swap_q2)
+        p_q2 = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_q2.returncode, 1, p_q2.stderr)
+        q2_res = json.loads(p_q2.stdout)
+        self.assertTrue(q2_res['flagged'])
+        self.assertEqual(q2_res['matches'][0]['exact_run'], 57)
+
+        # Independent prepend to [1..9] * 2 expanded stays accepted without failing on a leading comma match.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n')
+        cand_f.write_text('SEQ = [99, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n')
+        ora_f.write_text('SEQ = [88, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n')
+        p_pre9 = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_pre9.returncode, 0, p_pre9.stderr)
+        pre9_res = json.loads(p_pre9.stdout)
+        self.assertFalse(pre9_res['flagged'])
+
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'
         repo.mkdir()
