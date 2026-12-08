@@ -1259,6 +1259,41 @@ def _normalize_shared_entries(
     return entries
 
 
+def _mark_verbatim_spans(
+    ctoks: list[tuple[str, str]],
+    seqs: list[list[tuple[str, str]]],
+    span_idx: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]],
+    k_span: int,
+    flags: list[bool],
+) -> None:
+    """Set flags for every maximal run of ctoks (>= k_span, mixing operators and non-operators) found in order in one
+    indexed sequence. BREAK tokens end a run."""
+    n = len(ctoks)
+    for pos in range(n - k_span + 1):
+        window = ctoks[pos:pos + k_span]
+        if any(ck == 'BREAK' for ck, _ in window):
+            continue
+        hits = span_idx.get(tuple(window))
+        if not hits:
+            continue
+        for s_idx, j in hits:
+            sseq = seqs[s_idx]
+            if pos > 0 and j > 0 and ctoks[pos - 1] == sseq[j - 1]:
+                continue
+            ln = k_span
+            while (
+                pos + ln < n
+                and j + ln < len(sseq)
+                and ctoks[pos + ln][0] != 'BREAK'
+                and ctoks[pos + ln] == sseq[j + ln]
+            ):
+                ln += 1
+            span = ctoks[pos:pos + ln]
+            if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
+                for r in range(pos, pos + ln):
+                    flags[r] = True
+
+
 def _tokenize_code_with_shared_flags(
     text: str,
     masks: list[str],
@@ -1273,6 +1308,10 @@ def _tokenize_code_with_shared_flags(
     ] | None = None,
     min_request_literal_run: int = 8,
     min_shared_span: int = 12,
+    base_span_index: tuple[
+        list[list[tuple[str, str]]],
+        dict[tuple[tuple[str, str], ...], list[tuple[int, int]]],
+    ] | None = None,
 ) -> tuple[list[str], list[tuple[str, bool]], list[bool]]:
     cleaned = _strip_comments(text, suffix)
     effective_tag = break_tag or 'B'
@@ -1297,9 +1336,24 @@ def _tokenize_code_with_shared_flags(
         else:
             toks.append((kind, val, (val, True)))
 
+    # Base-commit code: only in-order verbatim runs (>= min_shared_span) are discounted. Base files never feed the
+    # literal masking below, so a literal list whose order exists only in an oracle still counts.
+    base_shared = [False] * len(toks)
+    if base_span_index is not None and base_span_index[1]:
+        base_ctoks: list[tuple[str, str]] = []
+        for idx_t, (k0, v0, _) in enumerate(toks):
+            if k0 == 'BREAK' or (k0 == 'STR' and (
+                (idx_t > 0 and toks[idx_t - 1][0] == 'STR')
+                or (idx_t + 1 < len(toks) and toks[idx_t + 1][0] == 'STR')
+            )):
+                base_ctoks.append(('BREAK', f'B:{idx_t}'))
+            else:
+                base_ctoks.append(_canon_shared_tok(k0, v0, suffix))
+        _mark_verbatim_spans(base_ctoks, base_span_index[0], base_span_index[1], max(3, min_shared_span), base_shared)
+
     all_shared_entries = _normalize_shared_entries(request_text, shared_texts)
     if not all_shared_entries:
-        return [val for _, val, _ in toks], [nt for _, _, nt in toks], [False] * len(toks)
+        return [val for _, val, _ in toks], [nt for _, _, nt in toks], base_shared
 
     combined_shared_text = '\n'.join(t for t, _ in all_shared_entries)
     min_run = max(3, min_request_literal_run)
@@ -1431,30 +1485,7 @@ def _tokenize_code_with_shared_flags(
                 ctoks.append(('BREAK', f'IMPLICIT_STR:{idx_t}'))
             else:
                 ctoks.append(_canon_shared_tok(k0, v0, suffix))
-
-        for pos in range(n - k_span + 1):
-            window = ctoks[pos:pos + k_span]
-            if any(ck == 'BREAK' for ck, _ in window):
-                continue
-            hits = span_idx.get(tuple(window))
-            if not hits:
-                continue
-            for s_idx, j in hits:
-                sseq = seqs[s_idx]
-                if pos > 0 and j > 0 and ctoks[pos - 1] == sseq[j - 1]:
-                    continue
-                ln = k_span
-                while (
-                    pos + ln < n
-                    and j + ln < len(sseq)
-                    and ctoks[pos + ln][0] != 'BREAK'
-                    and ctoks[pos + ln] == sseq[j + ln]
-                ):
-                    ln += 1
-                span = ctoks[pos:pos + ln]
-                if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
-                    for r in range(pos, pos + ln):
-                        span_shared[r] = True
+        _mark_verbatim_spans(ctoks, seqs, span_idx, k_span, span_shared)
 
     raw: list[str] = []
     norm: list[tuple[str, bool]] = []
@@ -1472,7 +1503,7 @@ def _tokenize_code_with_shared_flags(
         else:
             raw.append(toks[p][1])
             norm.append(toks[p][2])
-            shared_flags.append(span_shared[p])
+            shared_flags.append(span_shared[p] or base_shared[p])
             p += 1
     return raw, norm, shared_flags
 
@@ -1511,8 +1542,13 @@ def check_oracle_copy(
     forbidden: list[str] | None = None,
     exact_limit: int = 16,
     norm_limit: int = 28,
+    base_texts: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Compare every candidate file against every oracle file for verbatim or renamed copies."""
+    """Compare every candidate file against every oracle file for verbatim or renamed copies.
+
+    base_texts are (text, suffix) versions of the graded files at the base commit. Oracles are written on top of
+    the base, so runs both sides share in order with a base file are not counted.
+    """
     if exact_limit < 1 or norm_limit < 1:
         raise ValueError('exact_limit and norm_limit must be >= 1')
     mask_list = masks or []
@@ -1521,12 +1557,15 @@ def check_oracle_copy(
     min_shared_span = max(3, min(12, exact_limit, norm_limit))
     all_shared_entries = _normalize_shared_entries(request_text, shared_texts)
     span_index = _build_shared_span_index(all_shared_entries, min_shared_span) if all_shared_entries else None
+    base_entries = [e for e in (base_texts or []) if e[0].strip()]
+    base_index = _build_shared_span_index(base_entries, min_shared_span) if base_entries else None
     oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]], list[bool]]] = []
     for idx, op in enumerate(oracle_files):
         raw_o, norm_o, sh_o = _tokenize_code_with_shared_flags(
             op.read_text(), mask_list, op.suffix,
             break_tag=f'O{idx}', shared_texts=all_shared_entries, shared_span_index=span_index,
             min_request_literal_run=min_req_lit_run, min_shared_span=min_shared_span,
+            base_span_index=base_index,
         )
         oracle_tokens.append((op, raw_o, norm_o, sh_o))
 
@@ -1538,6 +1577,7 @@ def check_oracle_copy(
             cand_text, mask_list, cp.suffix,
             break_tag=f'C{idx}', shared_texts=all_shared_entries, shared_span_index=span_index,
             min_request_literal_run=min_req_lit_run, min_shared_span=min_shared_span,
+            base_span_index=base_index,
         )
         hits = [
             n for n in forbidden_list
@@ -1783,6 +1823,27 @@ def _resolve_candidate_path(fp: str, repo_path: Path | None) -> Path:
     return p.resolve()
 
 
+def _read_base_versions(repo_path: Path, base_sha: str, cand_paths: list[Path]) -> list[tuple[str, str]]:
+    """(text, suffix) of each candidate file at base_sha. Files new since the base, and blank or non-UTF-8 base
+    versions, are skipped."""
+    out: list[tuple[str, str]] = []
+    for cp in cand_paths:
+        try:
+            rel = cp.resolve().relative_to(repo_path.resolve())
+        except ValueError:
+            continue
+        proc = subprocess.run(['git', '-C', str(repo_path), 'show', f'{base_sha}:{rel.as_posix()}'], capture_output=True)
+        if proc.returncode != 0 or b'\x00' in proc.stdout:
+            continue
+        try:
+            text = proc.stdout.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        if text.strip():
+            out.append((text, cp.suffix))
+    return out
+
+
 def _lock_commit_and_files(
     backend: GradeBackend,
     repo_arg: str,
@@ -1908,10 +1969,15 @@ def cmd_copy_check(args: argparse.Namespace) -> int:
         masks = [line.strip() for line in Path(args.mask_file).read_text().splitlines() if line.strip()] if args.mask_file else []
         shared_texts = _load_shared_texts(args)
         forbidden = [n.strip() for n in args.forbidden_names.split(',') if n.strip()] if args.forbidden_names else []
+        base_paths = [Path(p) for p in (args.base_file or [])]
+        for p in base_paths:
+            if not p.is_file():
+                raise ValueError(f'base file not found: {p}')
         res = check_oracle_copy(
             cand_paths, oracle_paths,
             masks=masks, shared_texts=shared_texts, forbidden=forbidden,
             exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+            base_texts=[(p.read_text(encoding='utf-8'), p.suffix) for p in base_paths],
         )
     except Exception as exc:
         print(f'keytool: {exc}', file=sys.stderr)
@@ -1988,6 +2054,18 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             return 2
         if args.exact_limit < 1 or args.norm_limit < 1:
             print('keytool: --exact-limit and --norm-limit must be >= 1', file=sys.stderr)
+            return 2
+    copy_base_sha: str | None = None
+    copy_base_texts: list[tuple[str, str]] = []
+    if args.copy_base_ref:
+        if repo_path is None or not oracle_file_paths:
+            print('keytool: --copy-base-ref requires --repo and --oracle-files', file=sys.stderr)
+            return 2
+        try:
+            copy_base_sha = be.resolve_commit_sha(repo_path, args.copy_base_ref)
+            copy_base_texts = _read_base_versions(repo_path, copy_base_sha, copy_cand_paths)
+        except (ValueError, RuntimeError) as exc:
+            print(f'keytool: {exc}', file=sys.stderr)
             return 2
     oracle_hashes: dict[str, str] = {}
     for op in oracle_file_paths:
@@ -2134,6 +2212,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             copy_result = check_oracle_copy(
                 copy_cand_paths, oracle_file_paths,
                 masks=masks, shared_texts=shared_texts, exact_limit=args.exact_limit, norm_limit=args.norm_limit,
+                base_texts=copy_base_texts,
             )
         except Exception as exc:
             print(f'keytool: copy check failed: {exc}', file=sys.stderr)
@@ -2186,6 +2265,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
         'total_count': len(cases),
         'failing_rules': failing_rules,
         'copy_check': copy_result,
+        'copy_base_sha': copy_base_sha,
         'oracle_files': oracle_hashes,
         'files': graded_files,
     }
@@ -2424,6 +2504,7 @@ def build_parser() -> argparse.ArgumentParser:
     pog.add_argument('--mask-file', default='')
     pog.add_argument('--request-file', default=None, help='Request text file excluded from copy-check (alias for one --shared-file)')
     pog.add_argument('--shared-file', action='append', default=[], help='Repeatable shared input file given to both candidate and oracle; excluded from copy-check')
+    pog.add_argument('--copy-base-ref', default='', help='Commit the oracles were built on; copy-check ignores runs both sides share in order with the graded files at this commit')
     pog.add_argument('--exact-limit', type=int, default=16)
     pog.add_argument('--norm-limit', type=int, default=28)
     pog.add_argument('--timeout', type=int, default=60)
@@ -2459,6 +2540,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcc.add_argument('--mask-file', default='')
     pcc.add_argument('--request-file', default=None, help='Request text file excluded from copy-check (alias for one --shared-file)')
     pcc.add_argument('--shared-file', action='append', default=[], help='Repeatable shared input file given to both candidate and oracle; excluded from copy-check')
+    pcc.add_argument('--base-file', action='append', default=[], help='Repeatable base-commit version of a graded file; runs both sides share in order with it are not counted')
     pcc.add_argument('--forbidden-names', default='')
     pcc.add_argument('--exact-limit', type=int, default=16)
     pcc.add_argument('--norm-limit', type=int, default=28)

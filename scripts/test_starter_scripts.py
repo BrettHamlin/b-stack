@@ -8793,6 +8793,114 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(r['total_count'], 10)
         self.assertTrue(r['accepted'])
 
+    def test_oracle_grade_copy_base_ref_discounts_base_runs_but_not_oracle_only_literal_order(self) -> None:
+        # tstack #111: oracles are written on the base code, so base runs a candidate keeps are not copying. The
+        # base discount is in-order runs only: a literal list whose order exists only in an oracle still counts.
+        repo = self.root / 'base_repo'
+        repo.mkdir()
+        vault = self.root / 'base_vault'
+        vault.mkdir()
+        git_env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com',
+        }
+
+        def git(*args: str) -> str:
+            return subprocess.run(['git', *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True).stdout.strip()
+
+        base_lib = textwrap.dedent('''\
+            import json, sys
+
+            A, B, C, D, E, F = 11, 29, 47, 53, 61, 73
+            G, H, I, J, K, L = 89, 97, 101, 113, 127, 131
+
+
+            def compute_totals(rows):
+                total_a = 0.0
+                total_b = 0.0
+                for a, b in rows:
+                    total_a += a
+                    total_b += b
+                return {"a": total_a, "b": total_b, "count": len(rows)}
+
+
+            def format_stub(totals):
+                return "a=%.2f b=%.2f n=%d" % (totals["a"], totals["b"], totals["count"])
+        ''')
+        frame = textwrap.dedent('''\
+
+
+            if __name__ == "__main__":
+                payload = json.load(sys.stdin)
+                results = [{"ok": True, "value": evaluate_case(c["input"])} for c in payload["cases"]]
+                json.dump({"status": "ok", "results": results}, sys.stdout)
+        ''')
+        weights = '[97, 11, 131, 53, 29, 113, 73, 47, 127, 61, 101, 89]'
+        oracle_logic = textwrap.dedent(f'''\
+
+
+            WEIGHTS = {weights}
+
+
+            def evaluate_case(case_input):
+                sums = compute_totals(case_input["rows"])
+                if sums["b"] == 0:
+                    return None
+                return round(sums["a"] / sums["b"], 4)
+        ''')
+        own_logic = textwrap.dedent('''\
+
+
+            def evaluate_case(case_input):
+                t = compute_totals(case_input["rows"])
+                return float("%.4f" % (t["a"] / t["b"])) if t["b"] else None
+        ''')
+        oracle_a = vault / 'oracle_a.py'
+        oracle_b = vault / 'oracle_b.py'
+        for oracle in (oracle_a, oracle_b):
+            oracle.write_text(base_lib + oracle_logic + frame)
+        inputs = self.write_json('base_inputs.json', {'cases': [
+            {'layer': 'ratio', 'rule': 'R1', 'input': {'rows': [[1, 2], [3, 4]]}},
+            {'layer': 'ratio', 'rule': 'R2', 'input': {'rows': [[1, 0]]}},
+        ]})
+        app = repo / 'app.py'
+        git('init', '-b', 'main')
+        (repo / '.gitignore').write_text('__pycache__/\n')
+        app.write_text(base_lib + '\n\ndef evaluate_case(case_input):\n    return format_stub(compute_totals(case_input["rows"]))\n' + frame)
+        git('add', '.')
+        git('commit', '-m', 'base')
+        base_sha = git('rev-parse', 'HEAD')
+        rec = vault / 'rec.json'
+
+        def grade() -> dict[str, object]:
+            p = self.run_kt(
+                'oracle-grade',
+                '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
+                '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
+                '--runner', f'{sys.executable} app.py', '--inputs', str(inputs),
+                '--repo', str(repo), '--files', 'app.py', '--oracle-files', str(oracle_a), str(oracle_b),
+                '--copy-base-ref', base_sha, '--receipt-out', str(rec), '--json',
+            )
+            self.assertIn(p.returncode, (0, 1), p.stderr)
+            return json.loads(rec.read_text())
+
+        # Kept base code plus the candidate's own logic: without the base it is flagged; with it, accepted.
+        app.write_text(base_lib + own_logic + frame)
+        git('commit', '-am', 'own logic')
+        self.assertEqual(self.run_kt('copy-check', '--candidate', str(app), '--oracle', str(oracle_a)).returncode, 1)
+        kept = grade()
+        self.assertEqual(kept['status'], 'ok')
+        self.assertTrue(kept['accepted'])
+        self.assertEqual(kept['copy_base_sha'], base_sha)
+
+        # The oracle's literal order is not in the base (its numbers are, as separate assignments): still flagged.
+        app.write_text(base_lib + f'\n\nTABLE = {weights}\n' + own_logic + frame)
+        git('commit', '-am', 'copy oracle weights')
+        copied = grade()
+        self.assertEqual(copied['status'], 'oracle_copy_detected')
+        self.assertFalse(copied['accepted'])
+
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'
         repo.mkdir()
