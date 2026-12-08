@@ -9217,6 +9217,32 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertFalse(pr3_res['flagged'])
         self.assertLess(pr3_res['matches'][0]['norm_run'], 28)
 
+        # Swapping two distant elements (7 and 14 in [1..20]) across separate gaps is still caught.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]\n')
+        swap_far = 'SEQ = [1, 2, 3, 4, 5, 6, 14, 8, 9, 10, 11, 12, 13, 7, 15, 16, 17, 18, 19, 20]\n'
+        cand_f.write_text(swap_far)
+        ora_f.write_text(swap_far)
+        p_far = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_far.returncode, 1, p_far.stderr)
+        far_res = json.loads(p_far.stdout)
+        self.assertTrue(far_res['flagged'])
+        self.assertEqual(far_res['matches'][0]['exact_run'], 41)
+
+        # Independent append to [1..9] * 2 expanded stays accepted without skipping leading base tokens.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n')
+        cand_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 99]\n')
+        ora_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 88]\n')
+        p_rep9 = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_rep9.returncode, 0, p_rep9.stderr)
+        rep9_res = json.loads(p_rep9.stdout)
+        self.assertFalse(rep9_res['flagged'])
+
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'
         repo.mkdir()

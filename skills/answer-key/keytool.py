@@ -1098,7 +1098,7 @@ def _base_discounted_positions(
             # Also allow skipping a small (< k_base) boundary tail after an earlier trimmed segment
             # when starting this span at u (pts[u] + diag > best_end_b[w]).
             if best_end_b[v] > end_b:
-                for w in range(max(0, u - (k_base - 1)), u):
+                for w in range(max(1, u - (k_base - 1)), u):
                     if best_end_b[w] < pts[u] + diag and u - w < k_base:
                         best_end_b[v] = end_b
                         parent[v] = (w, m_lo, m_hi, diag, False)
@@ -1170,36 +1170,34 @@ def _base_discounted_positions(
                     base_c_hi += 2
                 else:
                     break
-            base_prefix_list = _extract_base_elems(sseq, base_c_lo, b_ov_lo)
-            base_suffix_list = _extract_base_elems(sseq, b_ov_hi, base_c_hi)
-            base_prefix = set(base_prefix_list)
-            base_suffix = set(base_suffix_list)
-            run_before = _extract_base_elems(base_a, i + c_lo, i + ov_lo)
-            run_after = _extract_base_elems(base_a, i + ov_hi, i + c_hi)
-            before_in_prefix = [el for el in run_before if el in base_prefix]
-            after_in_suffix = [el for el in run_after if el in base_suffix]
-            gap_reordered = False
-            for g_i in range(len(ov_segs) - 1):
-                _, prev_hi, prev_diag = ov_segs[g_i]
-                next_lo, _, next_diag = ov_segs[g_i + 1]
-                if prev_hi < next_lo:
+            base_anchored: list[tuple[str, str]] = []
+            run_anchored: list[tuple[str, str]] = []
+            unmatched_base_set: set[tuple[str, str]] = set()
+            base_pref = _extract_base_elems(sseq, base_c_lo, b_ov_lo)
+            unmatched_base_set.update(base_pref)
+            base_anchored.extend(base_pref)
+            run_anchored.extend(_extract_base_elems(base_a, i + c_lo, i + ov_lo))
+            for g_i in range(len(ov_segs)):
+                anchor = ('ANCHOR', str(g_i))
+                base_anchored.append(anchor)
+                run_anchored.append(anchor)
+                if g_i + 1 < len(ov_segs):
+                    _, prev_hi, prev_diag = ov_segs[g_i]
+                    next_lo, _, next_diag = ov_segs[g_i + 1]
                     b_gap_lo = prev_hi + prev_diag
                     b_gap_hi = next_lo + next_diag
                     if b_gap_lo < b_gap_hi:
-                        base_gap_list = _extract_base_elems(sseq, b_gap_lo, b_gap_hi)
-                        base_gap_set = set(base_gap_list)
-                        run_gap = _extract_base_elems(base_a, i + prev_hi, i + next_lo)
-                        gap_in_base = [el for el in run_gap if el in base_gap_set]
-                        if len(gap_in_base) >= 2 and not _is_in_order_subseq(gap_in_base, base_gap_list):
-                            gap_reordered = True
-                            break
-            rotated_container = (
-                gap_reordered
-                or any(el in base_prefix for el in run_after)
-                or any(el in base_suffix for el in run_before)
-                or (len(before_in_prefix) >= 2 and not _is_in_order_subseq(before_in_prefix, base_prefix_list))
-                or (len(after_in_suffix) >= 2 and not _is_in_order_subseq(after_in_suffix, base_suffix_list))
-            )
+                        bg = _extract_base_elems(sseq, b_gap_lo, b_gap_hi)
+                        unmatched_base_set.update(bg)
+                        base_anchored.extend(bg)
+                    if prev_hi < next_lo:
+                        run_anchored.extend(_extract_base_elems(base_a, i + prev_hi, i + next_lo))
+            base_suff = _extract_base_elems(sseq, b_ov_hi, base_c_hi)
+            unmatched_base_set.update(base_suff)
+            base_anchored.extend(base_suff)
+            run_anchored.extend(_extract_base_elems(base_a, i + ov_hi, i + c_hi))
+            filtered_run = [el for el in run_anchored if el[0] == 'ANCHOR' or el in unmatched_base_set]
+            rotated_container = bool(unmatched_base_set) and not _is_in_order_subseq(filtered_run, base_anchored)
             if rotated_container:
                 for pos in range(c_lo, c_hi):
                     discounted.discard(pos)
