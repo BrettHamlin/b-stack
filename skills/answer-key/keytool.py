@@ -831,12 +831,95 @@ def _tokenize(text: str, masks: list[str]) -> tuple[list[str], list[tuple[str, b
     return raw, norm
 
 
+MIN_BASE_SPAN = 12
+
+
+def _base_discounted_positions(
+    base_a: list[tuple[str, str]],
+    base_b: list[tuple[str, str]],
+    i: int,
+    j: int,
+    n: int,
+    base_index: tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]],
+    k_base: int,
+    shared_a: list[bool] | None = None,
+    shared_b: list[bool] | None = None,
+) -> set[int]:
+    """Return run offsets m in [0, n) discounted as base-commit code.
+
+    Only contiguous sub-spans (>= k_base, mixing operators and non-operators, matching both candidate and oracle
+    verbatim) that appear in a single base file are considered. If the run's non-shared base-matched positions
+    cannot be explained by a single (base_file, base_pos - run_offset) alignment (e.g. reordered or spliced base
+    fragments), no base discount is applied to the run.
+    """
+    seqs, span_idx = base_index
+    if not span_idx or n < k_base:
+        return set()
+    diag_spans: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for m in range(n - k_base + 1):
+        if base_a[i + m][0] == 'BREAK' or base_a[i + m] != base_b[j + m]:
+            continue
+        window = base_a[i + m:i + m + k_base]
+        if any(ck == 'BREAK' for ck, _ in window):
+            continue
+        if window != base_b[j + m:j + m + k_base]:
+            continue
+        hits = span_idx.get(tuple(window))
+        if not hits:
+            continue
+        for s_idx, b_pos in hits:
+            sseq = seqs[s_idx]
+            if (
+                m > 0
+                and b_pos > 0
+                and base_a[i + m - 1][0] != 'BREAK'
+                and base_a[i + m - 1] == base_b[j + m - 1] == sseq[b_pos - 1]
+            ):
+                continue
+            ln = k_base
+            while (
+                m + ln < n
+                and b_pos + ln < len(sseq)
+                and base_a[i + m + ln][0] != 'BREAK'
+                and base_a[i + m + ln] == base_b[j + m + ln] == sseq[b_pos + ln]
+            ):
+                ln += 1
+            span = base_a[i + m:i + m + ln]
+            if any(ck == 'OP' for ck, _ in span) and any(ck != 'OP' for ck, _ in span):
+                diag_spans.setdefault((s_idx, b_pos - m), []).append((m, m + ln))
+    if not diag_spans:
+        return set()
+    covered_all: set[int] = set()
+    diag_covered: dict[tuple[int, int], set[int]] = {}
+    for diag, intervals in diag_spans.items():
+        pts: set[int] = set()
+        for lo, hi in intervals:
+            for pos in range(lo, hi):
+                if shared_a is not None and shared_b is not None and shared_a[i + pos] and shared_b[j + pos]:
+                    continue
+                pts.add(pos)
+        if pts:
+            diag_covered[diag] = pts
+            covered_all.update(pts)
+    if not covered_all:
+        return set()
+    for pts in diag_covered.values():
+        if pts == covered_all:
+            return covered_all
+    return set()
+
+
 def _max_exact_run(
     a: list[str],
     b: list[str],
     seed_k: int,
     shared_a: list[bool] | None = None,
     shared_b: list[bool] | None = None,
+    *,
+    base_a: list[tuple[str, str]] | None = None,
+    base_b: list[tuple[str, str]] | None = None,
+    base_index: tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]] | None = None,
+    min_base_span: int = MIN_BASE_SPAN,
 ) -> int:
     k = max(1, min(6, seed_k))
     if len(a) < k or len(b) < k:
@@ -852,8 +935,18 @@ def _max_exact_run(
             n = k
             while i + n < len(a) and j + n < len(b) and a[i + n] == b[j + n]:
                 n += 1
-            if shared_a is not None and shared_b is not None:
-                eff = sum(1 for m in range(n) if not (shared_a[i + m] and shared_b[j + m]))
+            base_disc = (
+                _base_discounted_positions(base_a, base_b, i, j, n, base_index, min_base_span, shared_a, shared_b)
+                if base_index is not None and base_a is not None and base_b is not None
+                else set()
+            )
+            if (shared_a is not None and shared_b is not None) or base_disc:
+                eff = sum(
+                    1 for m in range(n)
+                    if m not in base_disc and not (
+                        shared_a is not None and shared_b is not None and shared_a[i + m] and shared_b[j + m]
+                    )
+                )
             else:
                 eff = n
             if eff > best:
@@ -867,6 +960,11 @@ def _max_norm_run(
     seed_k: int,
     shared_a: list[bool] | None = None,
     shared_b: list[bool] | None = None,
+    *,
+    base_a: list[tuple[str, str]] | None = None,
+    base_b: list[tuple[str, str]] | None = None,
+    base_index: tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]] | None = None,
+    min_base_span: int = MIN_BASE_SPAN,
 ) -> tuple[int, int]:
     k = max(1, min(8, seed_k))
     min_punct = min(6, max(1, seed_k // 3))
@@ -885,10 +983,23 @@ def _max_norm_run(
             n = k
             while i + n < len(a_tok) and j + n < len(b_tok) and a_tok[i + n] == b_tok[j + n]:
                 n += 1
-            if shared_a is not None and shared_b is not None:
-                eff_n = sum(1 for m in range(n) if not (shared_a[i + m] and shared_b[j + m]))
+            base_disc = (
+                _base_discounted_positions(base_a, base_b, i, j, n, base_index, min_base_span, shared_a, shared_b)
+                if base_index is not None and base_a is not None and base_b is not None
+                else set()
+            )
+            if (shared_a is not None and shared_b is not None) or base_disc:
+                eff_n = sum(
+                    1 for m in range(n)
+                    if m not in base_disc and not (
+                        shared_a is not None and shared_b is not None and shared_a[i + m] and shared_b[j + m]
+                    )
+                )
                 eff_punct = sum(
-                    1 for m in range(n) if a[i + m][1] and not (shared_a[i + m] and shared_b[j + m])
+                    1 for m in range(n)
+                    if a[i + m][1] and m not in base_disc and not (
+                        shared_a is not None and shared_b is not None and shared_a[i + m] and shared_b[j + m]
+                    )
                 )
             else:
                 eff_n = n
@@ -1210,6 +1321,28 @@ def _build_shared_span_index(
     return seqs, idx
 
 
+def _tokenize_base_entry(text: str, suffix: str = '') -> list[tuple[str, str]]:
+    """Tokenize one base-commit source file verbatim (stripping comments only; no bool/null or quote canonicalization)."""
+    cleaned = _strip_comments(text, suffix)
+    return [(m.lastgroup or '', m.group()) for m in CODE_TOKEN_RE.finditer(cleaned)]
+
+
+def _build_base_span_index(
+    base_entries: list[tuple[str, str]],
+    min_span: int = MIN_BASE_SPAN,
+) -> tuple[list[list[tuple[str, str]]], dict[tuple[tuple[str, str], ...], list[tuple[int, int]]]]:
+    """Index verbatim k-grams of each base file separately so spans never bridge across distinct base files."""
+    k = max(3, min_span)
+    seqs: list[list[tuple[str, str]]] = []
+    idx: dict[tuple[tuple[str, str], ...], list[tuple[int, int]]] = {}
+    for s_idx, (text, suffix) in enumerate(base_entries):
+        seq = _tokenize_base_entry(text, suffix)
+        seqs.append(seq)
+        for j in range(len(seq) - k + 1):
+            idx.setdefault(tuple(seq[j:j + k]), []).append((s_idx, j))
+    return seqs, idx
+
+
 def _load_shared_texts(args: argparse.Namespace) -> list[tuple[str, str]]:
     """Load non-blank UTF-8 (text, suffix) pairs from --request-file (alias) and repeatable --shared-file inputs."""
     sources: list[tuple[str, str]] = []
@@ -1308,11 +1441,7 @@ def _tokenize_code_with_shared_flags(
     ] | None = None,
     min_request_literal_run: int = 8,
     min_shared_span: int = 12,
-    base_span_index: tuple[
-        list[list[tuple[str, str]]],
-        dict[tuple[tuple[str, str], ...], list[tuple[int, int]]],
-    ] | None = None,
-) -> tuple[list[str], list[tuple[str, bool]], list[bool]]:
+) -> tuple[list[str], list[tuple[str, bool]], list[bool], list[tuple[str, str]]]:
     cleaned = _strip_comments(text, suffix)
     effective_tag = break_tag or 'B'
     break_sentinel = f'__KEYTOOL_BREAK_{break_tag}__' if break_tag else ''
@@ -1336,24 +1465,20 @@ def _tokenize_code_with_shared_flags(
         else:
             toks.append((kind, val, (val, True)))
 
-    # Base-commit code: only in-order verbatim runs (>= min_shared_span) are discounted. Base files never feed the
-    # literal masking below, so a literal list whose order exists only in an oracle still counts.
-    base_shared = [False] * len(toks)
-    if base_span_index is not None and base_span_index[1]:
-        base_ctoks: list[tuple[str, str]] = []
-        for idx_t, (k0, v0, _) in enumerate(toks):
-            if k0 == 'BREAK' or (k0 == 'STR' and (
-                (idx_t > 0 and toks[idx_t - 1][0] == 'STR')
-                or (idx_t + 1 < len(toks) and toks[idx_t + 1][0] == 'STR')
-            )):
-                base_ctoks.append(('BREAK', f'B:{idx_t}'))
-            else:
-                base_ctoks.append(_canon_shared_tok(k0, v0, suffix))
-        _mark_verbatim_spans(base_ctoks, base_span_index[0], base_span_index[1], max(3, min_shared_span), base_shared)
+    # Verbatim tokens for base-commit matching (no bool/null or quote canonicalization).
+    base_toks_raw: list[tuple[str, str]] = []
+    for idx_t, (k0, v0, _) in enumerate(toks):
+        if k0 == 'BREAK' or (k0 == 'STR' and (
+            (idx_t > 0 and toks[idx_t - 1][0] == 'STR')
+            or (idx_t + 1 < len(toks) and toks[idx_t + 1][0] == 'STR')
+        )):
+            base_toks_raw.append(('BREAK', f'B:{idx_t}'))
+        else:
+            base_toks_raw.append((k0, v0))
 
     all_shared_entries = _normalize_shared_entries(request_text, shared_texts)
     if not all_shared_entries:
-        return [val for _, val, _ in toks], [nt for _, _, nt in toks], base_shared
+        return [val for _, val, _ in toks], [nt for _, _, nt in toks], [False] * len(toks), base_toks_raw
 
     combined_shared_text = '\n'.join(t for t, _ in all_shared_entries)
     min_run = max(3, min_request_literal_run)
@@ -1490,6 +1615,7 @@ def _tokenize_code_with_shared_flags(
     raw: list[str] = []
     norm: list[tuple[str, bool]] = []
     shared_flags: list[bool] = []
+    base_toks: list[tuple[str, str]] = []
     p = 0
     while p < n:
         if lit_masked[p]:
@@ -1500,12 +1626,14 @@ def _tokenize_code_with_shared_flags(
             raw.append(bt)
             norm.append((bt, False))
             shared_flags.append(False)
+            base_toks.append(('BREAK', bt))
         else:
             raw.append(toks[p][1])
             norm.append(toks[p][2])
-            shared_flags.append(span_shared[p] or base_shared[p])
+            shared_flags.append(span_shared[p])
+            base_toks.append(base_toks_raw[p])
             p += 1
-    return raw, norm, shared_flags
+    return raw, norm, shared_flags, base_toks
 
 
 def _tokenize_code(
@@ -1523,7 +1651,7 @@ def _tokenize_code(
     min_request_literal_run: int = 8,
     min_shared_span: int = 12,
 ) -> tuple[list[str], list[tuple[str, bool]]]:
-    raw, norm, _ = _tokenize_code_with_shared_flags(
+    raw, norm, _, _ = _tokenize_code_with_shared_flags(
         text, masks, suffix,
         break_tag=break_tag, request_text=request_text, shared_texts=shared_texts,
         shared_span_index=shared_span_index,
@@ -1558,34 +1686,38 @@ def check_oracle_copy(
     all_shared_entries = _normalize_shared_entries(request_text, shared_texts)
     span_index = _build_shared_span_index(all_shared_entries, min_shared_span) if all_shared_entries else None
     base_entries = [e for e in (base_texts or []) if e[0].strip()]
-    base_index = _build_shared_span_index(base_entries, min_shared_span) if base_entries else None
-    oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]], list[bool]]] = []
+    base_index = _build_base_span_index(base_entries, MIN_BASE_SPAN) if base_entries else None
+    oracle_tokens: list[tuple[Path, list[str], list[tuple[str, bool]], list[bool], list[tuple[str, str]]]] = []
     for idx, op in enumerate(oracle_files):
-        raw_o, norm_o, sh_o = _tokenize_code_with_shared_flags(
+        raw_o, norm_o, sh_o, base_o = _tokenize_code_with_shared_flags(
             op.read_text(), mask_list, op.suffix,
             break_tag=f'O{idx}', shared_texts=all_shared_entries, shared_span_index=span_index,
             min_request_literal_run=min_req_lit_run, min_shared_span=min_shared_span,
-            base_span_index=base_index,
         )
-        oracle_tokens.append((op, raw_o, norm_o, sh_o))
+        oracle_tokens.append((op, raw_o, norm_o, sh_o, base_o))
 
     matches: list[dict[str, Any]] = []
     any_flagged = False
     for idx, cp in enumerate(candidate_files):
         cand_text = cp.read_text()
-        raw_c, norm_c, sh_c = _tokenize_code_with_shared_flags(
+        raw_c, norm_c, sh_c, base_c = _tokenize_code_with_shared_flags(
             cand_text, mask_list, cp.suffix,
             break_tag=f'C{idx}', shared_texts=all_shared_entries, shared_span_index=span_index,
             min_request_literal_run=min_req_lit_run, min_shared_span=min_shared_span,
-            base_span_index=base_index,
         )
         hits = [
             n for n in forbidden_list
             if re.search(rf'(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])', cand_text)
         ]
-        for op, raw_o, norm_o, sh_o in oracle_tokens:
-            exact_run = _max_exact_run(raw_c, raw_o, exact_limit, sh_c, sh_o)
-            norm_run, norm_punct = _max_norm_run(norm_c, norm_o, norm_limit, sh_c, sh_o)
+        for op, raw_o, norm_o, sh_o, base_o in oracle_tokens:
+            exact_run = _max_exact_run(
+                raw_c, raw_o, exact_limit, sh_c, sh_o,
+                base_a=base_c, base_b=base_o, base_index=base_index, min_base_span=MIN_BASE_SPAN,
+            )
+            norm_run, norm_punct = _max_norm_run(
+                norm_c, norm_o, norm_limit, sh_c, sh_o,
+                base_a=base_c, base_b=base_o, base_index=base_index, min_base_span=MIN_BASE_SPAN,
+            )
             flagged = bool(hits) or exact_run >= exact_limit or norm_run >= norm_limit
             if flagged:
                 any_flagged = True

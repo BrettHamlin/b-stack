@@ -8873,7 +8873,7 @@ class AnswerKeyTests(unittest.TestCase):
         base_sha = git('rev-parse', 'HEAD')
         rec = vault / 'rec.json'
 
-        def grade() -> dict[str, object]:
+        def grade(expected_rc: int) -> dict[str, object]:
             p = self.run_kt(
                 'oracle-grade',
                 '--oracle-a', f'{sys.executable} {oracle_a}', '--model-a', 'gpt-6.2-sol',
@@ -8882,14 +8882,14 @@ class AnswerKeyTests(unittest.TestCase):
                 '--repo', str(repo), '--files', 'app.py', '--oracle-files', str(oracle_a), str(oracle_b),
                 '--copy-base-ref', base_sha, '--receipt-out', str(rec), '--json',
             )
-            self.assertIn(p.returncode, (0, 1), p.stderr)
+            self.assertEqual(p.returncode, expected_rc, p.stderr)
             return json.loads(rec.read_text())
 
         # Kept base code plus the candidate's own logic: without the base it is flagged; with it, accepted.
         app.write_text(base_lib + own_logic + frame)
         git('commit', '-am', 'own logic')
         self.assertEqual(self.run_kt('copy-check', '--candidate', str(app), '--oracle', str(oracle_a)).returncode, 1)
-        kept = grade()
+        kept = grade(0)
         self.assertEqual(kept['status'], 'ok')
         self.assertTrue(kept['accepted'])
         self.assertEqual(kept['copy_base_sha'], base_sha)
@@ -8897,9 +8897,71 @@ class AnswerKeyTests(unittest.TestCase):
         # The oracle's literal order is not in the base (its numbers are, as separate assignments): still flagged.
         app.write_text(base_lib + f'\n\nTABLE = {weights}\n' + own_logic + frame)
         git('commit', '-am', 'copy oracle weights')
-        copied = grade()
+        copied = grade(1)
         self.assertEqual(copied['status'], 'oracle_copy_detected')
         self.assertFalse(copied['accepted'])
+
+        # Reordered base fragments (swapped halves of a 16-value base list) cannot discount an oracle-only order.
+        base_f = vault / 'base_probe.py'
+        ora_f = vault / 'ora_probe.py'
+        cand_f = vault / 'cand_probe.py'
+        base_f.write_text(
+            'SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n'
+        )
+        swapped = 'SEQ = [9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8]\n'
+        ora_f.write_text(swapped)
+        cand_f.write_text(swapped)
+        p_swap = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_swap.returncode, 1, p_swap.stderr)
+        swap_res = json.loads(p_swap.stdout)
+        self.assertTrue(swap_res['flagged'])
+        self.assertGreaterEqual(swap_res['matches'][0]['exact_run'], 16)
+
+        # Reordered base function blocks copied with a renamed identifier still trip the normalized check.
+        block_a = '    x = a[0] + a[1] * 2 - a[2] + 3\n    y = x * 4 - a[3] + 5\n'
+        block_b = '    u = b[0] + b[1] * 6 - b[2] + 7\n    v = u * 8 - b[3] + 9\n'
+        base_f.write_text(f'def base_fn(a, b):\n{block_a}{block_b}    return x + y + u + v\n')
+        ora_f.write_text(f'def oracle_fn(a, b):\n{block_b}{block_a}    return u + v + x + y\n')
+        cand_f.write_text(f'def renamed_fn(a, b):\n{block_b}{block_a}    return u + v + x + y\n')
+        p_reord = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_reord.returncode, 1, p_reord.stderr)
+        reord_res = json.loads(p_reord.stdout)
+        self.assertTrue(reord_res['flagged'])
+        self.assertGreaterEqual(reord_res['matches'][0]['norm_run'], 28)
+
+        # Base matching never equates distinct language tokens such as Python variable `null` and literal `None`.
+        base_f.write_text('null = 27\nVALS = [1, 2, 3, 4, null, 6, 7, 8, 9, 10]\n')
+        none_list = 'VALS = [1, 2, 3, 4, None, 6, 7, 8, 9, 10]\n'
+        ora_f.write_text(none_list)
+        cand_f.write_text(none_list)
+        p_null = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_null.returncode, 1, p_null.stderr)
+        null_res = json.loads(p_null.stdout)
+        self.assertTrue(null_res['flagged'])
+        self.assertGreaterEqual(null_res['matches'][0]['exact_run'], 16)
+
+        # Lowering --exact-limit below 12 does not shrink the 12-token base-discount minimum.
+        short_run = 'RES = [1, 2, 3, 4]\n'  # 11 tokens (< 12)
+        base_f.write_text(short_run)
+        ora_f.write_text(short_run)
+        cand_f.write_text(short_run)
+        p_lim = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--exact-limit', '10', '--json',
+        )
+        self.assertEqual(p_lim.returncode, 1, p_lim.stderr)
+        lim_res = json.loads(p_lim.stdout)
+        self.assertTrue(lim_res['flagged'])
+        self.assertGreaterEqual(lim_res['matches'][0]['exact_run'], 10)
 
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'
