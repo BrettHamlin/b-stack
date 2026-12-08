@@ -9158,7 +9158,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_q.returncode, 1, p_q.stderr)
         q_res = json.loads(p_q.stdout)
         self.assertTrue(q_res['flagged'])
-        self.assertGreaterEqual(q_res['matches'][0]['exact_run'], 16)
+        self.assertEqual(q_res['matches'][0]['exact_run'], 59)
 
         # Independent insertion repeating a neighboring value ([1..5, 5, 6..14] vs [1..5, 8, 6..14]) is accepted.
         base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
@@ -9172,6 +9172,50 @@ class AnswerKeyTests(unittest.TestCase):
         dup_res = json.loads(p_dup.stdout)
         self.assertFalse(dup_res['flagged'])
         self.assertLess(dup_res['matches'][0]['norm_run'], 28)
+
+        # Swapping two interior elements (6 and 7 in [1..14]) is still caught.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
+        swap_mid = 'SEQ = [1, 2, 3, 4, 5, 7, 6, 8, 9, 10, 11, 12, 13, 14]\n'
+        cand_f.write_text(swap_mid)
+        ora_f.write_text(swap_mid)
+        p_mid = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_mid.returncode, 1, p_mid.stderr)
+        mid_res = json.loads(p_mid.stdout)
+        self.assertTrue(mid_res['flagged'])
+        self.assertEqual(mid_res['matches'][0]['exact_run'], 29)
+
+        # Independent append to a repeated-pattern base list ([1..7, 1..7] + 99 vs 88) stays accepted.
+        rep_base = 'SEQ = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7]\n'
+        base_f.write_text(rep_base)
+        cand_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 99]\n')
+        ora_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 88]\n')
+        p_rep = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_rep.returncode, 0, p_rep.stderr)
+        rep_res = json.loads(p_rep.stdout)
+        self.assertFalse(rep_res['flagged'])
+
+        # Multi-line insertion (3 print calls) immediately before unchanged print(a) keeps surrounding base discount.
+        base_f.write_text(f'def show(a, b):\n{block_a}    print(a)\n{block_2}    return x + y + total\n')
+        cand_f.write_text(
+            f'def show(a, b):\n{block_a}    print(11)\n    print(12)\n    print(13)\n    print(a)\n{block_2}    return x + y + total\n'
+        )
+        ora_f.write_text(
+            f'def show(a, b):\n{block_a}    print(21)\n    print(22)\n    print(23)\n    print(a)\n{block_2}    return x + y + total\n'
+        )
+        p_pr3 = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_pr3.returncode, 0, p_pr3.stderr)
+        pr3_res = json.loads(p_pr3.stdout)
+        self.assertFalse(pr3_res['flagged'])
+        self.assertLess(pr3_res['matches'][0]['norm_run'], 28)
 
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'

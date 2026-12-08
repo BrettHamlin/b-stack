@@ -1099,17 +1099,21 @@ def _base_discounted_positions(
             # when starting this span at u (pts[u] + diag > best_end_b[w]).
             if best_end_b[v] > end_b:
                 for w in range(max(0, u - (k_base - 1)), u):
-                    if best_end_b[w] < pts[u] + diag and pts[u] - pts[w] < k_base:
+                    if best_end_b[w] < pts[u] + diag and u - w < k_base:
                         best_end_b[v] = end_b
                         parent[v] = (w, m_lo, m_hi, diag, False)
                         break
-        if best_end_b[num_pts] >= inf:
+        cur_v = -1
+        for end_v in range(num_pts, max(0, num_pts - k_base), -1):
+            if best_end_b[end_v] < inf:
+                cur_v = end_v
+                break
+        if cur_v <= 0:
             continue
 
         # Reconstruct monotonic chain of (seg_lo, seg_hi, diag) and the exact discounted offsets.
         chain: list[tuple[int, int, int]] = []
         discounted: set[int] = set()
-        cur_v = num_pts
         while cur_v > 0:
             step = parent[cur_v]
             assert step is not None
@@ -1174,8 +1178,24 @@ def _base_discounted_positions(
             run_after = _extract_base_elems(base_a, i + ov_hi, i + c_hi)
             before_in_prefix = [el for el in run_before if el in base_prefix]
             after_in_suffix = [el for el in run_after if el in base_suffix]
+            gap_reordered = False
+            for g_i in range(len(ov_segs) - 1):
+                _, prev_hi, prev_diag = ov_segs[g_i]
+                next_lo, _, next_diag = ov_segs[g_i + 1]
+                if prev_hi < next_lo:
+                    b_gap_lo = prev_hi + prev_diag
+                    b_gap_hi = next_lo + next_diag
+                    if b_gap_lo < b_gap_hi:
+                        base_gap_list = _extract_base_elems(sseq, b_gap_lo, b_gap_hi)
+                        base_gap_set = set(base_gap_list)
+                        run_gap = _extract_base_elems(base_a, i + prev_hi, i + next_lo)
+                        gap_in_base = [el for el in run_gap if el in base_gap_set]
+                        if len(gap_in_base) >= 2 and not _is_in_order_subseq(gap_in_base, base_gap_list):
+                            gap_reordered = True
+                            break
             rotated_container = (
-                any(el in base_prefix for el in run_after)
+                gap_reordered
+                or any(el in base_prefix for el in run_after)
                 or any(el in base_suffix for el in run_before)
                 or (len(before_in_prefix) >= 2 and not _is_in_order_subseq(before_in_prefix, base_prefix_list))
                 or (len(after_in_suffix) >= 2 and not _is_in_order_subseq(after_in_suffix, base_suffix_list))
