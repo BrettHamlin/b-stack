@@ -837,13 +837,35 @@ MIN_ROTATED_FRAGMENT = 5
 
 
 def _base_elem_at(seq: list[tuple[str, str]], pos: int, end: int) -> tuple[tuple[str, str], int] | None:
-    """Parse one simple container element (literal, signed number, or identifier) at pos."""
+    """Parse one simple container element (literal, signed number, or simple/qualified identifier) at pos."""
     ck, cv = seq[pos]
-    if ck in ('STR', 'NUM', 'ID'):
+    if ck in ('STR', 'NUM'):
         return (ck, cv), pos + 1
+    if ck == 'ID':
+        parts = [cv]
+        nxt = pos + 1
+        while nxt + 1 < end and seq[nxt][0] == 'OP' and seq[nxt][1] in ('.', '::') and seq[nxt + 1][0] == 'ID':
+            parts.append(seq[nxt][1])
+            parts.append(seq[nxt + 1][1])
+            nxt += 2
+        if len(parts) == 1:
+            return ('ID', cv), nxt
+        return ('QUAL', ''.join(parts)), nxt
     if ck == 'OP' and cv == '-' and pos + 1 < end and seq[pos + 1][0] == 'NUM':
         return ('NUM', '-' + seq[pos + 1][1]), pos + 2
     return None
+
+
+def _is_in_order_subseq(sub: list[tuple[str, str]], seq: list[tuple[str, str]]) -> bool:
+    """Return True if all elements of sub appear in seq in strictly increasing index order."""
+    it = iter(seq)
+    for item in sub:
+        for cand in it:
+            if cand == item:
+                break
+        else:
+            return False
+    return True
 
 
 def _is_base_lit_sep(tok: tuple[str, str]) -> bool:
@@ -1034,21 +1056,28 @@ def _base_discounted_positions(
         # with the immediately following unchanged base span (e.g. `print(x)` before `print(a)`).
         expanded: list[tuple[int, int, int, int, int]] = []
         base_starts = sorted({m_lo + diag for m_lo, _, diag in spans})
+        base_ends = sorted({m_hi + diag for _, m_hi, diag in spans})
         for m_lo, m_hi, diag in spans:
             u = bisect.bisect_left(pts, m_lo)
             v = bisect.bisect_left(pts, m_hi)
             if u < v:
                 expanded.append((u, v, m_lo, m_hi, diag))
-                # If another span starts in base within (m_hi - k_base, m_hi) of this span's base end,
-                # also offer the trimmed prefix ending at that base start (leaving the conflicting tail uncovered).
                 b_lo = m_lo + diag
                 b_hi = m_hi + diag
+                # Right-trim when another span starts in base within < k_base of this span's base end.
                 for bs in base_starts:
                     if b_lo + k_base <= bs < b_hi and b_hi - bs < k_base:
                         trim_m_hi = bs - diag
                         v_trim = bisect.bisect_left(pts, trim_m_hi)
                         if u < v_trim < v:
                             expanded.append((u, v_trim, m_lo, trim_m_hi, diag))
+                # Left-trim when another span ends in base within < k_base of this span's base start.
+                for be in base_ends:
+                    if b_lo < be <= b_hi - k_base and be - b_lo < k_base:
+                        trim_m_lo = be - diag
+                        u_trim = bisect.bisect_left(pts, trim_m_lo)
+                        if u < u_trim < v:
+                            expanded.append((u_trim, v, trim_m_lo, m_hi, diag))
         if not expanded:
             continue
         # Check if an ordered chain covers all of pts, or covers all of pts except tiny (< k_base)
@@ -1101,20 +1130,17 @@ def _base_discounted_positions(
         for c_lo, c_hi, _ in container_runs:
             if any(seg_lo <= c_lo and c_hi <= seg_hi for seg_lo, seg_hi, _ in chain):
                 continue
-            best_ov = 0
-            best_seg: tuple[int, int, int] | None = None
-            for seg_lo, seg_hi, diag in chain:
-                ov = min(c_hi, seg_hi) - max(c_lo, seg_lo)
-                if ov > best_ov:
-                    best_ov = ov
-                    best_seg = (seg_lo, seg_hi, diag)
-            if best_seg is None:
+            ov_segs = [
+                (max(c_lo, seg_lo), min(c_hi, seg_hi), diag)
+                for seg_lo, seg_hi, diag in chain
+                if min(c_hi, seg_hi) > max(c_lo, seg_lo)
+            ]
+            if not ov_segs:
                 continue
-            seg_lo, seg_hi, diag = best_seg
-            ov_lo = max(c_lo, seg_lo)
-            ov_hi = min(c_hi, seg_hi)
-            b_ov_lo = ov_lo + diag
-            b_ov_hi = ov_hi + diag
+            ov_lo, _, first_diag = ov_segs[0]
+            _, ov_hi, last_diag = ov_segs[-1]
+            b_ov_lo = ov_lo + first_diag
+            b_ov_hi = ov_hi + last_diag
             # Walk backward/forward in sseq to find the enclosing base container bounds.
             base_c_lo = b_ov_lo
             while base_c_lo > 0:
@@ -1122,7 +1148,7 @@ def _base_discounted_positions(
                 if prev_tok in (('OP', '['), ('OP', '('), ('OP', '{')):
                     base_c_lo -= 1
                     break
-                if prev_tok[0] in ('STR', 'NUM', 'ID') or prev_tok == ('OP', ',') or (
+                if prev_tok[0] in ('STR', 'NUM', 'ID') or prev_tok in (('OP', ','), ('OP', '.'), ('OP', '::')) or (
                     prev_tok == ('OP', '-') and sseq[base_c_lo][0] == 'NUM'
                 ):
                     base_c_lo -= 1
@@ -1134,19 +1160,25 @@ def _base_discounted_positions(
                 if cur_tok in (('OP', ']'), ('OP', ')'), ('OP', '}')):
                     base_c_hi += 1
                     break
-                if cur_tok[0] in ('STR', 'NUM', 'ID') or cur_tok == ('OP', ','):
+                if cur_tok[0] in ('STR', 'NUM', 'ID') or cur_tok in (('OP', ','), ('OP', '.'), ('OP', '::')):
                     base_c_hi += 1
                 elif cur_tok == ('OP', '-') and base_c_hi + 1 < len(sseq) and sseq[base_c_hi + 1][0] == 'NUM':
                     base_c_hi += 2
                 else:
                     break
-            base_prefix = set(_extract_base_elems(sseq, base_c_lo, b_ov_lo))
-            base_suffix = set(_extract_base_elems(sseq, b_ov_hi, base_c_hi))
+            base_prefix_list = _extract_base_elems(sseq, base_c_lo, b_ov_lo)
+            base_suffix_list = _extract_base_elems(sseq, b_ov_hi, base_c_hi)
+            base_prefix = set(base_prefix_list)
+            base_suffix = set(base_suffix_list)
             run_before = _extract_base_elems(base_a, i + c_lo, i + ov_lo)
             run_after = _extract_base_elems(base_a, i + ov_hi, i + c_hi)
+            before_in_prefix = [el for el in run_before if el in base_prefix]
+            after_in_suffix = [el for el in run_after if el in base_suffix]
             rotated_container = (
                 any(el in base_prefix for el in run_after)
                 or any(el in base_suffix for el in run_before)
+                or (len(before_in_prefix) >= 2 and not _is_in_order_subseq(before_in_prefix, base_prefix_list))
+                or (len(after_in_suffix) >= 2 and not _is_in_order_subseq(after_in_suffix, base_suffix_list))
             )
             if rotated_container:
                 for pos in range(c_lo, c_hi):

@@ -9003,10 +9003,10 @@ class AnswerKeyTests(unittest.TestCase):
             '--oracle-b', f'{sys.executable} {oracle_b}', '--model-b', 'gemini-4-neon',
             '--runner', f'{sys.executable} app.py', '--inputs', str(inputs),
             '--repo', str(repo), '--files', 'app.py', '--oracle-files', str(oracle_a), str(oracle_b),
-            '--copy-base-ref', rot_base_sha, '--receipt-out', str(rec), '--json',
+            '--copy-base-ref', rot_base_sha, '--receipt-out', str(vault / 'rot_rec.json'), '--json',
         )
         self.assertEqual(p_rot_grade.returncode, 1, p_rot_grade.stderr)
-        rot_grade_res = json.loads(rec.read_text())
+        rot_grade_res = json.loads(p_rot_grade.stdout)
         self.assertEqual(rot_grade_res['status'], 'oracle_copy_detected')
         self.assertFalse(rot_grade_res['accepted'])
 
@@ -9130,6 +9130,48 @@ class AnswerKeyTests(unittest.TestCase):
         pr_res = json.loads(p_pr.stdout)
         self.assertFalse(pr_res['flagged'])
         self.assertLess(pr_res['matches'][0]['norm_run'], 28)
+
+        # Reordering elements within an unmatched prefix ([2, 3, 1, 4..14]) is still caught.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
+        reord_pref = 'SEQ = [2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n'
+        cand_f.write_text(reord_pref)
+        ora_f.write_text(reord_pref)
+        p_pref = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_pref.returncode, 1, p_pref.stderr)
+        pref_res = json.loads(p_pref.stdout)
+        self.assertTrue(pref_res['flagged'])
+        self.assertEqual(pref_res['matches'][0]['exact_run'], 31)
+
+        # Single-element rotation in a qualified-identifier array ([C.V1..C.V14]) is still caught.
+        base_q = 'ITEMS = [C.V1, C.V2, C.V3, C.V4, C.V5, C.V6, C.V7, C.V8, C.V9, C.V10, C.V11, C.V12, C.V13, C.V14]\n'
+        rot_q = 'ITEMS = [C.V2, C.V3, C.V4, C.V5, C.V6, C.V7, C.V8, C.V9, C.V10, C.V11, C.V12, C.V13, C.V14, C.V1]\n'
+        base_f.write_text(base_q)
+        cand_f.write_text(rot_q)
+        ora_f.write_text(rot_q)
+        p_q = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_q.returncode, 1, p_q.stderr)
+        q_res = json.loads(p_q.stdout)
+        self.assertTrue(q_res['flagged'])
+        self.assertGreaterEqual(q_res['matches'][0]['exact_run'], 16)
+
+        # Independent insertion repeating a neighboring value ([1..5, 5, 6..14] vs [1..5, 8, 6..14]) is accepted.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
+        cand_f.write_text('SEQ = [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
+        ora_f.write_text('SEQ = [1, 2, 3, 4, 5, 8, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
+        p_dup = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_dup.returncode, 0, p_dup.stderr)
+        dup_res = json.loads(p_dup.stdout)
+        self.assertFalse(dup_res['flagged'])
+        self.assertLess(dup_res['matches'][0]['norm_run'], 28)
 
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'
