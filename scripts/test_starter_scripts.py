@@ -8918,7 +8918,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_swap.returncode, 1, p_swap.stderr)
         swap_res = json.loads(p_swap.stdout)
         self.assertTrue(swap_res['flagged'])
-        self.assertGreaterEqual(swap_res['matches'][0]['exact_run'], 16)
+        self.assertEqual(swap_res['matches'][0]['exact_run'], 35)
 
         # Reordered base function blocks copied with a renamed identifier still trip the normalized check.
         block_a = '    x = a[0] + a[1] * 2 - a[2] + 3\n    y = x * 4 - a[3] + 5\n'
@@ -8933,7 +8933,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_reord.returncode, 1, p_reord.stderr)
         reord_res = json.loads(p_reord.stdout)
         self.assertTrue(reord_res['flagged'])
-        self.assertGreaterEqual(reord_res['matches'][0]['norm_run'], 28)
+        self.assertEqual(reord_res['matches'][0]['norm_run'], 80)
 
         # Base matching never equates distinct language tokens such as Python variable `null` and literal `None`.
         base_f.write_text('null = 27\nVALS = [1, 2, 3, 4, null, 6, 7, 8, 9, 10]\n')
@@ -8947,7 +8947,7 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(p_null.returncode, 1, p_null.stderr)
         null_res = json.loads(p_null.stdout)
         self.assertTrue(null_res['flagged'])
-        self.assertGreaterEqual(null_res['matches'][0]['exact_run'], 16)
+        self.assertEqual(null_res['matches'][0]['exact_run'], 23)
 
         # Lowering --exact-limit below 12 does not shrink the 12-token base-discount minimum.
         short_run = 'RES = [1, 2, 3, 4]\n'  # 11 tokens (< 12)
@@ -9070,6 +9070,66 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertFalse(sim_res['flagged'])
         self.assertEqual(sim_res['matches'][0]['exact_run'], 0)
         self.assertEqual(sim_res['matches'][0]['norm_run'], 0)
+
+        # Adding one unchanged base helper as --shared-file still keeps the other helper's base discount.
+        shared_helper_f = vault / 'shared_helper.py'
+        shared_helper_f.write_text(
+            'def calc_alpha(rows):\n'
+            '    acc = 0\n'
+            '    for r in rows:\n'
+            '        if r["v"] > 0:\n'
+            '            acc += r["v"] * 3 + 1\n'
+            '    return acc\n'
+        )
+        p_sim_sh = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--shared-file', str(shared_helper_f), '--json',
+        )
+        self.assertEqual(p_sim_sh.returncode, 0, p_sim_sh.stderr)
+        sim_sh_res = json.loads(p_sim_sh.stdout)
+        self.assertFalse(sim_sh_res['flagged'])
+        self.assertEqual(sim_sh_res['matches'][0]['norm_run'], 0)
+
+        # Single-element rotation in a 14-element array containing identifiers is still caught.
+        base_id_arr = 'ITEMS = [1, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13]\n'
+        rot_id_arr = 'ITEMS = [C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, 1]\n'
+        base_f.write_text(base_id_arr)
+        ora_f.write_text(rot_id_arr)
+        cand_f.write_text(rot_id_arr)
+        p_id_rot = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_id_rot.returncode, 1, p_id_rot.stderr)
+        id_rot_res = json.loads(p_id_rot.stdout)
+        self.assertTrue(id_rot_res['flagged'])
+        self.assertEqual(id_rot_res['matches'][0]['exact_run'], 31)
+
+        # Independent appends ([1..14, 9] vs [1..14, 3]) do not revoke the unchanged base prefix discount.
+        base_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]\n')
+        cand_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 9]\n')
+        ora_f.write_text('SEQ = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 3]\n')
+        p_app = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_app.returncode, 0, p_app.stderr)
+        app_res = json.loads(p_app.stdout)
+        self.assertFalse(app_res['flagged'])
+        self.assertLess(app_res['matches'][0]['norm_run'], 28)
+
+        # Inserting print(x)/print(y) immediately before unchanged print(a) keeps the surrounding base discount.
+        base_f.write_text(f'def show(a, b):\n{block_a}    print(a)\n{block_2}    return x + y + total\n')
+        cand_f.write_text(f'def show(a, b):\n{block_a}    print(x)\n    print(a)\n{block_2}    return x + y + total\n')
+        ora_f.write_text(f'def show(a, b):\n{block_a}    print(y)\n    print(a)\n{block_2}    return x + y + total\n')
+        p_pr = self.run_kt(
+            'copy-check', '--candidate', str(cand_f), '--oracle', str(ora_f),
+            '--base-file', str(base_f), '--json',
+        )
+        self.assertEqual(p_pr.returncode, 0, p_pr.stderr)
+        pr_res = json.loads(p_pr.stdout)
+        self.assertFalse(pr_res['flagged'])
+        self.assertLess(pr_res['matches'][0]['norm_run'], 28)
 
     def test_oracle_grade_copy_check_catches_pasted_and_renamed_oracles(self) -> None:
         repo = self.root / 'copy_repo'

@@ -836,15 +836,13 @@ MIN_BASE_SPAN = 12
 MIN_ROTATED_FRAGMENT = 5
 
 
-def _base_lit_at(seq: list[tuple[str, str]], pos: int, end: int) -> tuple[tuple[str, str], int] | None:
-    """If seq[pos:end] starts a literal (STR, NUM, unary -NUM, or bool/null), return ((kind, val), next_pos)."""
-    k0, v0 = seq[pos]
-    if k0 in ('STR', 'NUM'):
-        return ((k0, v0), pos + 1)
-    if k0 == 'ID' and v0 in BOOL_NULL_LITERALS:
-        return (('BOOL_NULL', v0), pos + 1)
-    if k0 == 'OP' and v0 == '-' and pos + 1 < end and seq[pos + 1][0] == 'NUM':
-        return (('NUM', '-' + seq[pos + 1][1]), pos + 2)
+def _base_elem_at(seq: list[tuple[str, str]], pos: int, end: int) -> tuple[tuple[str, str], int] | None:
+    """Parse one simple container element (literal, signed number, or identifier) at pos."""
+    ck, cv = seq[pos]
+    if ck in ('STR', 'NUM', 'ID'):
+        return (ck, cv), pos + 1
+    if ck == 'OP' and cv == '-' and pos + 1 < end and seq[pos + 1][0] == 'NUM':
+        return ('NUM', '-' + seq[pos + 1][1]), pos + 2
     return None
 
 
@@ -852,17 +850,17 @@ def _is_base_lit_sep(tok: tuple[str, str]) -> bool:
     return tok[0] == 'OP' and tok[1] in LITERAL_CONTAINER_SEP_OPS
 
 
-def _extract_base_lits(seq: list[tuple[str, str]], lo: int, hi: int) -> list[tuple[str, str]]:
-    lits: list[tuple[str, str]] = []
+def _extract_base_elems(seq: list[tuple[str, str]], lo: int, hi: int) -> list[tuple[str, str]]:
+    elems: list[tuple[str, str]] = []
     pos = lo
     while pos < hi:
-        lit = _base_lit_at(seq, pos, hi)
-        if lit is not None:
-            lits.append(lit[0])
-            pos = lit[1]
+        el = _base_elem_at(seq, pos, hi)
+        if el is not None:
+            elems.append(el[0])
+            pos = el[1]
         else:
             pos += 1
-    return lits
+    return elems
 
 
 def _subseq_contains(haystack: list[tuple[str, str]], lo: int, hi: int, needle: list[tuple[str, str]]) -> bool:
@@ -886,17 +884,24 @@ def _base_discounted_positions(
     k_base: int,
     shared_a: list[bool] | None = None,
     shared_b: list[bool] | None = None,
+    shared_run: list[bool] | None = None,
 ) -> set[int]:
     """Return run offsets m in [0, n) discounted as base-commit code.
 
     Only contiguous sub-spans (>= k_base, mixing operators and non-operators, matching both candidate and oracle
     verbatim) that appear in a single base file in strictly increasing base order are discounted. Independent
-    insertions between in-order base blocks are allowed; reordered/rotated base blocks or literal lists (including
-    rotations whose moved piece is shorter than k_base) are not discounted.
+    insertions or appends between/after in-order base blocks are allowed; reordered/rotated base blocks or
+    container element lists (including single-element moves in arrays containing identifiers) are not discounted.
     """
     seqs, span_idx = base_index
     if not span_idx or n < k_base:
         return set()
+
+    def is_shared(pos: int) -> bool:
+        if shared_run is not None:
+            return shared_run[pos]
+        return shared_a is not None and shared_b is not None and shared_a[i + pos] and shared_b[j + pos]
+
     file_spans: dict[int, list[tuple[int, int, int]]] = {}
     for m in range(n - k_base + 1):
         if base_a[i + m][0] == 'BREAK' or base_a[i + m] != base_b[j + m]:
@@ -936,7 +941,7 @@ def _base_discounted_positions(
     for spans in file_spans.values():
         for lo, hi, _ in spans:
             for pos in range(lo, hi):
-                if shared_a is not None and shared_b is not None and shared_a[i + pos] and shared_b[j + pos]:
+                if is_shared(pos):
                     continue
                 covered_all.add(pos)
     if not covered_all:
@@ -945,42 +950,58 @@ def _base_discounted_positions(
     pts = sorted(covered_all)
     num_pts = len(pts)
 
-    # Precompute verbatim-matched maximal literal+container runs in [0, n) for rotation checks.
-    lit_runs: list[tuple[int, int, list[tuple[str, str]]]] = []
-    pos_l = 0
-    while pos_l < n:
-        if base_a[i + pos_l][0] == 'BREAK' or base_a[i + pos_l] != base_b[j + pos_l]:
-            pos_l += 1
+    # Precompute verbatim-matched comma-separated container element runs ([...], (...), {...}) in [0, n).
+    container_runs: list[tuple[int, int, list[tuple[str, str]]]] = []
+    pos_c = 0
+    while pos_c < n:
+        if base_a[i + pos_c][0] == 'BREAK' or base_a[i + pos_c] != base_b[j + pos_c]:
+            pos_c += 1
             continue
-        lit0 = _base_lit_at(base_a, i + pos_l, i + n)
-        if lit0 is None:
-            pos_l += 1
+        el0 = _base_elem_at(base_a, i + pos_c, i + n)
+        if el0 is None:
+            pos_c += 1
             continue
-        lit_end0 = lit0[1] - i
-        if any(base_a[i + t][0] == 'BREAK' or base_a[i + t] != base_b[j + t] for t in range(pos_l, lit_end0)):
-            pos_l += 1
+        el_end0 = el0[1] - i
+        if any(base_a[i + t][0] == 'BREAK' or base_a[i + t] != base_b[j + t] for t in range(pos_c, el_end0)):
+            pos_c += 1
             continue
-        run_lits: list[tuple[str, str]] = [lit0[0]]
-        cur = lit_end0
-        last_end = lit_end0
+        run_elems: list[tuple[str, str]] = [el0[0]]
+        cur = el_end0
+        last_end = el_end0
+        saw_comma = False
         while cur < n:
             if base_a[i + cur][0] == 'BREAK' or base_a[i + cur] != base_b[j + cur]:
                 break
-            lit_c = _base_lit_at(base_a, i + cur, i + n)
-            if lit_c is not None:
-                c_end = lit_c[1] - i
+            if base_a[i + cur] == ('OP', ','):
+                saw_comma = True
+                cur += 1
+                continue
+            if _is_base_lit_sep(base_a[i + cur]):
+                cur += 1
+                continue
+            el_c = _base_elem_at(base_a, i + cur, i + n)
+            if el_c is not None and saw_comma:
+                c_end = el_c[1] - i
                 if any(base_a[i + t][0] == 'BREAK' or base_a[i + t] != base_b[j + t] for t in range(cur, c_end)):
                     break
-                run_lits.append(lit_c[0])
+                run_elems.append(el_c[0])
                 cur = c_end
                 last_end = c_end
-            elif _is_base_lit_sep(base_a[i + cur]):
-                cur += 1
             else:
                 break
-        if len(run_lits) >= 2:
-            lit_runs.append((pos_l, last_end, run_lits))
-        pos_l = last_end
+        if saw_comma and len(run_elems) >= 2:
+            c_lo = pos_c
+            if c_lo > 0 and base_a[i + c_lo - 1] in (('OP', '['), ('OP', '('), ('OP', '{')) and base_a[i + c_lo - 1] == base_b[j + c_lo - 1]:
+                c_lo -= 1
+            c_hi = last_end
+            if c_hi < n and base_a[i + c_hi] == ('OP', ',') and base_a[i + c_hi] == base_b[j + c_hi]:
+                c_hi += 1
+            if c_hi < n and base_a[i + c_hi] in (('OP', ']'), ('OP', ')'), ('OP', '}')) and base_a[i + c_hi] == base_b[j + c_hi]:
+                c_hi += 1
+            container_runs.append((c_lo, c_hi, run_elems))
+            pos_c = c_hi
+        else:
+            pos_c = last_end
 
     # Precompute uncovered non-shared verbatim gaps in [0, n) for adjacent short-fragment rotation checks.
     uncovered_gaps: list[tuple[int, int]] = []
@@ -990,7 +1011,7 @@ def _base_discounted_positions(
             g_pos in covered_all
             or base_a[i + g_pos][0] == 'BREAK'
             or base_a[i + g_pos] != base_b[j + g_pos]
-            or (shared_a is not None and shared_b is not None and shared_a[i + g_pos] and shared_b[j + g_pos])
+            or is_shared(g_pos)
         ):
             g_pos += 1
             continue
@@ -1000,7 +1021,7 @@ def _base_discounted_positions(
             and g_pos not in covered_all
             and base_a[i + g_pos][0] != 'BREAK'
             and base_a[i + g_pos] == base_b[j + g_pos]
-            and not (shared_a is not None and shared_b is not None and shared_a[i + g_pos] and shared_b[j + g_pos])
+            and not is_shared(g_pos)
         ):
             g_pos += 1
         if g_pos - g_start >= MIN_ROTATED_FRAGMENT:
@@ -1009,99 +1030,126 @@ def _base_discounted_positions(
     inf = 10**18
     best_discounted: set[int] = set()
     for s_idx, spans in file_spans.items():
-        mapped: list[tuple[int, int, int, int, int]] = []
+        # Allow trimming a small (< k_base) boundary overlap when an insertion shares leading tokens
+        # with the immediately following unchanged base span (e.g. `print(x)` before `print(a)`).
+        expanded: list[tuple[int, int, int, int, int]] = []
+        base_starts = sorted({m_lo + diag for m_lo, _, diag in spans})
         for m_lo, m_hi, diag in spans:
             u = bisect.bisect_left(pts, m_lo)
             v = bisect.bisect_left(pts, m_hi)
             if u < v:
-                mapped.append((u, v, m_lo, m_hi, diag))
-        if not mapped:
+                expanded.append((u, v, m_lo, m_hi, diag))
+                # If another span starts in base within (m_hi - k_base, m_hi) of this span's base end,
+                # also offer the trimmed prefix ending at that base start (leaving the conflicting tail uncovered).
+                b_lo = m_lo + diag
+                b_hi = m_hi + diag
+                for bs in base_starts:
+                    if b_lo + k_base <= bs < b_hi and b_hi - bs < k_base:
+                        trim_m_hi = bs - diag
+                        v_trim = bisect.bisect_left(pts, trim_m_hi)
+                        if u < v_trim < v:
+                            expanded.append((u, v_trim, m_lo, trim_m_hi, diag))
+        if not expanded:
             continue
-        mapped.sort(key=lambda item: (item[1], item[0]))
+        # Check if an ordered chain covers all of pts, or covers all of pts except tiny (< k_base)
+        # trimmed boundary tails between two in-order spans.
+        expanded.sort(key=lambda item: (item[1], item[0]))
         best_end_b = [inf] * (num_pts + 1)
         best_end_b[0] = -1
-        parent: list[tuple[int, int, int, int] | None] = [None] * (num_pts + 1)
-        for u, v, m_lo, m_hi, diag in mapped:
+        parent: list[tuple[int, int, int, int, bool] | None] = [None] * (num_pts + 1)
+        for u, v, m_lo, m_hi, diag in expanded:
             end_b = pts[v - 1] + diag
             if end_b >= best_end_b[v]:
                 continue
             for w in range(u, v):
                 if best_end_b[w] < pts[w] + diag:
                     best_end_b[v] = end_b
-                    parent[v] = (w, m_lo, m_hi, diag)
+                    parent[v] = (w, m_lo, m_hi, diag, True)
                     break
+            # Also allow skipping a small (< k_base) boundary tail after an earlier trimmed segment
+            # when starting this span at u (pts[u] + diag > best_end_b[w]).
+            if best_end_b[v] > end_b:
+                for w in range(max(0, u - (k_base - 1)), u):
+                    if best_end_b[w] < pts[u] + diag and pts[u] - pts[w] < k_base:
+                        best_end_b[v] = end_b
+                        parent[v] = (w, m_lo, m_hi, diag, False)
+                        break
         if best_end_b[num_pts] >= inf:
             continue
 
-        # Reconstruct monotonic chain of (seg_lo, seg_hi, diag) covering pts[0:num_pts].
+        # Reconstruct monotonic chain of (seg_lo, seg_hi, diag) and the exact discounted offsets.
         chain: list[tuple[int, int, int]] = []
+        discounted: set[int] = set()
         cur_v = num_pts
         while cur_v > 0:
             step = parent[cur_v]
             assert step is not None
-            w, m_lo, m_hi, diag = step
-            chain.append((pts[w], pts[cur_v - 1] + 1, diag))
+            w, m_lo, m_hi, diag, full_from_w = step
+            seg_start_idx = w if full_from_w else bisect.bisect_left(pts, m_lo)
+            seg_lo = pts[seg_start_idx]
+            seg_hi = pts[cur_v - 1] + 1
+            chain.append((seg_lo, seg_hi, diag))
+            for k_idx in range(seg_start_idx, cur_v):
+                discounted.add(pts[k_idx])
             cur_v = w
         chain.reverse()
 
         sseq = seqs[s_idx]
-        discounted = set(covered_all)
 
-        # Reject partial discounting of reordered/rotated literal+container runs (even if moved piece < k_base).
-        for lit_lo, lit_hi, run_lits in lit_runs:
-            if any(seg_lo <= lit_lo and lit_hi <= seg_hi for seg_lo, seg_hi, _ in chain):
+        # Reject partial discounting of rotated/reordered container element runs (including 1-element moves
+        # in arrays containing identifiers), while allowing independent appends that don't move base elements.
+        for c_lo, c_hi, _ in container_runs:
+            if any(seg_lo <= c_lo and c_hi <= seg_hi for seg_lo, seg_hi, _ in chain):
                 continue
             best_ov = 0
             best_seg: tuple[int, int, int] | None = None
             for seg_lo, seg_hi, diag in chain:
-                ov = min(lit_hi, seg_hi) - max(lit_lo, seg_lo)
+                ov = min(c_hi, seg_hi) - max(c_lo, seg_lo)
                 if ov > best_ov:
                     best_ov = ov
                     best_seg = (seg_lo, seg_hi, diag)
             if best_seg is None:
                 continue
             seg_lo, seg_hi, diag = best_seg
-            b_mid = max(lit_lo, seg_lo) + diag
-            base_lit_lo = b_mid
-            while base_lit_lo > 0:
-                prev_tok = sseq[base_lit_lo - 1]
-                if (
-                    prev_tok[0] in ('STR', 'NUM')
-                    or (prev_tok[0] == 'ID' and prev_tok[1] in BOOL_NULL_LITERALS)
-                    or _is_base_lit_sep(prev_tok)
-                    or (prev_tok == ('OP', '-') and sseq[base_lit_lo][0] == 'NUM')
+            ov_lo = max(c_lo, seg_lo)
+            ov_hi = min(c_hi, seg_hi)
+            b_ov_lo = ov_lo + diag
+            b_ov_hi = ov_hi + diag
+            # Walk backward/forward in sseq to find the enclosing base container bounds.
+            base_c_lo = b_ov_lo
+            while base_c_lo > 0:
+                prev_tok = sseq[base_c_lo - 1]
+                if prev_tok in (('OP', '['), ('OP', '('), ('OP', '{')):
+                    base_c_lo -= 1
+                    break
+                if prev_tok[0] in ('STR', 'NUM', 'ID') or prev_tok == ('OP', ',') or (
+                    prev_tok == ('OP', '-') and sseq[base_c_lo][0] == 'NUM'
                 ):
-                    base_lit_lo -= 1
+                    base_c_lo -= 1
                 else:
                     break
-            base_lit_hi = b_mid
-            while base_lit_hi < len(sseq):
-                cur_tok = sseq[base_lit_hi]
-                if (
-                    cur_tok[0] in ('STR', 'NUM')
-                    or (cur_tok[0] == 'ID' and cur_tok[1] in BOOL_NULL_LITERALS)
-                    or _is_base_lit_sep(cur_tok)
-                ):
-                    base_lit_hi += 1
-                elif cur_tok == ('OP', '-') and base_lit_hi + 1 < len(sseq) and sseq[base_lit_hi + 1][0] == 'NUM':
-                    base_lit_hi += 2
+            base_c_hi = b_ov_hi
+            while base_c_hi < len(sseq):
+                cur_tok = sseq[base_c_hi]
+                if cur_tok in (('OP', ']'), ('OP', ')'), ('OP', '}')):
+                    base_c_hi += 1
+                    break
+                if cur_tok[0] in ('STR', 'NUM', 'ID') or cur_tok == ('OP', ','):
+                    base_c_hi += 1
+                elif cur_tok == ('OP', '-') and base_c_hi + 1 < len(sseq) and sseq[base_c_hi + 1][0] == 'NUM':
+                    base_c_hi += 2
                 else:
                     break
-            base_lits = _extract_base_lits(sseq, base_lit_lo, base_lit_hi)
-            base_lit_set = set(base_lits)
-            b_idx = 0
-            in_order = True
-            for lit in run_lits:
-                if lit not in base_lit_set:
-                    continue
-                while b_idx < len(base_lits) and base_lits[b_idx] != lit:
-                    b_idx += 1
-                if b_idx >= len(base_lits):
-                    in_order = False
-                    break
-                b_idx += 1
-            if not in_order:
-                for pos in range(lit_lo, lit_hi):
+            base_prefix = set(_extract_base_elems(sseq, base_c_lo, b_ov_lo))
+            base_suffix = set(_extract_base_elems(sseq, b_ov_hi, base_c_hi))
+            run_before = _extract_base_elems(base_a, i + c_lo, i + ov_lo)
+            run_after = _extract_base_elems(base_a, i + ov_hi, i + c_hi)
+            rotated_container = (
+                any(el in base_prefix for el in run_after)
+                or any(el in base_suffix for el in run_before)
+            )
+            if rotated_container:
+                for pos in range(c_lo, c_hi):
                     discounted.discard(pos)
 
         # Reject discounting of a segment when an adjacent base fragment (< k_base) was rotated across it.
@@ -1167,10 +1215,7 @@ def _base_discounted_positions(
 
         if len(discounted) > len(best_discounted):
             best_discounted = discounted
-            if len(best_discounted) == len(covered_all):
-                return best_discounted
     return best_discounted
-
 
 def _max_exact_run(
     a: list[str],
@@ -1246,12 +1291,18 @@ def _max_norm_run(
             n = k
             while i + n < len(a_tok) and j + n < len(b_tok) and a_tok[i + n] == b_tok[j + n]:
                 n += 1
-            base_disc = (
-                _base_discounted_positions(base_a, base_a, i, i, n, base_index, min_base_span, shared_a, shared_a)
-                & _base_discounted_positions(base_b, base_b, j, j, n, base_index, min_base_span, shared_b, shared_b)
-                if base_index is not None and base_a is not None and base_b is not None
-                else set()
-            )
+            if base_index is not None and base_a is not None and base_b is not None:
+                joint_shared = (
+                    [shared_a[i + m] and shared_b[j + m] for m in range(n)]
+                    if shared_a is not None and shared_b is not None
+                    else None
+                )
+                base_disc = (
+                    _base_discounted_positions(base_a, base_a, i, i, n, base_index, min_base_span, shared_run=joint_shared)
+                    & _base_discounted_positions(base_b, base_b, j, j, n, base_index, min_base_span, shared_run=joint_shared)
+                )
+            else:
+                base_disc = set()
             if (shared_a is not None and shared_b is not None) or base_disc:
                 eff_n = sum(
                     1 for m in range(n)
