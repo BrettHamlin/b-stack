@@ -97,14 +97,17 @@ jobs:
           fi
           python3 scripts/package.py
       - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'push'
         with:
           name: release
           path: .build/package/out/
           if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: failure()
         with:
           name: evidence
+          retention-days: 1
           path: |
             .build/evidence/
             .build/emulator.log
