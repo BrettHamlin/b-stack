@@ -148,6 +148,21 @@ def model_family(model: str) -> str:
     )
 
 
+def _parse_require_rules(raw: str | None) -> list[str] | None:
+    """`--require-rules` is `R1,R2,...`, or a JSON array of strings when a rule's text contains a comma."""
+    if not raw:
+        return None
+    if raw.lstrip().startswith('['):
+        rules = json.loads(raw)
+        if not isinstance(rules, list) or not all(isinstance(r, str) for r in rules):
+            print('keytool: --require-rules JSON must be an array of strings', file=sys.stderr)
+            sys.exit(2)
+        parsed = [r.strip() for r in rules if r.strip()]
+    else:
+        parsed = [r.strip() for r in raw.split(',') if r.strip()]
+    return parsed or None
+
+
 def validate_key_data(data: Any, required_rules: list[str] | None = None) -> tuple[list[str], list[str]]:
     """Return (errors, warnings) for a key object."""
     errors: list[str] = []
@@ -207,7 +222,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f'keytool: cannot read {path}: {exc}', file=sys.stderr)
         return 2
-    req = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
+    req = _parse_require_rules(args.require_rules)
     errors, warnings = validate_key_data(data, req)
     cases_count = len(data['cases']) if isinstance(data, dict) and isinstance(data.get('cases'), list) else 0
     out = {'ok': not errors, 'cases': cases_count, 'errors': errors, 'warnings': warnings}
@@ -289,7 +304,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         print(f'keytool: cannot read input keys: {exc}', file=sys.stderr)
         return 2
 
-    req = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
+    req = _parse_require_rules(args.require_rules)
     err_a, warn_a = validate_key_data(data_a, req)
     err_b, warn_b = validate_key_data(data_b, req)
     if err_a or err_b:
@@ -2591,7 +2606,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
             return 2
         oracle_hashes[str(op.resolve())] = _sha256_file(op)
 
-    req_rules = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
+    req_rules = _parse_require_rules(args.require_rules)
 
     # Step 2: Draw fresh inputs AFTER commit SHA is locked.
     try:
@@ -2845,7 +2860,7 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
                 print(f'keytool: cannot verify --base-cwd against --base-ref: {exc}', file=sys.stderr)
                 return 2
 
-    req_rules = [r.strip() for r in args.require_rules.split(',') if r.strip()] if args.require_rules else None
+    req_rules = _parse_require_rules(args.require_rules)
 
     # Step 2: Draw fresh inputs AFTER commit SHA is locked.
     try:
