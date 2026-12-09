@@ -8641,6 +8641,14 @@ class AnswerKeyTests(unittest.TestCase):
         p.write_text(json.dumps(data, indent=2) + '\n')
         return p
 
+    def test_require_rules_json_array_keeps_rules_whose_text_has_commas(self) -> None:
+        rule = 'R1_OPEN: With no workspace yet, dev opens it'
+        key = self.write_json('key.json', {'cases': [
+            {'layer': 'logic', 'rule': rule, 'label': 'open', 'input': {'x': 1}, 'expected': 2},
+        ]})
+        p = self.run_kt('validate', '--key', str(key), '--require-rules', json.dumps([rule]), '--json')
+        self.assertEqual((p.returncode, json.loads(p.stdout)['errors']), (0, []))
+
     def test_oracle_grade_one_input_disagreement_and_family_lock(self) -> None:
         repo = self.root / 'dis_repo'
         repo.mkdir()

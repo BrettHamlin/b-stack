@@ -38,7 +38,7 @@ Each writer produces a JSON file (`key-a.json`, `key-b.json`) in this format (da
 Rules for candidate keys (check with `keytool.py validate --key <file> [--require-rules R1,R2,...] [--json]`):
 - `layer` is any non-empty string your runner understands (e.g. `"model"`, `"logic"`, `"ui"`).
 - `label` is optional, and if present must contain **no digits (`0-9`)** so case numbers cannot leak.
-- Pass `--require-rules R1,R2,...` to verify every numbered rule in the spec has at least one case.
+- Pass `--require-rules R1,R2,...` to verify every numbered rule in the spec has at least one case. When a rule's text contains a comma, pass a JSON array of strings instead (`--require-rules '["R1: ..."]'`).
 - For small-answer rules (such as error codes or booleans), mix positive and negative outcomes within each rule so no constant default can pass every case of a rule (single-outcome rules emit a warning).
 
 ## 2. Reconcile and lock (disagreements only to the owner)
