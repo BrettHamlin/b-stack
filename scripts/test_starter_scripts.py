@@ -10994,6 +10994,160 @@ class AnswerKeyTests(unittest.TestCase):
         self.assertEqual(gr_data['status'], 'ok')
         self.assertIs(gr_data['redrawn'], True)
 
+    def test_non_finite_json_rejected_in_hidden_grading(self) -> None:
+        """Issue #77: non-finite JSON numbers (1e999 overflow, Infinity, -Infinity, NaN)
+        must never compare equal in hidden grading; keytool rejects them strictly with a
+        classified non_finite_json error across oracle-grade, old-code-grade, and grade."""
+        vault = self.root / 'nf_vault'
+        vault.mkdir()
+        repo = self.root / 'nf_repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.invalid'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+
+        gen = vault / 'gen.py'
+        gen.write_text(
+            "import json, sys\n"
+            "json.dump({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'x': 1}}]}, sys.stdout)\n",
+            encoding='utf-8',
+        )
+
+        def write_raw_runner(path: Path, raw_json: str) -> None:
+            path.write_text(
+                f'import sys\nsys.stdin.read()\nsys.stdout.write({raw_json!r} + "\\n")\n',
+                encoding='utf-8',
+            )
+
+        overflow_payload = '{"status":"ok","results":[{"ok":true,"value":{"nested":[1e999]}}]}'
+        neg_overflow_payload = '{"status":"ok","results":[{"ok":true,"value":{"nested":[-1e999]}}]}'
+        inf_payload = '{"status":"ok","results":[{"ok":true,"value":Infinity}]}'
+        neg_inf_payload = '{"status":"ok","results":[{"ok":true,"value":-Infinity}]}'
+        nan_payload = '{"status":"ok","results":[{"ok":true,"value":NaN}]}'
+        finite_payload = '{"status":"ok","results":[{"ok":true,"value":{"max":1.7976931348623157e308,"s1":"Infinity","s2":"1e999"}}]}'
+
+        oa = vault / 'oa.py'
+        ob = vault / 'ob.py'
+        cand = repo / 'runner.py'
+        write_raw_runner(oa, overflow_payload)
+        write_raw_runner(ob, overflow_payload)
+        write_raw_runner(cand, overflow_payload)
+        subprocess.run(['git', 'add', 'runner.py'], cwd=repo, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo, check=True)
+
+        # 1. Both oracles and candidate return {"nested":[1e999]} -> must NOT pass; oracle-a fails with non_finite_json (exit 2).
+        p_both_inf = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} runner.py',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo),
+            '--json',
+        )
+        self.assertEqual(p_both_inf.returncode, 2, p_both_inf.stdout + p_both_inf.stderr)
+        self.assertIn('oracle-a failed (non_finite_json)', p_both_inf.stderr)
+
+        # 2. oracle-a finite, oracle-b returns Infinity / -Infinity / NaN / -1e999 -> oracle-b fails with non_finite_json (exit 2).
+        write_raw_runner(oa, finite_payload)
+        for bad_payload in (inf_payload, neg_inf_payload, nan_payload, neg_overflow_payload):
+            write_raw_runner(ob, bad_payload)
+            p_ob = self.run_kt(
+                'oracle-grade',
+                '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+                '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+                '--runner', f'{sys.executable} runner.py',
+                '--input-gen', f'{sys.executable} {gen}',
+                '--repo', str(repo),
+                '--json',
+            )
+            self.assertEqual(p_ob.returncode, 2, f'payload={bad_payload}: {p_ob.stdout}{p_ob.stderr}')
+            self.assertIn('oracle-b failed (non_finite_json)', p_ob.stderr)
+
+        # 3. Both oracles finite, candidate returns non-finite -> exit 1 with receipt status non_finite_json.
+        write_raw_runner(ob, finite_payload)
+        fb = vault / 'FB.md'
+        rec = vault / 'rec.json'
+        for bad_payload in (overflow_payload, inf_payload, neg_inf_payload, nan_payload):
+            write_raw_runner(cand, bad_payload)
+            subprocess.run(['git', 'commit', '--allow-empty', '-q', '-am', 'bad cand'], cwd=repo, check=True)
+            p_cand = self.run_kt(
+                'oracle-grade',
+                '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+                '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+                '--runner', f'{sys.executable} runner.py',
+                '--input-gen', f'{sys.executable} {gen}',
+                '--repo', str(repo),
+                '--feedback-out', str(fb),
+                '--receipt-out', str(rec),
+                '--json',
+            )
+            self.assertEqual(p_cand.returncode, 1, f'payload={bad_payload}: {p_cand.stdout}{p_cand.stderr}')
+            r_data = json.loads(rec.read_text(encoding='utf-8'))
+            self.assertEqual(r_data['status'], 'non_finite_json')
+            self.assertIs(r_data['accepted'], False)
+            self.assertEqual(r_data['passed_count'], 0)
+            self.assertEqual(r_data['failing_rules'], ['R1'])
+            self.assertIn('non_finite_json', fb.read_text(encoding='utf-8'))
+
+        # 4. old-code-grade: base-runner returns 1e999 -> exit 2 (non_finite_json); base finite + candidate NaN -> exit 1 (non_finite_json).
+        base_bad = vault / 'base_bad.py'
+        write_raw_runner(base_bad, overflow_payload)
+        p_old_base = self.run_kt(
+            'old-code-grade',
+            '--base-runner', f'{sys.executable} {base_bad}',
+            '--runner', f'{sys.executable} runner.py',
+            '--repo', str(repo),
+            '--input-gen', f'{sys.executable} {gen}',
+            '--json',
+        )
+        self.assertEqual(p_old_base.returncode, 2, p_old_base.stdout + p_old_base.stderr)
+        self.assertIn('base-runner failed (non_finite_json)', p_old_base.stderr)
+
+        p_old_cand = self.run_kt(
+            'old-code-grade',
+            '--base-runner', f'{sys.executable} {oa}',
+            '--runner', f'{sys.executable} runner.py',
+            '--repo', str(repo),
+            '--input-gen', f'{sys.executable} {gen}',
+            '--receipt-out', str(rec),
+            '--json',
+        )
+        self.assertEqual(p_old_cand.returncode, 1, p_old_cand.stdout + p_old_cand.stderr)
+        self.assertEqual(json.loads(rec.read_text(encoding='utf-8'))['status'], 'non_finite_json')
+
+        # 5. Static grade: candidate returns 1e999 -> exit 1 with receipt status non_finite_json.
+        key_path = vault / 'key.json'
+        key_path.write_text(json.dumps({
+            'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'x': 1}, 'expected': {'max': 1.7976931348623157e308, 's1': 'Infinity', 's2': '1e999'}}]
+        }), encoding='utf-8')
+        write_raw_runner(cand, overflow_payload)
+        subprocess.run(['git', 'commit', '-q', '-am', 'overflow cand'], cwd=repo, check=True)
+        p_grade = self.run_kt(
+            'grade',
+            '--key', str(key_path),
+            '--runner', f'{sys.executable} {cand}',
+            '--receipt-out', str(rec),
+            '--json',
+        )
+        self.assertEqual(p_grade.returncode, 1, p_grade.stdout + p_grade.stderr)
+        self.assertEqual(json.loads(rec.read_text(encoding='utf-8'))['status'], 'non_finite_json')
+
+        # 6. Finite boundary float and string "Infinity"/"1e999" still pass.
+        write_raw_runner(cand, finite_payload)
+        subprocess.run(['git', 'commit', '-q', '-am', 'finite cand'], cwd=repo, check=True)
+        p_ok = self.run_kt(
+            'oracle-grade',
+            '--oracle-a', f'{sys.executable} {oa}', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', f'{sys.executable} {ob}', '--model-b', 'gemini-4-neon',
+            '--runner', f'{sys.executable} runner.py',
+            '--input-gen', f'{sys.executable} {gen}',
+            '--repo', str(repo),
+            '--json',
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+        self.assertIs(json.loads(p_ok.stdout)['accepted'], True)
+
 
 SWEEP = CHECKPOINTS / 'sweep.py'
 
