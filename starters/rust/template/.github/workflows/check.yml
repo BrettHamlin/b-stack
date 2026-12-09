@@ -41,13 +41,16 @@ jobs:
       - name: The binary and its checksum in one archive (an artifact's zip would drop the executable bit)
         run: tar -czf "$RUNNER_TEMP/release.tar.gz" -C .build/package/out .
       - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'push'
         with:
           path: ${{ runner.temp }}/release.tar.gz
           archive: false
           if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: failure()
         with:
           name: evidence
           path: .build/evidence/
           if-no-files-found: ignore
+          retention-days: 1

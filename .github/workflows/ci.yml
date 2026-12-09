@@ -63,11 +63,12 @@ jobs:
       - name: Every Rust rule case through the Rust starter's gates
         run: python3 scripts/test_rules.py --platform rust
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: failure()
         with:
           name: rust-evidence
           path: starters/rust/template/.build/evidence/
           if-no-files-found: ignore
+          retention-days: 1
 
   android:
     # Linux, not macOS: GitHub's Linux runners give the emulator KVM, and its macOS runners can't run it. The starter
@@ -126,9 +127,10 @@ jobs:
       - name: Every Android rule case through the starter's gates
         run: python3 scripts/test_rules.py --platform android
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: failure()
         with:
           name: android-evidence
+          retention-days: 1
           path: |
             starters/android/template/.build/evidence/
             starters/android/template/.build/emulator.log
@@ -184,12 +186,14 @@ jobs:
           name: typescript-installers
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: failure()
         with:
           name: typescript-evidence
           path: starters/typescript/template/.build/evidence/
           if-no-files-found: ignore
+          retention-days: 1
 
   typescript-signing:
     # A throwaway Developer ID-style certificate, trusted only on this runner, proves the signing path end to end:
@@ -385,8 +389,9 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then run="xvfb-run --auto-servernum"; else run=""; fi
           $run python3 starters/typescript/template/scripts/install_and_smoke.py "release/${{ matrix.installer }}" "$RUNNER_TEMP/smoke" smoke-evidence $signed $update
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: failure()
         with:
           name: installer-${{ matrix.os }}
           path: smoke-evidence/
           if-no-files-found: ignore
+          retention-days: 1
