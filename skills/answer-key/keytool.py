@@ -35,6 +35,7 @@ import bisect
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -87,11 +88,43 @@ def _deterministic_child_env() -> dict[str, str]:
     return env
 
 
+class _NonFiniteJsonError(ValueError):
+    """Raised when a JSON payload contains NaN, Infinity, -Infinity, or a float literal that overflows to inf."""
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise _NonFiniteJsonError(f'non-finite JSON constant: {token}')
+
+
+def _parse_finite_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise _NonFiniteJsonError(f'non-finite JSON float literal: {raw}')
+    return val
+
+
+def _loads_strict_json(text: str) -> Any:
+    """Parse JSON strictly, rejecting NaN, Infinity, -Infinity, and overflowing float literals."""
+    return json.loads(text, parse_constant=_reject_non_finite_constant, parse_float=_parse_finite_float)
+
+
+def _contains_non_finite(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, list):
+        return any(_contains_non_finite(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_contains_non_finite(v) for v in obj.values())
+    return False
+
+
 def _json_equal(a: Any, b: Any) -> bool:
-    """JSON equality: bool != number, decoded non-bool numbers compare via Python ==, recursive on lists and dicts."""
+    """JSON equality: bool != number, finite non-bool numbers compare via Python ==, recursive on lists and dicts."""
     if type(a) is bool or type(b) is bool:
         return type(a) is type(b) and a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if (isinstance(a, float) and not math.isfinite(a)) or (isinstance(b, float) and not math.isfinite(b)):
+            return False
         return a == b
     if type(a) is not type(b):
         return False
@@ -218,7 +251,7 @@ def validate_key_data(data: Any, required_rules: list[str] | None = None) -> tup
 def cmd_validate(args: argparse.Namespace) -> int:
     path = Path(args.key)
     try:
-        data = json.loads(path.read_text())
+        data = _loads_strict_json(path.read_text())
     except Exception as exc:
         print(f'keytool: cannot read {path}: {exc}', file=sys.stderr)
         return 2
@@ -298,8 +331,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        data_a = json.loads(Path(args.key_a).read_text())
-        data_b = json.loads(Path(args.key_b).read_text())
+        data_a = _loads_strict_json(Path(args.key_a).read_text())
+        data_b = _loads_strict_json(Path(args.key_b).read_text())
     except Exception as exc:
         print(f'keytool: cannot read input keys: {exc}', file=sys.stderr)
         return 2
@@ -321,7 +354,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     resolutions: dict[str, Any] = {}
     if args.resolutions:
         try:
-            resolutions = json.loads(Path(args.resolutions).read_text())
+            resolutions = _loads_strict_json(Path(args.resolutions).read_text())
             if not isinstance(resolutions, dict):
                 raise ValueError('resolutions must be a JSON object')
         except Exception as exc:
@@ -477,7 +510,7 @@ def _decode_partial(raw: str | bytes | None) -> str:
 def cmd_grade(args: argparse.Namespace) -> int:
     key_path = Path(args.key)
     try:
-        key_data = json.loads(key_path.read_text())
+        key_data = _loads_strict_json(key_path.read_text())
     except Exception as exc:
         print(f'keytool: cannot read key {key_path}: {exc}', file=sys.stderr)
         return 2
@@ -517,7 +550,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             print(f'keytool: redraw-cmd failed (exit {rproc.returncode})', file=sys.stderr)
             return 2
         try:
-            rd = json.loads(rproc.stdout.decode('utf-8'))
+            rd = _loads_strict_json(rproc.stdout.decode('utf-8'))
             rd_obj = rd if isinstance(rd, dict) else {'cases': rd}
         except Exception:
             print('keytool: redraw-cmd returned invalid JSON', file=sys.stderr)
@@ -576,7 +609,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
             passed = [False] * len(cases)
         else:
             try:
-                resp = json.loads(proc.stdout.decode('utf-8'))
+                resp = _loads_strict_json(proc.stdout.decode('utf-8'))
                 results = resp.get('results', []) if isinstance(resp, dict) else []
                 if (
                     not isinstance(resp, dict)
@@ -595,6 +628,9 @@ def cmd_grade(args: argparse.Namespace) -> int:
                         and _json_equal(r['value'], c['expected'])
                         for r, c in zip(results, cases)
                     ]
+            except _NonFiniteJsonError:
+                status = 'non_finite_json'
+                passed = [False] * len(cases)
             except Exception:
                 status = 'protocol_error'
                 passed = [False] * len(cases)
@@ -2189,7 +2225,7 @@ def _inputs_digest(cases: list[dict]) -> str:
 
 @dataclass
 class RunOutcome:
-    status: str  # 'ok' | 'crash' | 'timeout' | 'protocol_error' | 'canary_leak'
+    status: str  # 'ok' | 'crash' | 'timeout' | 'protocol_error' | 'non_finite_json' | 'canary_leak'
     results: list[dict[str, Any]] | None
     canary_leaked: bool = False
     error: str = ''
@@ -2276,7 +2312,7 @@ class LocalGradeBackend:
         except UnicodeDecodeError as exc:
             raise RuntimeError(f'input-gen stdout is not valid UTF-8: {exc}') from exc
         try:
-            parsed = json.loads(stdout_text)
+            parsed = _loads_strict_json(stdout_text)
         except Exception as exc:
             raise RuntimeError(f'input-gen returned invalid JSON: {exc}') from exc
         return parsed if isinstance(parsed, dict) else {'cases': parsed}
@@ -2320,7 +2356,9 @@ class LocalGradeBackend:
         except UnicodeDecodeError as exc:
             return RunOutcome(status='protocol_error', results=None, error=f'stdout is not valid UTF-8: {exc}')
         try:
-            resp = json.loads(stdout_text)
+            resp = _loads_strict_json(stdout_text)
+        except _NonFiniteJsonError as exc:
+            return RunOutcome(status='non_finite_json', results=None, error=str(exc))
         except Exception as exc:
             return RunOutcome(status='protocol_error', results=None, error=f'invalid JSON: {exc}')
         results = resp.get('results') if isinstance(resp, dict) else None
@@ -2341,6 +2379,8 @@ def _extract_oracle_values(label: str, outcome: RunOutcome) -> tuple[list[Any] |
     for i, r in enumerate(outcome.results):
         if not isinstance(r, dict) or r.get('ok') is not True or 'value' not in r:
             return None, f'{label} case {i}: expected {{"ok": true, "value": ...}}'
+        if _contains_non_finite(r['value']):
+            return None, f'{label} failed (non_finite_json): case {i}: non-finite float in result'
         vals.append(r['value'])
     return vals, ''
 
@@ -2454,7 +2494,7 @@ def _draw_or_load_inputs(
     else:
         draw_seed = seed.strip() or 'fixed'
         try:
-            raw_obj = json.loads(Path(inputs_file).read_text())
+            raw_obj = _loads_strict_json(Path(inputs_file).read_text())
         except Exception as exc:
             raise ValueError(f'cannot read inputs file {inputs_file}: {exc}') from exc
         if not isinstance(raw_obj, dict):
@@ -2552,7 +2592,7 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
     resolutions: dict[str, Any] = {}
     if args.resolutions:
         try:
-            resolutions = json.loads(Path(args.resolutions).read_text())
+            resolutions = _loads_strict_json(Path(args.resolutions).read_text())
             if not isinstance(resolutions, dict):
                 raise ValueError('resolutions must be a JSON object')
         except Exception as exc:
@@ -2755,6 +2795,9 @@ def run_oracle_grade(args: argparse.Namespace, backend: GradeBackend | None = No
     if cand_out.status != 'ok' or cand_out.results is None:
         status = cand_out.status
         passed = [False] * len(cases)
+    elif any(_contains_non_finite(r) for r in cand_out.results):
+        status = 'non_finite_json'
+        passed = [False] * len(cases)
     else:
         status = 'ok'
         passed = [
@@ -2924,6 +2967,9 @@ def run_old_code_grade(args: argparse.Namespace, backend: GradeBackend | None = 
     cand_out = be.run_json_cmd(args.runner, cases, timeout=args.timeout, cwd=repo_path)
     if cand_out.status != 'ok' or cand_out.results is None:
         status = cand_out.status
+        passed = [False] * len(cases)
+    elif any(_contains_non_finite(r) for r in cand_out.results):
+        status = 'non_finite_json'
         passed = [False] * len(cases)
     else:
         status = 'ok'
